@@ -9,4 +9,7 @@ import type { PasskeyInfo } from './passkeyInfo.ts';
 
 export type GetApiMePasskeys200 = {
   passkeys?: PasskeyInfo[];
+  /** @nullable */
+  userHandle?: string | null;
+  pushApprovalAvailable?: boolean;
 };

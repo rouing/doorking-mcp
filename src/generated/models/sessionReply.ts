@@ -6,6 +6,7 @@
  * OpenAPI spec version: 1.0.0
  */
 import type { GateInfo } from './gateInfo.ts';
+import type { McpGrant } from './mcpGrant.ts';
 import type { SsoProviderInfo } from './ssoProviderInfo.ts';
 
 export interface SessionReply {
@@ -29,5 +30,6 @@ export interface SessionReply {
   strongUntil?: string | null;
   isResidentOnly?: boolean;
   hasPortalUnit?: boolean;
+  mcpGrant?: McpGrant;
   gate?: GateInfo | null;
 }

@@ -6,11 +6,7 @@
  * OpenAPI spec version: 1.0.0
  */
 
-export type PostApiClientCrashesBody = {
-  appVersion?: string;
-  versionCode?: number;
-  device?: string;
-  sdkInt?: number;
-  thread?: string;
-  trace?: string;
+export type PortalMeReplyPortalBuzzRelayLabelsItem = {
+  relay: number;
+  name: string;
 };

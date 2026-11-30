@@ -18,9 +18,13 @@ import type {
   DeleteApiGatesPhoneUsersUsername200,
   DeleteApiGatesPhoneWebhooksId200,
   DeleteApiGatesPhoneWorkingCopy200,
+  DeleteApiMeAiClientsId200,
+  DeleteApiMeBiometricKeysId200,
+  DeleteApiMeFcmId200,
   DeleteApiMePasskeysId200,
   DeleteApiMePushId200,
   DeleteApiMeSsoProviderSubject200,
+  DeleteApiSessionParams,
   EditReply,
   ForbiddenResponse,
   GateInfo,
@@ -43,6 +47,11 @@ import type {
   GetApiGatesPhoneWorkingCopy200,
   GetApiKeyInfo200,
   GetApiMe200,
+  GetApiMeAiClients200,
+  GetApiMeBiometricKeys200,
+  GetApiMeFcm200,
+  GetApiMePasskeyApprovalRequestsId200,
+  GetApiMePasskeyApprovalRequestsPending200,
   GetApiMePasskeys200,
   GetApiMePush200,
   GetApiMeSso200,
@@ -56,7 +65,6 @@ import type {
   PortalActivityReply,
   PortalMeReply,
   PortalStatusReply,
-  PostApiClientCrashesBody,
   PostApiEmailVerifyBody,
   PostApiGates202,
   PostApiGatesBody,
@@ -103,8 +111,20 @@ import type {
   PostApiInviteBody,
   PostApiInviteCheck200,
   PostApiInviteCheckBody,
+  PostApiMeBiometricKeys201,
+  PostApiMeBiometricKeysBody,
   PostApiMeEmailResend200,
   PostApiMeEmailResendBody,
+  PostApiMeFcm200,
+  PostApiMeFcmBody,
+  PostApiMeFcmTest200,
+  PostApiMeFcmTestBody,
+  PostApiMeFcmUnregister200,
+  PostApiMeFcmUnregisterBody,
+  PostApiMePasskeyApprovalRequests201,
+  PostApiMePasskeyApprovalRequestsBody,
+  PostApiMePasskeyApprovalRequestsIdRespond200,
+  PostApiMePasskeyApprovalRequestsIdRespondBody,
   PostApiMePasskeys201,
   PostApiMePasskeysApproval201,
   PostApiMePasskeysApprovalBody,
@@ -118,6 +138,8 @@ import type {
   PostApiMeSsoStart200,
   PostApiMeSsoStartBody,
   PostApiMeStepUp200,
+  PostApiMeStepUpBiometricOptions200,
+  PostApiMeStepUpBiometricOptionsBody,
   PostApiMeStepUpBody,
   PostApiMeStepUpOptions200,
   PostApiMeStepUpOptionsBody,
@@ -138,7 +160,13 @@ import type {
   PostApiPortalGatesPhoneRerollCode200,
   PostApiPortalGatesPhoneRerollCodeBody,
   PostApiSessionBody,
+  PostApiSessionMintBearer200,
+  PostApiSessionMintBearerBody,
   PostApiSetupBody,
+  PostApiSsoGoogleIdToken200,
+  PostApiSsoGoogleIdTokenBody,
+  PostApiSsoGoogleNonce200,
+  PostApiSsoGoogleNonceBody,
   PostApiSsoNativeExchange200,
   PostApiSsoNativeExchangeBody,
   PostApiSsoStart200,
@@ -374,6 +402,69 @@ export const getApiGatesPhoneJob = async (phone: string, options?: RequestInit):
 
   const data: getApiGatesPhoneJobResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as getApiGatesPhoneJobResponse
+}
+
+
+
+export type getApiGatesPhoneEventsResponse200 = {
+  data: string
+  status: 200
+}
+
+export type getApiGatesPhoneEventsResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiGatesPhoneEventsResponse403 = {
+  data: ForbiddenResponse
+  status: 403
+}
+
+export type getApiGatesPhoneEventsResponse404 = {
+  data: NotFoundResponse
+  status: 404
+}
+
+export type getApiGatesPhoneEventsResponseSuccess = (getApiGatesPhoneEventsResponse200) & {
+  headers: Headers;
+};
+export type getApiGatesPhoneEventsResponseError = (getApiGatesPhoneEventsResponse401 | getApiGatesPhoneEventsResponse403 | getApiGatesPhoneEventsResponse404) & {
+  headers: Headers;
+};
+
+export type getApiGatesPhoneEventsResponse = (getApiGatesPhoneEventsResponseSuccess | getApiGatesPhoneEventsResponseError)
+
+export const getGetApiGatesPhoneEventsUrl = (phone: string,) => {
+
+
+
+
+  return `/api/gates/${phone}/events`
+}
+
+/**
+ * Server-Sent Events (`text/event-stream`) pushing initial and live `job`, `status`, `relay`, and `snapshot` frames for this gate.
+ *
+ * **Read-only or admin key (`gate:read`).**
+ * @summary Stream live gate job, relay, and snapshot events (SSE)
+ */
+export const getApiGatesPhoneEvents = async (phone: string, options?: RequestInit): Promise<getApiGatesPhoneEventsResponse> => {
+
+  const res = await fetch(getGetApiGatesPhoneEventsUrl(phone),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiGatesPhoneEventsResponse['data'] = body ? (contentType.includes('json') ? JSON.parse(body) : body) : body !== null && contentType && !contentType.includes('json') ? body : {}
+  return { data, status: res.status, headers: res.headers } as getApiGatesPhoneEventsResponse
 }
 
 
@@ -3664,49 +3755,6 @@ export const getApiVersion = async ( options?: RequestInit): Promise<getApiVersi
 
 
 
-export type postApiClientCrashesResponse201 = {
-  data: OkReply
-  status: 201
-}
-
-export type postApiClientCrashesResponseSuccess = (postApiClientCrashesResponse201) & {
-  headers: Headers;
-};
-;
-
-export type postApiClientCrashesResponse = (postApiClientCrashesResponseSuccess)
-
-export const getPostApiClientCrashesUrl = () => {
-
-
-
-
-  return `/api/client-crashes`
-}
-
-/**
- * @summary Submit remote Android crash trace
- */
-export const postApiClientCrashes = async (postApiClientCrashesBody?: PostApiClientCrashesBody, options?: RequestInit): Promise<postApiClientCrashesResponse> => {
-
-  const res = await fetch(getPostApiClientCrashesUrl(),
-  {
-    ...options,
-    method: 'POST',
-    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
-    body: JSON.stringify(postApiClientCrashesBody)
-  }
-)
-
-
-  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
-
-  const data: postApiClientCrashesResponse['data'] = body ? JSON.parse(body) : {}
-  return { data, status: res.status, headers: res.headers } as postApiClientCrashesResponse
-}
-
-
-
 export type getApiSessionResponse200 = {
   data: SessionReply
   status: 200
@@ -3805,20 +3853,27 @@ export type deleteApiSessionResponseSuccess = (deleteApiSessionResponse200) & {
 
 export type deleteApiSessionResponse = (deleteApiSessionResponseSuccess)
 
-export const getDeleteApiSessionUrl = () => {
+export const getDeleteApiSessionUrl = (params?: DeleteApiSessionParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/session`
+  return stringifiedParams.length > 0 ? `/api/session?${stringifiedParams}` : `/api/session`
 }
 
 /**
  * @summary Sign out and revoke current session
  */
-export const deleteApiSession = async ( options?: RequestInit): Promise<deleteApiSessionResponse> => {
+export const deleteApiSession = async (params?: DeleteApiSessionParams, options?: RequestInit): Promise<deleteApiSessionResponse> => {
 
-  const res = await fetch(getDeleteApiSessionUrl(),
+  const res = await fetch(getDeleteApiSessionUrl(params),
   {
     ...options,
     method: 'DELETE'
@@ -3832,6 +3887,56 @@ export const deleteApiSession = async ( options?: RequestInit): Promise<deleteAp
 
   const data: deleteApiSessionResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as deleteApiSessionResponse
+}
+
+
+
+export type postApiSessionMintBearerResponse200 = {
+  data: PostApiSessionMintBearer200
+  status: 200
+}
+
+export type postApiSessionMintBearerResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiSessionMintBearerResponseSuccess = (postApiSessionMintBearerResponse200) & {
+  headers: Headers;
+};
+export type postApiSessionMintBearerResponseError = (postApiSessionMintBearerResponse401) & {
+  headers: Headers;
+};
+
+export type postApiSessionMintBearerResponse = (postApiSessionMintBearerResponseSuccess | postApiSessionMintBearerResponseError)
+
+export const getPostApiSessionMintBearerUrl = () => {
+
+
+
+
+  return `/api/session/mint-bearer`
+}
+
+/**
+ * @summary Mint a delegated long-lived native bearer session with validated MCP grant
+ */
+export const postApiSessionMintBearer = async (postApiSessionMintBearerBody?: PostApiSessionMintBearerBody, options?: RequestInit): Promise<postApiSessionMintBearerResponse> => {
+
+  const res = await fetch(getPostApiSessionMintBearerUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiSessionMintBearerBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiSessionMintBearerResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiSessionMintBearerResponse
 }
 
 
@@ -4235,6 +4340,66 @@ export const postApiMeStepUpOptions = async (postApiMeStepUpOptionsBody?: PostAp
 
 
 
+export type postApiMeStepUpBiometricOptionsResponse200 = {
+  data: PostApiMeStepUpBiometricOptions200
+  status: 200
+}
+
+export type postApiMeStepUpBiometricOptionsResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type postApiMeStepUpBiometricOptionsResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMeStepUpBiometricOptionsResponse404 = {
+  data: NotFoundResponse
+  status: 404
+}
+
+export type postApiMeStepUpBiometricOptionsResponseSuccess = (postApiMeStepUpBiometricOptionsResponse200) & {
+  headers: Headers;
+};
+export type postApiMeStepUpBiometricOptionsResponseError = (postApiMeStepUpBiometricOptionsResponse400 | postApiMeStepUpBiometricOptionsResponse401 | postApiMeStepUpBiometricOptionsResponse404) & {
+  headers: Headers;
+};
+
+export type postApiMeStepUpBiometricOptionsResponse = (postApiMeStepUpBiometricOptionsResponseSuccess | postApiMeStepUpBiometricOptionsResponseError)
+
+export const getPostApiMeStepUpBiometricOptionsUrl = () => {
+
+
+
+
+  return `/api/me/step-up/biometric/options`
+}
+
+/**
+ * @summary Issue single-use challenge for hardware biometric key step-up
+ */
+export const postApiMeStepUpBiometricOptions = async (postApiMeStepUpBiometricOptionsBody: PostApiMeStepUpBiometricOptionsBody, options?: RequestInit): Promise<postApiMeStepUpBiometricOptionsResponse> => {
+
+  const res = await fetch(getPostApiMeStepUpBiometricOptionsUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMeStepUpBiometricOptionsBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMeStepUpBiometricOptionsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMeStepUpBiometricOptionsResponse
+}
+
+
+
 export type postApiMeStepUpResponse200 = {
   data: PostApiMeStepUp200
   status: 200
@@ -4268,7 +4433,7 @@ export const getPostApiMeStepUpUrl = () => {
 }
 
 /**
- * @summary Confirm step-up verification for sensitive actions
+ * @summary Confirm step-up verification via passkey, password, or hardware biometric signature
  */
 export const postApiMeStepUp = async (postApiMeStepUpBody?: PostApiMeStepUpBody, options?: RequestInit): Promise<postApiMeStepUpResponse> => {
 
@@ -4323,7 +4488,7 @@ export const getGetApiMePasskeysUrl = () => {
 }
 
 /**
- * @summary List registered passkeys
+ * @summary List registered passkeys and push approval availability
  */
 export const getApiMePasskeys = async ( options?: RequestInit): Promise<getApiMePasskeysResponse> => {
 
@@ -4506,6 +4671,242 @@ export const postApiMePasskeysApproval = async (postApiMePasskeysApprovalBody?: 
 
   const data: postApiMePasskeysApprovalResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as postApiMePasskeysApprovalResponse
+}
+
+
+
+export type postApiMePasskeyApprovalRequestsResponse201 = {
+  data: PostApiMePasskeyApprovalRequests201
+  status: 201
+}
+
+export type postApiMePasskeyApprovalRequestsResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMePasskeyApprovalRequestsResponse409 = {
+  data: ConflictResponse
+  status: 409
+}
+
+export type postApiMePasskeyApprovalRequestsResponse503 = {
+  data: UpstreamResponse
+  status: 503
+}
+
+export type postApiMePasskeyApprovalRequestsResponseSuccess = (postApiMePasskeyApprovalRequestsResponse201) & {
+  headers: Headers;
+};
+export type postApiMePasskeyApprovalRequestsResponseError = (postApiMePasskeyApprovalRequestsResponse401 | postApiMePasskeyApprovalRequestsResponse409 | postApiMePasskeyApprovalRequestsResponse503) & {
+  headers: Headers;
+};
+
+export type postApiMePasskeyApprovalRequestsResponse = (postApiMePasskeyApprovalRequestsResponseSuccess | postApiMePasskeyApprovalRequestsResponseError)
+
+export const getPostApiMePasskeyApprovalRequestsUrl = () => {
+
+
+
+
+  return `/api/me/passkey-approval-requests`
+}
+
+/**
+ * @summary Start push-notification passkey approval request with 2-digit number match
+ */
+export const postApiMePasskeyApprovalRequests = async (postApiMePasskeyApprovalRequestsBody?: PostApiMePasskeyApprovalRequestsBody, options?: RequestInit): Promise<postApiMePasskeyApprovalRequestsResponse> => {
+
+  const res = await fetch(getPostApiMePasskeyApprovalRequestsUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMePasskeyApprovalRequestsBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMePasskeyApprovalRequestsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMePasskeyApprovalRequestsResponse
+}
+
+
+
+export type getApiMePasskeyApprovalRequestsPendingResponse200 = {
+  data: GetApiMePasskeyApprovalRequestsPending200
+  status: 200
+}
+
+export type getApiMePasskeyApprovalRequestsPendingResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiMePasskeyApprovalRequestsPendingResponseSuccess = (getApiMePasskeyApprovalRequestsPendingResponse200) & {
+  headers: Headers;
+};
+export type getApiMePasskeyApprovalRequestsPendingResponseError = (getApiMePasskeyApprovalRequestsPendingResponse401) & {
+  headers: Headers;
+};
+
+export type getApiMePasskeyApprovalRequestsPendingResponse = (getApiMePasskeyApprovalRequestsPendingResponseSuccess | getApiMePasskeyApprovalRequestsPendingResponseError)
+
+export const getGetApiMePasskeyApprovalRequestsPendingUrl = () => {
+
+
+
+
+  return `/api/me/passkey-approval-requests/pending`
+}
+
+/**
+ * @summary List pending push passkey approval requests for the signed-in user
+ */
+export const getApiMePasskeyApprovalRequestsPending = async ( options?: RequestInit): Promise<getApiMePasskeyApprovalRequestsPendingResponse> => {
+
+  const res = await fetch(getGetApiMePasskeyApprovalRequestsPendingUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiMePasskeyApprovalRequestsPendingResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getApiMePasskeyApprovalRequestsPendingResponse
+}
+
+
+
+export type getApiMePasskeyApprovalRequestsIdResponse200 = {
+  data: GetApiMePasskeyApprovalRequestsId200
+  status: 200
+}
+
+export type getApiMePasskeyApprovalRequestsIdResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiMePasskeyApprovalRequestsIdResponse404 = {
+  data: NotFoundResponse
+  status: 404
+}
+
+export type getApiMePasskeyApprovalRequestsIdResponseSuccess = (getApiMePasskeyApprovalRequestsIdResponse200) & {
+  headers: Headers;
+};
+export type getApiMePasskeyApprovalRequestsIdResponseError = (getApiMePasskeyApprovalRequestsIdResponse401 | getApiMePasskeyApprovalRequestsIdResponse404) & {
+  headers: Headers;
+};
+
+export type getApiMePasskeyApprovalRequestsIdResponse = (getApiMePasskeyApprovalRequestsIdResponseSuccess | getApiMePasskeyApprovalRequestsIdResponseError)
+
+export const getGetApiMePasskeyApprovalRequestsIdUrl = (id: string,) => {
+
+
+
+
+  return `/api/me/passkey-approval-requests/${id}`
+}
+
+/**
+ * @summary Poll status of a passkey approval request created by this session
+ */
+export const getApiMePasskeyApprovalRequestsId = async (id: string, options?: RequestInit): Promise<getApiMePasskeyApprovalRequestsIdResponse> => {
+
+  const res = await fetch(getGetApiMePasskeyApprovalRequestsIdUrl(id),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiMePasskeyApprovalRequestsIdResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getApiMePasskeyApprovalRequestsIdResponse
+}
+
+
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse200 = {
+  data: PostApiMePasskeyApprovalRequestsIdRespond200
+  status: 200
+}
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse403 = {
+  data: ForbiddenResponse
+  status: 403
+}
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse404 = {
+  data: NotFoundResponse
+  status: 404
+}
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse409 = {
+  data: ConflictResponse
+  status: 409
+}
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponseSuccess = (postApiMePasskeyApprovalRequestsIdRespondResponse200) & {
+  headers: Headers;
+};
+export type postApiMePasskeyApprovalRequestsIdRespondResponseError = (postApiMePasskeyApprovalRequestsIdRespondResponse400 | postApiMePasskeyApprovalRequestsIdRespondResponse401 | postApiMePasskeyApprovalRequestsIdRespondResponse403 | postApiMePasskeyApprovalRequestsIdRespondResponse404 | postApiMePasskeyApprovalRequestsIdRespondResponse409) & {
+  headers: Headers;
+};
+
+export type postApiMePasskeyApprovalRequestsIdRespondResponse = (postApiMePasskeyApprovalRequestsIdRespondResponseSuccess | postApiMePasskeyApprovalRequestsIdRespondResponseError)
+
+export const getPostApiMePasskeyApprovalRequestsIdRespondUrl = (id: string,) => {
+
+
+
+
+  return `/api/me/passkey-approval-requests/${id}/respond`
+}
+
+/**
+ * @summary Approve (with 2-digit number match and hardware biometric signature) or deny a passkey approval request
+ */
+export const postApiMePasskeyApprovalRequestsIdRespond = async (id: string,
+    postApiMePasskeyApprovalRequestsIdRespondBody: PostApiMePasskeyApprovalRequestsIdRespondBody, options?: RequestInit): Promise<postApiMePasskeyApprovalRequestsIdRespondResponse> => {
+
+  const res = await fetch(getPostApiMePasskeyApprovalRequestsIdRespondUrl(id),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMePasskeyApprovalRequestsIdRespondBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMePasskeyApprovalRequestsIdRespondResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMePasskeyApprovalRequestsIdRespondResponse
 }
 
 
@@ -4703,6 +5104,92 @@ export const postApiSsoNativeExchange = async (postApiSsoNativeExchangeBody?: Po
 
   const data: postApiSsoNativeExchangeResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as postApiSsoNativeExchangeResponse
+}
+
+
+
+export type postApiSsoGoogleNonceResponse200 = {
+  data: PostApiSsoGoogleNonce200
+  status: 200
+}
+
+export type postApiSsoGoogleNonceResponseSuccess = (postApiSsoGoogleNonceResponse200) & {
+  headers: Headers;
+};
+;
+
+export type postApiSsoGoogleNonceResponse = (postApiSsoGoogleNonceResponseSuccess)
+
+export const getPostApiSsoGoogleNonceUrl = () => {
+
+
+
+
+  return `/api/sso/google-nonce`
+}
+
+/**
+ * @summary Issue a single-use nonce for native Google ID token sign-in
+ */
+export const postApiSsoGoogleNonce = async (postApiSsoGoogleNonceBody?: PostApiSsoGoogleNonceBody, options?: RequestInit): Promise<postApiSsoGoogleNonceResponse> => {
+
+  const res = await fetch(getPostApiSsoGoogleNonceUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiSsoGoogleNonceBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiSsoGoogleNonceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiSsoGoogleNonceResponse
+}
+
+
+
+export type postApiSsoGoogleIdTokenResponse200 = {
+  data: PostApiSsoGoogleIdToken200
+  status: 200
+}
+
+export type postApiSsoGoogleIdTokenResponseSuccess = (postApiSsoGoogleIdTokenResponse200) & {
+  headers: Headers;
+};
+;
+
+export type postApiSsoGoogleIdTokenResponse = (postApiSsoGoogleIdTokenResponseSuccess)
+
+export const getPostApiSsoGoogleIdTokenUrl = () => {
+
+
+
+
+  return `/api/sso/google-id-token`
+}
+
+/**
+ * @summary Verify a native Google ID token and establish a session
+ */
+export const postApiSsoGoogleIdToken = async (postApiSsoGoogleIdTokenBody?: PostApiSsoGoogleIdTokenBody, options?: RequestInit): Promise<postApiSsoGoogleIdTokenResponse> => {
+
+  const res = await fetch(getPostApiSsoGoogleIdTokenUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiSsoGoogleIdTokenBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiSsoGoogleIdTokenResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiSsoGoogleIdTokenResponse
 }
 
 
@@ -4950,7 +5437,7 @@ export const getGetApiMeUrl = () => {
 }
 
 /**
- * @summary Get current user profile
+ * @summary Get current user profile, hidden relays, and accessible portal relays
  */
 export const getApiMe = async ( options?: RequestInit): Promise<getApiMeResponse> => {
 
@@ -5005,7 +5492,7 @@ export const getPutApiMeUrl = () => {
 }
 
 /**
- * @summary Update profile preferences, email, phone, or dark mode
+ * @summary Update profile preferences, email, phone, dark mode, or hidden relays
  */
 export const putApiMe = async (putApiMeBody?: PutApiMeBody, options?: RequestInit): Promise<putApiMeResponse> => {
 
@@ -5353,6 +5840,521 @@ export const postApiMePushTest = async (postApiMePushTestBody?: PostApiMePushTes
 
   const data: postApiMePushTestResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as postApiMePushTestResponse
+}
+
+
+
+export type getApiMeFcmResponse200 = {
+  data: GetApiMeFcm200
+  status: 200
+}
+
+export type getApiMeFcmResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiMeFcmResponseSuccess = (getApiMeFcmResponse200) & {
+  headers: Headers;
+};
+export type getApiMeFcmResponseError = (getApiMeFcmResponse401) & {
+  headers: Headers;
+};
+
+export type getApiMeFcmResponse = (getApiMeFcmResponseSuccess | getApiMeFcmResponseError)
+
+export const getGetApiMeFcmUrl = () => {
+
+
+
+
+  return `/api/me/fcm`
+}
+
+/**
+ * @summary List Android FCM push tokens for current user
+ */
+export const getApiMeFcm = async ( options?: RequestInit): Promise<getApiMeFcmResponse> => {
+
+  const res = await fetch(getGetApiMeFcmUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiMeFcmResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getApiMeFcmResponse
+}
+
+
+
+export type postApiMeFcmResponse200 = {
+  data: PostApiMeFcm200
+  status: 200
+}
+
+export type postApiMeFcmResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type postApiMeFcmResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMeFcmResponseSuccess = (postApiMeFcmResponse200) & {
+  headers: Headers;
+};
+export type postApiMeFcmResponseError = (postApiMeFcmResponse400 | postApiMeFcmResponse401) & {
+  headers: Headers;
+};
+
+export type postApiMeFcmResponse = (postApiMeFcmResponseSuccess | postApiMeFcmResponseError)
+
+export const getPostApiMeFcmUrl = () => {
+
+
+
+
+  return `/api/me/fcm`
+}
+
+/**
+ * @summary Register or update Android FCM push token
+ */
+export const postApiMeFcm = async (postApiMeFcmBody?: PostApiMeFcmBody, options?: RequestInit): Promise<postApiMeFcmResponse> => {
+
+  const res = await fetch(getPostApiMeFcmUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMeFcmBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMeFcmResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMeFcmResponse
+}
+
+
+
+export type postApiMeFcmUnregisterResponse200 = {
+  data: PostApiMeFcmUnregister200
+  status: 200
+}
+
+export type postApiMeFcmUnregisterResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMeFcmUnregisterResponseSuccess = (postApiMeFcmUnregisterResponse200) & {
+  headers: Headers;
+};
+export type postApiMeFcmUnregisterResponseError = (postApiMeFcmUnregisterResponse401) & {
+  headers: Headers;
+};
+
+export type postApiMeFcmUnregisterResponse = (postApiMeFcmUnregisterResponseSuccess | postApiMeFcmUnregisterResponseError)
+
+export const getPostApiMeFcmUnregisterUrl = () => {
+
+
+
+
+  return `/api/me/fcm/unregister`
+}
+
+/**
+ * @summary Unregister Android FCM push token by raw token or ID
+ */
+export const postApiMeFcmUnregister = async (postApiMeFcmUnregisterBody?: PostApiMeFcmUnregisterBody, options?: RequestInit): Promise<postApiMeFcmUnregisterResponse> => {
+
+  const res = await fetch(getPostApiMeFcmUnregisterUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMeFcmUnregisterBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMeFcmUnregisterResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMeFcmUnregisterResponse
+}
+
+
+
+export type deleteApiMeFcmIdResponse200 = {
+  data: DeleteApiMeFcmId200
+  status: 200
+}
+
+export type deleteApiMeFcmIdResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type deleteApiMeFcmIdResponseSuccess = (deleteApiMeFcmIdResponse200) & {
+  headers: Headers;
+};
+export type deleteApiMeFcmIdResponseError = (deleteApiMeFcmIdResponse401) & {
+  headers: Headers;
+};
+
+export type deleteApiMeFcmIdResponse = (deleteApiMeFcmIdResponseSuccess | deleteApiMeFcmIdResponseError)
+
+export const getDeleteApiMeFcmIdUrl = (id: string,) => {
+
+
+
+
+  return `/api/me/fcm/${id}`
+}
+
+/**
+ * @summary Delete an Android FCM push token by ID
+ */
+export const deleteApiMeFcmId = async (id: string, options?: RequestInit): Promise<deleteApiMeFcmIdResponse> => {
+
+  const res = await fetch(getDeleteApiMeFcmIdUrl(id),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteApiMeFcmIdResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deleteApiMeFcmIdResponse
+}
+
+
+
+export type postApiMeFcmTestResponse200 = {
+  data: PostApiMeFcmTest200
+  status: 200
+}
+
+export type postApiMeFcmTestResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMeFcmTestResponseSuccess = (postApiMeFcmTestResponse200) & {
+  headers: Headers;
+};
+export type postApiMeFcmTestResponseError = (postApiMeFcmTestResponse401) & {
+  headers: Headers;
+};
+
+export type postApiMeFcmTestResponse = (postApiMeFcmTestResponseSuccess | postApiMeFcmTestResponseError)
+
+export const getPostApiMeFcmTestUrl = () => {
+
+
+
+
+  return `/api/me/fcm/test`
+}
+
+/**
+ * @summary Send test Android FCM push notification
+ */
+export const postApiMeFcmTest = async (postApiMeFcmTestBody?: PostApiMeFcmTestBody, options?: RequestInit): Promise<postApiMeFcmTestResponse> => {
+
+  const res = await fetch(getPostApiMeFcmTestUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMeFcmTestBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMeFcmTestResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMeFcmTestResponse
+}
+
+
+
+export type getApiMeBiometricKeysResponse200 = {
+  data: GetApiMeBiometricKeys200
+  status: 200
+}
+
+export type getApiMeBiometricKeysResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiMeBiometricKeysResponseSuccess = (getApiMeBiometricKeysResponse200) & {
+  headers: Headers;
+};
+export type getApiMeBiometricKeysResponseError = (getApiMeBiometricKeysResponse401) & {
+  headers: Headers;
+};
+
+export type getApiMeBiometricKeysResponse = (getApiMeBiometricKeysResponseSuccess | getApiMeBiometricKeysResponseError)
+
+export const getGetApiMeBiometricKeysUrl = () => {
+
+
+
+
+  return `/api/me/biometric-keys`
+}
+
+/**
+ * @summary List registered hardware biometric keys for current user
+ */
+export const getApiMeBiometricKeys = async ( options?: RequestInit): Promise<getApiMeBiometricKeysResponse> => {
+
+  const res = await fetch(getGetApiMeBiometricKeysUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiMeBiometricKeysResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getApiMeBiometricKeysResponse
+}
+
+
+
+export type postApiMeBiometricKeysResponse201 = {
+  data: PostApiMeBiometricKeys201
+  status: 201
+}
+
+export type postApiMeBiometricKeysResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type postApiMeBiometricKeysResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiMeBiometricKeysResponse403 = {
+  data: ForbiddenResponse
+  status: 403
+}
+
+export type postApiMeBiometricKeysResponseSuccess = (postApiMeBiometricKeysResponse201) & {
+  headers: Headers;
+};
+export type postApiMeBiometricKeysResponseError = (postApiMeBiometricKeysResponse400 | postApiMeBiometricKeysResponse401 | postApiMeBiometricKeysResponse403) & {
+  headers: Headers;
+};
+
+export type postApiMeBiometricKeysResponse = (postApiMeBiometricKeysResponseSuccess | postApiMeBiometricKeysResponseError)
+
+export const getPostApiMeBiometricKeysUrl = () => {
+
+
+
+
+  return `/api/me/biometric-keys`
+}
+
+/**
+ * @summary Register an Android Keystore ECDSA P-256 public key for hardware biometric step-up
+ */
+export const postApiMeBiometricKeys = async (postApiMeBiometricKeysBody: PostApiMeBiometricKeysBody, options?: RequestInit): Promise<postApiMeBiometricKeysResponse> => {
+
+  const res = await fetch(getPostApiMeBiometricKeysUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiMeBiometricKeysBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiMeBiometricKeysResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiMeBiometricKeysResponse
+}
+
+
+
+export type deleteApiMeBiometricKeysIdResponse200 = {
+  data: DeleteApiMeBiometricKeysId200
+  status: 200
+}
+
+export type deleteApiMeBiometricKeysIdResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type deleteApiMeBiometricKeysIdResponseSuccess = (deleteApiMeBiometricKeysIdResponse200) & {
+  headers: Headers;
+};
+export type deleteApiMeBiometricKeysIdResponseError = (deleteApiMeBiometricKeysIdResponse401) & {
+  headers: Headers;
+};
+
+export type deleteApiMeBiometricKeysIdResponse = (deleteApiMeBiometricKeysIdResponseSuccess | deleteApiMeBiometricKeysIdResponseError)
+
+export const getDeleteApiMeBiometricKeysIdUrl = (id: string,) => {
+
+
+
+
+  return `/api/me/biometric-keys/${id}`
+}
+
+/**
+ * @summary Delete a registered hardware biometric key
+ */
+export const deleteApiMeBiometricKeysId = async (id: string, options?: RequestInit): Promise<deleteApiMeBiometricKeysIdResponse> => {
+
+  const res = await fetch(getDeleteApiMeBiometricKeysIdUrl(id),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteApiMeBiometricKeysIdResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deleteApiMeBiometricKeysIdResponse
+}
+
+
+
+export type getApiMeAiClientsResponse200 = {
+  data: GetApiMeAiClients200
+  status: 200
+}
+
+export type getApiMeAiClientsResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiMeAiClientsResponseSuccess = (getApiMeAiClientsResponse200) & {
+  headers: Headers;
+};
+export type getApiMeAiClientsResponseError = (getApiMeAiClientsResponse401) & {
+  headers: Headers;
+};
+
+export type getApiMeAiClientsResponse = (getApiMeAiClientsResponseSuccess | getApiMeAiClientsResponseError)
+
+export const getGetApiMeAiClientsUrl = () => {
+
+
+
+
+  return `/api/me/ai-clients`
+}
+
+/**
+ * @summary List connected AI / MCP clients and their delegated relay permissions
+ */
+export const getApiMeAiClients = async ( options?: RequestInit): Promise<getApiMeAiClientsResponse> => {
+
+  const res = await fetch(getGetApiMeAiClientsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiMeAiClientsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getApiMeAiClientsResponse
+}
+
+
+
+export type deleteApiMeAiClientsIdResponse200 = {
+  data: DeleteApiMeAiClientsId200
+  status: 200
+}
+
+export type deleteApiMeAiClientsIdResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type deleteApiMeAiClientsIdResponseSuccess = (deleteApiMeAiClientsIdResponse200) & {
+  headers: Headers;
+};
+export type deleteApiMeAiClientsIdResponseError = (deleteApiMeAiClientsIdResponse401) & {
+  headers: Headers;
+};
+
+export type deleteApiMeAiClientsIdResponse = (deleteApiMeAiClientsIdResponseSuccess | deleteApiMeAiClientsIdResponseError)
+
+export const getDeleteApiMeAiClientsIdUrl = (id: string,) => {
+
+
+
+
+  return `/api/me/ai-clients/${id}`
+}
+
+/**
+ * @summary Revoke a connected AI / MCP client session
+ */
+export const deleteApiMeAiClientsId = async (id: string, options?: RequestInit): Promise<deleteApiMeAiClientsIdResponse> => {
+
+  const res = await fetch(getDeleteApiMeAiClientsIdUrl(id),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: deleteApiMeAiClientsIdResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as deleteApiMeAiClientsIdResponse
 }
 
 
@@ -6755,6 +7757,61 @@ export const getApiPortalGatesPhoneStatus = async (phone: string, options?: Requ
 
   const data: getApiPortalGatesPhoneStatusResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as getApiPortalGatesPhoneStatusResponse
+}
+
+
+
+export type getApiPortalGatesPhoneEventsResponse200 = {
+  data: string
+  status: 200
+}
+
+export type getApiPortalGatesPhoneEventsResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type getApiPortalGatesPhoneEventsResponse403 = {
+  data: ForbiddenResponse
+  status: 403
+}
+
+export type getApiPortalGatesPhoneEventsResponseSuccess = (getApiPortalGatesPhoneEventsResponse200) & {
+  headers: Headers;
+};
+export type getApiPortalGatesPhoneEventsResponseError = (getApiPortalGatesPhoneEventsResponse401 | getApiPortalGatesPhoneEventsResponse403) & {
+  headers: Headers;
+};
+
+export type getApiPortalGatesPhoneEventsResponse = (getApiPortalGatesPhoneEventsResponseSuccess | getApiPortalGatesPhoneEventsResponseError)
+
+export const getGetApiPortalGatesPhoneEventsUrl = (phone: string,) => {
+
+
+
+
+  return `/api/portal/gates/${phone}/events`
+}
+
+/**
+ * @summary Stream live resident portal status updates (SSE)
+ */
+export const getApiPortalGatesPhoneEvents = async (phone: string, options?: RequestInit): Promise<getApiPortalGatesPhoneEventsResponse> => {
+
+  const res = await fetch(getGetApiPortalGatesPhoneEventsUrl(phone),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getApiPortalGatesPhoneEventsResponse['data'] = body ? (contentType.includes('json') ? JSON.parse(body) : body) : body !== null && contentType && !contentType.includes('json') ? body : {}
+  return { data, status: res.status, headers: res.headers } as getApiPortalGatesPhoneEventsResponse
 }
 
 

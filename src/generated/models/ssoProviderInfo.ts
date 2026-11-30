@@ -9,4 +9,6 @@
 export interface SsoProviderInfo {
   id: string;
   name: string;
+  googleClientId?: string;
+  hostedDomain?: string;
 }

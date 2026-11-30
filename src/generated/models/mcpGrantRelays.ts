@@ -6,7 +6,4 @@
  * OpenAPI spec version: 1.0.0
  */
 
-export type CameraSettingsChannelsItem = {
-  channel?: number;
-  name?: string;
-};
+export type McpGrantRelays = {[key: string]: number[]};
