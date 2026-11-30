@@ -32,6 +32,7 @@ export interface HttpMcpServerOptions {
   allowedHosts?: readonly string[];
   trustProxy?: boolean;
   clientsFile?: string;
+  iconUrl?: string;
   policy: McpPolicy;
   consentRateLimit?: { windowMs: number; max: number };
   approveRateLimit?: { windowMs: number; max: number };
@@ -135,7 +136,10 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       token: auth.token,
       defaultGate,
     });
-    const mcpServer = createDoorkingMcpServer(client, effectivePolicy);
+    const mcpServer = createDoorkingMcpServer(client, effectivePolicy, {
+      websiteUrl: issuerUrl.origin,
+      iconUrl: opts.iconUrl,
+    });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => {
       void transport.close();
@@ -229,6 +233,7 @@ if (isDirectExecution()) {
     allowedHosts: cfg.allowedHosts,
     trustProxy: cfg.trustProxy,
     clientsFile: cfg.clientsFile,
+    iconUrl: cfg.iconUrl,
     policy: cfg.policy,
   });
 

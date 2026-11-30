@@ -594,6 +594,13 @@ test('Physical-only HTTP mode uses doorking:physical scope; 0.0.0.0 enforces def
     const client = new Client({ name: 'physical-only-client', version: '1.0.0' });
     await client.connect(transport);
     try {
+      const serverInfo = client.getServerVersion() as {
+        name?: string; title?: string; websiteUrl?: string; icons?: Array<{ src: string }>;
+      } | undefined;
+      assert.strictEqual(serverInfo?.title, 'DoorKing Gate Manager');
+      assert.strictEqual(serverInfo?.websiteUrl, mcpOrigin);
+      assert.ok(serverInfo?.icons?.some((i) => i.src === `${mcpOrigin}/pwa-512x512.png`));
+      assert.ok(serverInfo?.icons?.some((i) => i.src === `${mcpOrigin}/icon.svg`));
       const tools = (await client.listTools()).tools.map((t) => t.name);
       assert.ok(tools.includes('send_to_gate'));
       assert.ok(tools.includes('pulse_gate_relay'));

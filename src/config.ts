@@ -64,6 +64,7 @@ export interface HttpConfig {
   readonly allowedHosts: readonly string[];
   readonly trustProxy: boolean | undefined;
   readonly clientsFile: string;
+  readonly iconUrl: string | undefined;
   readonly policy: Readonly<McpPolicy>;
 }
 
@@ -82,6 +83,7 @@ export function loadHttpConfig(): Readonly<HttpConfig> {
   const trustProxy = optionalBoolEnv('MCP_TRUST_PROXY');
   const clientsFile = (process.env.MCP_CLIENTS_FILE || '').trim()
     || path.resolve(process.cwd(), 'data', 'oauth-clients.json');
+  const iconUrl = (process.env.MCP_ICON_URL || '').trim() || undefined;
   const policy: Readonly<McpPolicy> = Object.freeze({
     allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),
     allowPhysical: boolEnv('DOORKING_ALLOW_PHYSICAL', false),
@@ -95,6 +97,7 @@ export function loadHttpConfig(): Readonly<HttpConfig> {
     allowedHosts,
     trustProxy,
     clientsFile,
+    iconUrl,
     policy,
   });
 }
