@@ -4,18 +4,31 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { DoorkingApiClient, hashSendPreview, type SendPreview } from '../src/client.ts';
+import { DoorkingApiClient, hashSendPreview, type ResidentRow, type SendPreview } from '../src/client.ts';
+import { parsePort } from '../src/config.ts';
+import { generateSafeEntryCode, isWeakEntryCode } from '../src/entry-codes.ts';
+import { formatSensitiveResident, maskEntryCode, maskPhone, maskResident } from '../src/masking.ts';
 import { createDoorkingMcpServer, type McpPolicy } from '../src/server.ts';
 
 interface MockApiState {
   lastAuth: string;
-  calls: Array<{ method: string; url: string; body: unknown }>;
+  calls: Array<{ method: string; url: string; body: unknown; contentType?: string }>;
   preview: SendPreview;
+  portalBuzzEnabled: boolean;
+  txRows: Array<Record<string, unknown>>;
+  txNext: number | null;
+}
+
+function getToolText(res: unknown): string {
+  const first = ((res as { content?: Array<{ text?: string }> }).content)?.[0];
+  assert.ok(first && typeof first.text === 'string', 'expected text content block');
+  return first.text;
 }
 
 async function withMockApi(
   policy: McpPolicy,
   fn: (ctx: { mcp: Client; state: MockApiState }) => Promise<void>,
+  opts: { token?: string; portalBuzzEnabled?: boolean } = {},
 ) {
   const state: MockApiState = {
     lastAuth: '',
@@ -25,6 +38,22 @@ async function withMockApi(
       residentCounts: [1, 0],
       changes: [{ key: '101', label: '101 Smith, J', change: 'changed', fields: [{ field: 'Name', from: 'Smith, J', to: 'Smith, Jane' }] }],
     },
+    portalBuzzEnabled: opts.portalBuzzEnabled ?? true,
+    txRows: Array.from({ length: 60 }, (_, i) => ({
+      ts: 1700000000 - i * 60,
+      date: '2026-11-22',
+      time: `10:${String(i % 60).padStart(2, '0')}:00`,
+      minute: `20261122-10${String(i % 60).padStart(2, '0')}`,
+      eventType: 'Entry Code',
+      access: 'Admit',
+      name: `Resident ${i}`,
+      directoryCode: '101',
+      relay: '0',
+      number: '4829',
+      lookup: 'entryCode',
+      camera: false,
+    })),
+    txNext: null,
   };
 
   const server = http.createServer((req, res) => {
@@ -33,16 +62,54 @@ async function withMockApi(
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
-      const body = raw ? JSON.parse(raw) : undefined;
-      state.calls.push({ method: req.method || 'GET', url: req.url || '/', body });
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+      state.calls.push({
+        method: req.method || 'GET',
+        url: req.url || '/',
+        body,
+        contentType: req.headers['content-type'],
+      });
 
       const send = (status: number, payload: unknown) => {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(payload));
       };
 
+      if (req.method === 'GET' && req.url === '/api/gates') {
+        return send(200, {
+          gates: [{ phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'resident' }],
+        });
+      }
       if (req.method === 'GET' && req.url === '/api/gates/5550100') {
         return send(200, { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' });
+      }
+      if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/me') {
+        return send(200, {
+          gate: { phoneNumber: '5550100', siteName: 'Main Gate' },
+          unit: { directoryCode: '101', name: 'Smith, J' },
+          portal: {
+            buzzEnabled: state.portalBuzzEnabled,
+            requirePasskeyForBuzz: false,
+            buzzRelayLabels: [{ relay: 0, name: 'Main Entry' }],
+            allBuzzRelayLabels: [
+              { relay: 0, name: 'Main Entry' },
+              { relay: 2, name: 'Service Gate' },
+            ],
+          },
+        });
+      }
+      if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/status') {
+        return send(200, { available: true, percent: null, cooldownSeconds: 0 });
+      }
+      if (req.method === 'POST' && req.url === '/api/portal/gates/5550100/buzz') {
+        return send(200, { ok: true, alreadyOpen: false });
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/api/portal/gates/5550100/activity')) {
+        return send(200, {
+          rows: [
+            { date: '2026-11-22', time: '09:15:00', source: 'portal', eventType: 'Buzz', access: 'Admit', relay: '0' },
+          ],
+        });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/residents') {
         return send(200, {
@@ -50,6 +117,7 @@ async function withMockApi(
             directoryCode: '101', name: 'Smith, J', type: 'Resident', hidden: false,
             areaCode: '214', areaCodeIndex: 0, phone: '5550142', entryCode: '4829',
             securityLevel: 1, elevatorRef: '', floor: '', cards: ['10234'], entryOffset: 0, recordOffset: 0, note: 'Front',
+            email: 'smith@example.com',
           }],
           unassignedCards: [], areaCodes: [], emptyCodes: ['102'], dirDigits: 3,
           cache: { exists: true, edited: true, conflicts: [] }, pulled: '2026-11-22T00:00:00Z', saved: '2026-11-22T00:01:00Z', duplicates: [],
@@ -61,8 +129,12 @@ async function withMockApi(
             directoryCode: '101', name: 'Smith, J', type: 'Resident', hidden: false,
             areaCode: '214', areaCodeIndex: 0, phone: '5550142', entryCode: '4829',
             securityLevel: 1, elevatorRef: '', floor: '', cards: ['10234'], entryOffset: 0, recordOffset: 0, note: 'Front',
+            email: 'smith@example.com',
           },
         });
+      }
+      if (req.method === 'DELETE' && req.url === '/api/gates/5550100/residents/101') {
+        return send(200, { ok: true });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/residents/101/history') {
         return send(200, { changes: [{ id: 'ev1', summary: 'Edited 101' }] });
@@ -71,13 +143,22 @@ async function withMockApi(
         return send(201, { changed: { 'names.bin': [1] } });
       }
       if (req.method === 'PUT' && req.url === '/api/gates/5550100/residents/999/note') {
-        return send(200, { note: body.note });
+        return send(200, { note: body?.note });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/residents/999') {
         return send(200, {
           directoryCode: '999', name: 'Test Vendor', type: 'Vendor', hidden: true,
           areaCode: '', areaCodeIndex: null, phone: '', entryCode: '', securityLevel: 1,
           elevatorRef: '', floor: '', cards: [], entryOffset: 0, recordOffset: 0, note: 'vendor note',
+        });
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/api/gates/5550100/data')) {
+        return send(200, {
+          transactions: {
+            updated: '2026-11-22T12:00:00Z',
+            rows: state.txRows,
+            next: state.txNext,
+          },
         });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/prefs') {
@@ -113,7 +194,7 @@ async function withMockApi(
 
   const client = new DoorkingApiClient({
     baseUrl: `http://127.0.0.1:${port}`,
-    token: 'dkg_0123456789ab_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    token: opts.token ?? 'dkg_test_token',
     defaultGate: '5550100',
   });
   const mcpServer = createDoorkingMcpServer(client, policy);
@@ -145,42 +226,51 @@ test('default read-only MCP hides write/physical tools, masks PII in search, and
     state.preview = { changedBlocks: {}, residentCounts: [1, 0], changes: [] };
     const cleanPrev = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
     assert.ok(!cleanPrev.isError);
-    const cleanJson = JSON.parse((cleanPrev.content as Array<{ text: string }>)[0].text);
+    const cleanJson = JSON.parse(getToolText(cleanPrev)) as { hasPendingChanges: boolean; diffHash: string | null };
     assert.strictEqual(cleanJson.hasPendingChanges, false);
     assert.strictEqual(cleanJson.diffHash, null);
 
     // Relay status joins human labels from /prefs
     const relayRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
-    const relayJson = JSON.parse((relayRes.content as Array<{ text: string }>)[0].text);
-    assert.strictEqual(relayJson.relays[0].name, 'Main Entry');
+    const relayJson = JSON.parse(getToolText(relayRes)) as { relays: Array<{ name: string }> };
+    assert.strictEqual(relayJson.relays[0]?.name, 'Main Entry');
 
     const searchRes = await mcp.callTool({ name: 'search_directory', arguments: { query: 'smith' } });
-    const searchJson = JSON.parse((searchRes.content as Array<{ text: string }>)[0].text);
-    assert.strictEqual(searchJson.entries[0].entryCodeMasked, '••••');
-    assert.strictEqual(searchJson.entries[0].entryCode, undefined);
-    assert.strictEqual(searchJson.entries[0].phoneMasked, '•••-•••-0142');
-    assert.strictEqual(state.lastAuth, 'Bearer dkg_0123456789ab_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
+    const searchJson = JSON.parse(getToolText(searchRes)) as {
+      entries: Array<{ entryCodeMasked?: string; entryCode?: string; phoneMasked?: string; email?: string }>;
+    };
+    assert.strictEqual(searchJson.entries[0]?.entryCodeMasked, '••••');
+    assert.strictEqual(searchJson.entries[0]?.entryCode, undefined);
+    assert.strictEqual(searchJson.entries[0]?.email, undefined);
+    assert.strictEqual(searchJson.entries[0]?.phoneMasked, '•••-•••-0142');
+    assert.strictEqual(state.lastAuth, 'Bearer dkg_test_token');
 
     const detailRes = await mcp.callTool({ name: 'get_resident_details', arguments: { directoryCode: '101', includeSensitive: true } });
-    const detailJson = JSON.parse((detailRes.content as Array<{ text: string }>)[0].text);
+    const detailJson = JSON.parse(getToolText(detailRes)) as {
+      entry: { entryCode: string; phone: string; email: string }; recentChanges: unknown[];
+    };
     assert.strictEqual(detailJson.entry.entryCode, '4829');
     assert.strictEqual(detailJson.entry.phone, '5550142');
+    assert.strictEqual(detailJson.entry.email, 'smith@example.com');
     assert.strictEqual(detailJson.recentChanges.length, 1);
 
     const summaryResource = await mcp.readResource({ uri: 'doorking://gates/5550100/summary' });
-    const summaryJson = JSON.parse((summaryResource.contents[0] as { text: string }).text);
+    const firstContent = summaryResource.contents[0] as { text?: string } | undefined;
+    assert.ok(firstContent?.text);
+    const summaryJson = JSON.parse(firstContent.text) as { residentsCount: number };
     assert.strictEqual(summaryJson.residentsCount, 1);
 
     const prompt = await mcp.getPrompt({ name: 'review-before-send', arguments: { phone: '5550100' } });
-    assert.ok(prompt.messages[0].content.type === 'text');
-    assert.match(prompt.messages[0].content.text, /diffHash/);
+    const firstMsg = prompt.messages[0];
+    assert.ok(firstMsg && firstMsg.content.type === 'text');
+    assert.match(firstMsg.content.text, /diffHash/);
   });
 });
 
-test('physical mode enforces exact diffHash on send_to_gate and momentary open on pulse_gate_relay', async () => {
+test('physical mode enforces exact diffHash on send_to_gate, omits body on DELETE, and pulses relay safely', async () => {
   await withMockApi({ allowWorkingCopyWrites: true, allowPhysical: true }, async ({ mcp, state }) => {
     const previewRes = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
-    const previewJson = JSON.parse((previewRes.content as Array<{ text: string }>)[0].text);
+    const previewJson = JSON.parse(getToolText(previewRes)) as { diffHash: string };
     assert.strictEqual(previewJson.diffHash, hashSendPreview(state.preview));
 
     // Stale/wrong diffHash must be refused without calling POST /send.
@@ -199,6 +289,14 @@ test('physical mode enforces exact diffHash on send_to_gate and momentary open o
     const notePut = state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/residents/999/note'));
     assert.deepStrictEqual(notePut?.body, { note: 'vendor note' });
 
+    // DELETE omits Content-Type and body when no body is sent
+    const delRes = await mcp.callTool({ name: 'delete_directory_entry', arguments: { directoryCode: '101' } });
+    assert.ok(!delRes.isError);
+    const delCall = state.calls.find((c) => c.method === 'DELETE' && c.url.endsWith('/residents/101'));
+    assert.ok(delCall);
+    assert.strictEqual(delCall.body, undefined);
+    assert.strictEqual(delCall.contentType, undefined);
+
     // Exact diffHash succeeds and sends { confirm: true }.
     const goodSend = await mcp.callTool({ name: 'send_to_gate', arguments: { expectedDiffHash: previewJson.diffHash } });
     assert.ok(!goodSend.isError);
@@ -211,4 +309,176 @@ test('physical mode enforces exact diffHash on send_to_gate and momentary open o
     const relayCall = state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'));
     assert.deepStrictEqual(relayCall?.body, { '0': true, holdMinutes: 1 });
   });
+});
+
+test('resident-only mode hides staff tools and exposes explicitly granted hidden relays via allBuzzRelayLabels', async () => {
+  await withMockApi(
+    {
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      residentOnly: true,
+      grantedRelays: { '5550100': [2] },
+      allowResidentActivity: false,
+    },
+    async ({ mcp, state }) => {
+      const tools = (await mcp.listTools()).tools.map((t) => t.name);
+      assert.deepStrictEqual(tools.sort(), ['list_my_gate_entrances', 'open_my_gate']);
+      assert.ok(!tools.includes('list_gates'));
+      assert.ok(!tools.includes('search_directory'));
+      assert.ok(!tools.includes('get_my_recent_activity'));
+
+      const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!entRes.isError);
+      const entJson = JSON.parse(getToolText(entRes)) as {
+        entrances: Array<{ relays: Array<{ relay: number; name: string }> }>;
+      };
+      assert.deepStrictEqual(entJson.entrances[0]?.relays, [{ relay: 2, name: 'Service Gate' }]);
+
+      const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relayName: 'Service Gate' } });
+      assert.ok(!openRes.isError);
+      const buzzCall = state.calls.find((c) => c.method === 'POST' && c.url === '/api/portal/gates/5550100/buzz');
+      assert.deepStrictEqual(buzzCall?.body, { relay: 2, code: '101' });
+    },
+    { token: 'dks_resident_token' },
+  );
+});
+
+test('activity-only grant registers get_my_recent_activity and resolves gate independently of grantedRelays', async () => {
+  await withMockApi(
+    {
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      residentOnly: true,
+      grantedRelays: {},
+      allowResidentActivity: true,
+    },
+    async ({ mcp }) => {
+      const tools = (await mcp.listTools()).tools.map((t) => t.name);
+      assert.ok(tools.includes('get_my_recent_activity'));
+      assert.ok(!tools.includes('list_gates'));
+
+      const actRes = await mcp.callTool({ name: 'get_my_recent_activity', arguments: {} });
+      assert.ok(!actRes.isError);
+      const actJson = JSON.parse(getToolText(actRes)) as {
+        gateName: string; unitCode: string; rows: Array<{ eventType: string }>;
+      };
+      assert.strictEqual(actJson.gateName, 'Main Gate');
+      assert.strictEqual(actJson.unitCode, '101');
+      assert.strictEqual(actJson.rows[0]?.eventType, 'Portal Open');
+    },
+    { token: 'dks_resident_activity_only', portalBuzzEnabled: false },
+  );
+});
+
+test('directoryCode rejects path traversal and non-digit inputs before hitting the API', async () => {
+  await withMockApi({ allowWorkingCopyWrites: true, allowPhysical: false }, async ({ mcp, state }) => {
+    for (const badCode of ['../settings', '101/../../relays', 'abc', '']) {
+      const r1 = await mcp.callTool({ name: 'get_resident_details', arguments: { directoryCode: badCode } });
+      assert.strictEqual(r1.isError, true, `get_resident_details should reject "${badCode}"`);
+      const r2 = await mcp.callTool({ name: 'upsert_directory_entry', arguments: { mode: 'update', directoryCode: badCode, name: 'Test' } });
+      assert.strictEqual(r2.isError, true, `upsert_directory_entry should reject "${badCode}"`);
+      const r3 = await mcp.callTool({ name: 'delete_directory_entry', arguments: { directoryCode: badCode } });
+      assert.strictEqual(r3.isError, true, `delete_directory_entry should reject "${badCode}"`);
+    }
+    assert.strictEqual(state.calls.length, 0, 'invalid directoryCode must never issue HTTP requests');
+  });
+});
+
+test('query_transactions supports offset pagination across a 60-match batch and masks entry codes', async () => {
+  await withMockApi({ allowWorkingCopyWrites: false, allowPhysical: false }, async ({ mcp }) => {
+    const p1 = await mcp.callTool({ name: 'query_transactions', arguments: { eventType: 'Entry Code', limit: 25, offset: 0 } });
+    const j1 = JSON.parse(getToolText(p1)) as {
+      totalMatches: number; offset: number; hasMore: boolean; nextOffset: number | null;
+      rows: Array<{ name: string; number: string }>;
+    };
+    assert.strictEqual(j1.totalMatches, 60);
+    assert.strictEqual(j1.offset, 0);
+    assert.strictEqual(j1.rows.length, 25);
+    assert.strictEqual(j1.hasMore, true);
+    assert.strictEqual(j1.nextOffset, 25);
+    assert.strictEqual(j1.rows[0]?.name, 'Resident 0');
+    assert.strictEqual(j1.rows[0]?.number, '••••');
+
+    const p2 = await mcp.callTool({ name: 'query_transactions', arguments: { eventType: 'Entry Code', limit: 25, offset: 25 } });
+    const j2 = JSON.parse(getToolText(p2)) as {
+      hasMore: boolean; nextOffset: number | null; rows: Array<{ name: string }>;
+    };
+    assert.strictEqual(j2.rows.length, 25);
+    assert.strictEqual(j2.hasMore, true);
+    assert.strictEqual(j2.nextOffset, 50);
+    assert.strictEqual(j2.rows[0]?.name, 'Resident 25');
+
+    const p3 = await mcp.callTool({ name: 'query_transactions', arguments: { eventType: 'Entry Code', limit: 25, offset: 50 } });
+    const j3 = JSON.parse(getToolText(p3)) as {
+      hasMore: boolean; nextOffset: number | null; rows: Array<{ name: string }>;
+    };
+    assert.strictEqual(j3.rows.length, 10);
+    assert.strictEqual(j3.hasMore, false);
+    assert.strictEqual(j3.nextOffset, null);
+    assert.strictEqual(j3.rows[0]?.name, 'Resident 50');
+    assert.strictEqual(j3.rows[9]?.name, 'Resident 59');
+  });
+});
+
+test('masking, entry-codes, and config port validation unit tests', () => {
+  assert.strictEqual(maskEntryCode('4829'), '••••');
+  assert.strictEqual(maskEntryCode(''), '');
+  assert.strictEqual(maskEntryCode(null), '');
+  assert.strictEqual(maskPhone('214', '5550142'), '•••-•••-0142');
+  assert.strictEqual(maskPhone('', '1234'), '••••');
+  assert.strictEqual(maskPhone('', ''), '');
+
+  const row: ResidentRow = {
+    directoryCode: '101',
+    name: 'Smith, J',
+    type: 'Resident',
+    hidden: false,
+    areaCode: '214',
+    areaCodeIndex: 0,
+    phone: '5550142',
+    entryCode: '4829',
+    securityLevel: 1,
+    elevatorRef: '',
+    floor: '',
+    cards: ['10234'],
+    entryOffset: 0,
+    recordOffset: 0,
+    note: 'VIP',
+    email: 'smith@example.com',
+    portalEnabled: true,
+  };
+  const masked = maskResident(row);
+  assert.strictEqual(masked.phoneMasked, '•••-•••-0142');
+  assert.strictEqual(masked.entryCodeMasked, '••••');
+  assert.strictEqual(masked.hasEntryCode, true);
+  assert.strictEqual(masked.entryCode, undefined);
+  assert.strictEqual(masked.phone, undefined);
+  assert.strictEqual(masked.email, undefined);
+
+  const sensitive = formatSensitiveResident(row);
+  assert.strictEqual(sensitive.phone, '5550142');
+  assert.strictEqual(sensitive.entryCode, '4829');
+  assert.strictEqual(sensitive.email, 'smith@example.com');
+
+  assert.strictEqual(isWeakEntryCode('1111'), true);
+  assert.strictEqual(isWeakEntryCode('1234'), true);
+  assert.strictEqual(isWeakEntryCode('9876'), true);
+  assert.strictEqual(isWeakEntryCode('2026'), true);
+  assert.strictEqual(isWeakEntryCode('1212'), true);
+  assert.strictEqual(isWeakEntryCode('1221'), true);
+  assert.strictEqual(isWeakEntryCode('1122'), true);
+  assert.strictEqual(isWeakEntryCode('123'), true);
+  assert.strictEqual(isWeakEntryCode('4829'), false);
+
+  const used = ['4829', '5913'];
+  const generated = generateSafeEntryCode(used);
+  assert.match(generated, /^\d{4}$/);
+  assert.ok(!used.includes(generated));
+  assert.strictEqual(isWeakEntryCode(generated), false);
+
+  assert.strictEqual(parsePort(undefined, 8081), 8081);
+  assert.strictEqual(parsePort('9000'), 9000);
+  assert.throws(() => parsePort('0'), /Invalid MCP_PORT/);
+  assert.throws(() => parsePort('70000'), /Invalid MCP_PORT/);
+  assert.throws(() => parsePort('abc'), /Invalid MCP_PORT/);
 });

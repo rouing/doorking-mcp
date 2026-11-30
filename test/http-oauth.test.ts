@@ -5,37 +5,104 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { createDoorkingHttpApp } from '../src/http.ts';
+import { createDoorkingHttpApp, createDoorkingHttpServer } from '../src/http.ts';
+import type { McpGrantData } from '../src/oauth.ts';
 
-test('Streamable HTTP MCP: OAuth 2.1 metadata, DCR + PKCE authorization flow, and authenticated tool call', async () => {
-  const validToken = `dks_${'a'.repeat(64)}`;
-  const mockApi = http.createServer((req, res) => {
+function extractCookiePair(setCookie: string | null, name: string): string | null {
+  if (!setCookie) return null;
+  const re = new RegExp(`(?:^|,\\s*)${name}=([^;]+)`);
+  const m = re.exec(setCookie);
+  return m?.[1] ? `${name}=${m[1]}` : null;
+}
+
+interface MockApiOptions {
+  validToken?: string;
+  sessionRevoked?: boolean;
+  omitMcpGrant?: boolean;
+  onMintBearer?: (body: Record<string, unknown>) => McpGrantData;
+}
+
+async function createMockApi(opts: MockApiOptions = {}) {
+  const state = {
+    validToken: opts.validToken ?? `dks_${'a'.repeat(64)}`,
+    ungrantedToken: `dks_${'b'.repeat(64)}`,
+    sessionRevoked: opts.sessionRevoked ?? false,
+    omitMcpGrant: opts.omitMcpGrant ?? false,
+    lastMintBody: null as Record<string, unknown> | null,
+    passwordPostCalls: 0,
+    grantedByToken: new Map<string, McpGrantData>(),
+  };
+
+  const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
-      const send = (code: number, body: unknown) => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const send = (code: number, payload: unknown) => {
         res.writeHead(code, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(body));
+        res.end(JSON.stringify(payload));
       };
+
       if (req.method === 'POST' && req.url === '/api/session') {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (body.user === 'alice' && body.password === 'correct-horse-battery') {
-          return send(200, { ok: true, token: validToken });
+        state.passwordPostCalls += 1;
+        return send(200, { ok: true, token: state.validToken });
+      }
+      if (req.method === 'POST' && req.url === '/api/session/mint-bearer') {
+        if (!String(req.headers.cookie || '').includes('sid=browser-session')) {
+          return send(401, { error: 'Not signed in' });
         }
-        return send(401, { error: 'Wrong username or password' });
+        state.lastMintBody = body;
+        const grant: McpGrantData = opts.onMintBearer
+          ? opts.onMintBearer(body)
+          : {
+              clientName: String(body.clientName || 'Test MCP Client'),
+              scopes: Array.isArray(body.scopes) ? (body.scopes as string[]) : ['doorking:read'],
+              relays: (body.relays as Record<string, number[]>) || {},
+              allowActivity: Boolean(body.allowActivity),
+            };
+        state.grantedByToken.set(state.validToken, grant);
+        return send(200, {
+          ok: true,
+          token: state.validToken,
+          user: 'alice',
+          mcpGrant: grant,
+        });
       }
       if (req.method === 'GET' && req.url === '/api/session') {
-        if (req.headers.authorization === `Bearer ${validToken}`) {
-          return send(200, { loggedIn: true, user: 'alice' });
+        const auth = String(req.headers.authorization || '');
+        if (auth === `Bearer ${state.validToken}`) {
+          if (state.sessionRevoked) return send(200, { loggedIn: false });
+          const grant = state.omitMcpGrant ? null : state.grantedByToken.get(state.validToken) ?? null;
+          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, mcpGrant: grant });
         }
-        return send(200, { loggedIn: false });
+        if (auth === `Bearer ${state.ungrantedToken}`) {
+          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, mcpGrant: null });
+        }
+        if (String(req.headers.cookie || '').includes('sid=browser-session')) {
+          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, sso: [] });
+        }
+        return send(200, { loggedIn: false, sso: [] });
+      }
+      if (req.method === 'GET' && req.url === '/api/me') {
+        return send(200, {
+          portalRelays: [
+            { phone: '5550100', siteName: 'Main Gate', relays: [{ relay: 0, name: 'Entry', hidden: false }] },
+          ],
+        });
+      }
+      if (req.method === 'DELETE' && req.url === '/api/session') {
+        state.sessionRevoked = true;
+        return send(200, { ok: true });
       }
       if (req.method === 'GET' && req.url === '/api/gates') {
-        if (req.headers.authorization !== `Bearer ${validToken}`) return send(401, { error: 'Not logged in' });
-        return send(200, { gates: [{ phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' }] });
+        if (req.headers.authorization !== `Bearer ${state.validToken}`) return send(401, { error: 'Not logged in' });
+        return send(200, {
+          gates: [{ phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' }],
+        });
       }
       if (req.method === 'GET' && req.url === '/api/key-info') {
-        if (req.headers.authorization === 'Bearer dkg_0123456789ab_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB') {
+        if (req.headers.authorization === 'Bearer dkg_editor_key_123') {
           return send(200, {
             id: '0123456789ab',
             phone: '5550100',
@@ -53,17 +120,66 @@ test('Streamable HTTP MCP: OAuth 2.1 metadata, DCR + PKCE authorization flow, an
     });
   });
 
-  await new Promise<void>((resolve) => mockApi.listen(0, '127.0.0.1', resolve));
-  const apiPort = (mockApi.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    state,
+    port,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
 
-  // Bind MCP HTTP app on ephemeral port
+async function startConsentFlow(asMeta: { registration_endpoint: string; authorization_endpoint: string }, scope = 'doorking:read') {
+  const reg = await (await fetch(asMeta.registration_endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Test MCP Client',
+      redirect_uris: ['http://127.0.0.1:9999/cb'],
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    }),
+  })).json() as { client_id: string };
+
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const authUrl = new URL(asMeta.authorization_endpoint);
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('client_id', reg.client_id);
+  authUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:9999/cb');
+  authUrl.searchParams.set('code_challenge', challenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
+  authUrl.searchParams.set('state', 'xyz123');
+  authUrl.searchParams.set('scope', scope);
+
+  const authRes = await fetch(authUrl, { redirect: 'manual' });
+  assert.strictEqual(authRes.status, 302);
+  const consentPath = authRes.headers.get('location')!;
+  const consentCookie = extractCookiePair(authRes.headers.get('set-cookie'), 'dk_mcp_consent');
+  assert.ok(consentCookie, 'authorize sets dk_mcp_consent cookie');
+  const consentId = consentPath.split('/').pop()!;
+  return { clientId: reg.client_id, verifier, consentPath, consentId, consentCookie, authRes };
+}
+
+test('Streamable HTTP MCP: 2-step use_session=1 mint-bearer flow, security headers, instant revocation, and dkg_ API key', async () => {
+  const api = await createMockApi();
+  const handle = createDoorkingHttpServer({
+    port: 0,
+    host: '127.0.0.1',
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: 'http://127.0.0.1:1', // placeholder, replaced below with createDoorkingHttpApp on known port
+    policy: { allowWorkingCopyWrites: true, allowPhysical: false },
+  });
+  await handle.stop();
+
   const mcpServer = http.createServer();
   await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
   const mcpPort = (mcpServer.address() as AddressInfo).port;
   const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
 
-  const { app } = createDoorkingHttpApp({
-    apiBaseUrl: `http://127.0.0.1:${apiPort}`,
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
     publicIssuerUrl: mcpOrigin,
     host: '127.0.0.1',
     policy: { allowWorkingCopyWrites: true, allowPhysical: false },
@@ -71,84 +187,98 @@ test('Streamable HTTP MCP: OAuth 2.1 metadata, DCR + PKCE authorization flow, an
   mcpServer.on('request', app);
 
   try {
-    // 1. OAuth 2.0 Protected Resource Metadata (RFC 9728) & AS Metadata (RFC 8414)
-    const prm = await (await fetch(`${mcpOrigin}/.well-known/oauth-protected-resource/mcp`)).json() as { resource: string; authorization_servers: string[] };
+    // 1. OAuth metadata
+    const prm = await (await fetch(`${mcpOrigin}/.well-known/oauth-protected-resource/mcp`)).json() as {
+      resource: string; authorization_servers: string[];
+    };
     assert.strictEqual(prm.resource, `${mcpOrigin}/mcp`);
     assert.ok(prm.authorization_servers.length >= 1);
 
     const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
-      authorization_endpoint: string; token_endpoint: string; registration_endpoint: string;
+      authorization_endpoint: string; token_endpoint: string; registration_endpoint: string; scopes_supported: string[];
     };
     assert.ok(asMeta.authorization_endpoint.endsWith('/authorize'));
     assert.ok(asMeta.token_endpoint.endsWith('/token'));
+    assert.ok(asMeta.scopes_supported.includes('doorking:stage'));
+    assert.ok(!asMeta.scopes_supported.includes('doorking:physical'));
 
     // 2. Unauthenticated POST /mcp returns 401 with WWW-Authenticate resource_metadata
-    const unauth = await fetch(`${mcpOrigin}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const unauth = await fetch(`${mcpOrigin}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
     assert.strictEqual(unauth.status, 401);
     assert.match(unauth.headers.get('www-authenticate') || '', /resource_metadata=/);
 
-    // 3. Dynamic Client Registration (RFC 7591)
-    const reg = await (await fetch(asMeta.registration_endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_name: 'Test MCP Client',
-        redirect_uris: ['http://127.0.0.1:9999/cb'],
-        grant_types: ['authorization_code'],
-        response_types: ['code'],
-        token_endpoint_auth_method: 'none',
-      }),
-    })).json() as { client_id: string };
-    assert.match(reg.client_id, /^dkmcp_/);
+    // 3. Start authorization -> consent binding cookie + Step 1 & Step 2 consent pages
+    const flow = await startConsentFlow(asMeta);
+    assert.strictEqual(flow.authRes.headers.get('x-frame-options'), 'DENY');
+    assert.strictEqual(flow.authRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(flow.authRes.headers.get('set-cookie') || '', /HttpOnly/i);
+    assert.match(flow.authRes.headers.get('set-cookie') || '', /SameSite=Strict/i);
 
-    // 4. PKCE authorize -> consent -> token exchange
-    const verifier = crypto.randomBytes(32).toString('base64url');
-    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-    const authUrl = new URL(asMeta.authorization_endpoint);
-    authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('client_id', reg.client_id);
-    authUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:9999/cb');
-    authUrl.searchParams.set('code_challenge', challenge);
-    authUrl.searchParams.set('code_challenge_method', 'S256');
-    authUrl.searchParams.set('state', 'xyz123');
-    authUrl.searchParams.set('scope', 'doorking:read');
+    // Step 1 (logged out) shows redirect host and puts Continue before Deny in DOM order
+    const step1Res = await fetch(`${mcpOrigin}${flow.consentPath}`, {
+      headers: { Cookie: flow.consentCookie },
+    });
+    assert.strictEqual(step1Res.status, 200);
+    assert.strictEqual(step1Res.headers.get('x-frame-options'), 'DENY');
+    assert.match(step1Res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+    assert.strictEqual(step1Res.headers.get('cache-control'), 'no-store');
+    const step1Html = await step1Res.text();
+    assert.match(step1Html, /127\.0\.0\.1:9999/, 'displays redirect_uri host');
+    assert.ok(step1Html.indexOf('id="pwNextBtn"') < step1Html.indexOf('value="deny"'), 'Continue precedes Deny in DOM order');
+    assert.match(step1Html, /form\.addEventListener\('submit'/, 'Step 1 attaches handler to form submit event');
 
-    const consentHtml = await (await fetch(authUrl)).text();
-    const consentId = /name="consent_id" value="([^"]+)"/.exec(consentHtml)?.[1];
-    assert.ok(consentId, 'consent page renders consent_id');
+    // Step 2 (logged in with sid cookie) shows Authorize before Deny in DOM order and use_session=1
+    const step2Res = await fetch(`${mcpOrigin}${flow.consentPath}`, {
+      headers: { Cookie: `${flow.consentCookie}; sid=browser-session` },
+    });
+    assert.strictEqual(step2Res.status, 200);
+    const step2Html = await step2Res.text();
+    assert.match(step2Html, /name="use_session" value="1"/);
+    assert.ok(step2Html.indexOf('value="approve"') < step2Html.indexOf('value="deny"'), 'Authorize precedes Deny in DOM order');
 
+    // Approve via 2-step use_session=1 -> calls /api/session/mint-bearer
     const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
       method: 'POST',
       redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: `${flow.consentCookie}; sid=browser-session`,
+      },
       body: new URLSearchParams({
-        consent_id: consentId!,
-        user: 'alice',
-        password: 'correct-horse-battery',
+        consent_id: flow.consentId,
+        use_session: '1',
         decision: 'approve',
       }),
     });
     assert.strictEqual(approveRes.status, 302);
+    assert.ok(api.state.lastMintBody, 'mint-bearer was called');
+    assert.strictEqual(api.state.passwordPostCalls, 0, 'legacy password POST /api/session is never called');
     const loc = new URL(approveRes.headers.get('location')!);
     assert.strictEqual(loc.searchParams.get('state'), 'xyz123');
     const authCode = loc.searchParams.get('code')!;
     assert.ok(authCode);
 
+    // Token exchange
     const tokenRes = await (await fetch(asMeta.token_endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
-        client_id: reg.client_id,
+        client_id: flow.clientId,
         code: authCode,
         redirect_uri: 'http://127.0.0.1:9999/cb',
-        code_verifier: verifier,
+        code_verifier: flow.verifier,
       }),
     })).json() as { access_token: string; scope: string };
-    assert.strictEqual(tokenRes.access_token, validToken);
+    assert.strictEqual(tokenRes.access_token, api.state.validToken);
     assert.strictEqual(tokenRes.scope, 'doorking:read');
 
-    // 5. Connect official StreamableHTTPClientTransport with OAuth bearer token & call list_gates
+    // Authenticated MCP tool call
     const transport = new StreamableHTTPClientTransport(new URL(`${mcpOrigin}/mcp`), {
       requestInit: { headers: { Authorization: `Bearer ${tokenRes.access_token}` } },
     });
@@ -159,15 +289,40 @@ test('Streamable HTTP MCP: OAuth 2.1 metadata, DCR + PKCE authorization flow, an
       assert.ok(tools.includes('list_gates'));
       assert.ok(!tools.includes('upsert_directory_entry'), 'doorking:read scope must not expose Tier 1 writes');
       const gatesRes = await client.callTool({ name: 'list_gates', arguments: {} });
-      const parsed = JSON.parse((gatesRes.content as Array<{ text: string }>)[0].text);
-      assert.strictEqual(parsed.gates[0].siteName, 'Main Gate');
+      const firstBlock = (gatesRes.content as Array<{ text: string }>)[0];
+      assert.ok(firstBlock);
+      const parsed = JSON.parse(firstBlock.text) as { gates: Array<{ siteName: string }> };
+      assert.strictEqual(parsed.gates[0]?.siteName, 'Main Gate');
     } finally {
       await client.close();
     }
 
-    // 6. Direct scoped dkg_ API key auto-discovers gate & staging scope via /api/key-info
+    // Instant revocation: immediately after API revokes session, POST /mcp returns 401 (no stale verifyCache!)
+    api.state.sessionRevoked = true;
+    const afterRevoke = await fetch(`${mcpOrigin}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tokenRes.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.strictEqual(afterRevoke.status, 401, 'revocation takes effect immediately without cache lag');
+
+    // Fail-closed: dks_ token without mcpGrant is rejected with 401
+    const noGrantRes = await fetch(`${mcpOrigin}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${api.state.ungrantedToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.strictEqual(noGrantRes.status, 401, 'dks_ token without mcpGrant fails closed');
+
+    // Direct scoped dkg_ API key continues working
     const apiKeyTransport = new StreamableHTTPClientTransport(new URL(`${mcpOrigin}/mcp`), {
-      requestInit: { headers: { Authorization: 'Bearer dkg_0123456789ab_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' } },
+      requestInit: { headers: { Authorization: 'Bearer dkg_editor_key_123' } },
     });
     const keyClient = new Client({ name: 'apikey-http-client', version: '1.0.0' });
     await keyClient.connect(apiKeyTransport);
@@ -176,13 +331,274 @@ test('Streamable HTTP MCP: OAuth 2.1 metadata, DCR + PKCE authorization flow, an
       assert.ok(tools.includes('upsert_directory_entry'), 'staging-scoped editor key enables Tier 1 working-copy writes');
       assert.ok(!tools.includes('send_to_gate'), 'physical tools remain disabled');
       const gatesRes = await keyClient.callTool({ name: 'list_gates', arguments: {} });
-      const parsed = JSON.parse((gatesRes.content as Array<{ text: string }>)[0].text);
-      assert.strictEqual(parsed.gates[0].phoneNumber, '5550100');
+      const firstBlock = (gatesRes.content as Array<{ text: string }>)[0];
+      assert.ok(firstBlock);
+      const parsed = JSON.parse(firstBlock.text) as { gates: Array<{ phoneNumber: string }> };
+      assert.strictEqual(parsed.gates[0]?.phoneNumber, '5550100');
     } finally {
       await keyClient.close();
     }
   } finally {
+    stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
-    await new Promise<void>((resolve) => mockApi.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('OAuth 2.1 security: CSRF cookie, Origin check, legacy password rejection, decision=deny, and redirect_uri mismatch -> 400 invalid_grant', async () => {
+  const api = await createMockApi();
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
+
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: true, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; token_endpoint: string; registration_endpoint: string;
+    };
+
+    const flow = await startConsentFlow(asMeta);
+
+    // Missing consent cookie on GET /oauth/consent/:id -> 403
+    const noCookieConsent = await fetch(`${mcpOrigin}${flow.consentPath}`);
+    assert.strictEqual(noCookieConsent.status, 403);
+
+    // Wrong consent cookie on GET /oauth/consent/:id -> 403
+    const badCookieConsent = await fetch(`${mcpOrigin}${flow.consentPath}`, {
+      headers: { Cookie: 'dk_mcp_consent=wrong-binding' },
+    });
+    assert.strictEqual(badCookieConsent.status, 403);
+
+    // Missing or mismatched Origin on POST /oauth/approve -> 403
+    const badOrigin = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'https://evil.example',
+        Cookie: `${flow.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({ consent_id: flow.consentId, use_session: '1', decision: 'approve' }),
+    });
+    assert.strictEqual(badOrigin.status, 403);
+
+    // Wrong consent cookie on POST /oauth/approve -> 403
+    const badCookieApprove = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: 'dk_mcp_consent=wrong; sid=browser-session',
+      },
+      body: new URLSearchParams({ consent_id: flow.consentId, use_session: '1', decision: 'approve' }),
+    });
+    assert.strictEqual(badCookieApprove.status, 403);
+
+    // Legacy password POST (without use_session=1) -> 400 and never calls /api/session
+    const legacyRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: flow.consentCookie,
+      },
+      body: new URLSearchParams({ consent_id: flow.consentId, user: 'alice', password: 'secret', decision: 'approve' }),
+    });
+    assert.strictEqual(legacyRes.status, 400);
+    assert.strictEqual(api.state.passwordPostCalls, 0);
+
+    // decision=deny -> 302 with error=access_denied and state
+    const denyRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: flow.consentCookie,
+      },
+      body: new URLSearchParams({ consent_id: flow.consentId, decision: 'deny' }),
+    });
+    assert.strictEqual(denyRes.status, 302);
+    const denyLoc = new URL(denyRes.headers.get('location')!);
+    assert.strictEqual(denyLoc.searchParams.get('error'), 'access_denied');
+    assert.strictEqual(denyLoc.searchParams.get('state'), 'xyz123');
+
+    // Second flow: redirect_uri mismatch on POST /token -> HTTP 400 invalid_grant
+    const flow2 = await startConsentFlow(asMeta);
+    const approve2 = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: `${flow2.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({ consent_id: flow2.consentId, use_session: '1', decision: 'approve' }),
+    });
+    const code2 = new URL(approve2.headers.get('location')!).searchParams.get('code')!;
+
+    const mismatchTokenRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: flow2.clientId,
+        code: code2,
+        redirect_uri: 'http://127.0.0.1:9999/wrong-cb',
+        code_verifier: flow2.verifier,
+      }),
+    });
+    assert.strictEqual(mismatchTokenRes.status, 400);
+    const mismatchBody = await mismatchTokenRes.json() as { error: string };
+    assert.strictEqual(mismatchBody.error, 'invalid_grant');
+
+    // Invalid code returns HTTP 400 invalid_grant (not 500)
+    const badCodeRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: flow2.clientId,
+        code: 'nonexistent-code',
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: flow2.verifier,
+      }),
+    });
+    assert.strictEqual(badCodeRes.status, 400);
+    const badCodeBody = await badCodeRes.json() as { error: string };
+    assert.strictEqual(badCodeBody.error, 'invalid_grant');
+
+    // Unsupported refresh_token grant returns HTTP 400 unsupported_grant_type (not 500)
+    const refreshRes = await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: flow2.clientId,
+        refresh_token: 'rt_dummy',
+      }),
+    });
+    assert.strictEqual(refreshRes.status, 400);
+    const refreshBody = await refreshRes.json() as { error: string };
+    assert.strictEqual(refreshBody.error, 'unsupported_grant_type');
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Physical-only HTTP mode uses doorking:physical scope; 0.0.0.0 enforces default Host validation and consent rate limiting', async () => {
+  const api = await createMockApi();
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
+
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '0.0.0.0',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: true },
+    consentRateLimit: { windowMs: 60_000, max: 2 },
+  });
+  mcpServer.on('request', app);
+
+  try {
+    // 1. Default Host validation blocks untrusted Host even when host='0.0.0.0'
+    const badHostRes = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port: mcpPort, path: '/mcp/health', method: 'GET', headers: { Host: 'evil.example.com' } },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode || 0);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.strictEqual(badHostRes, 403, 'Host header validation rejects unknown hosts on 0.0.0.0');
+
+    // 2. Physical-only AS metadata advertises doorking:physical (and not doorking:stage)
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; token_endpoint: string; registration_endpoint: string; scopes_supported: string[];
+    };
+    assert.ok(asMeta.scopes_supported.includes('doorking:physical'));
+    assert.ok(!asMeta.scopes_supported.includes('doorking:stage'));
+
+    const flow = await startConsentFlow(asMeta, 'doorking:read doorking:physical');
+
+    // Rate limit allows 2 GET /oauth/consent/:id calls, blocks 3rd with 429
+    const r1 = await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: `${flow.consentCookie}; sid=browser-session` } });
+    assert.strictEqual(r1.status, 200);
+    const html = await r1.text();
+    assert.match(html, /name="allow_physical"/);
+    assert.ok(!html.includes('name="allow_stage"'));
+
+    const r2 = await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: `${flow.consentCookie}; sid=browser-session` } });
+    assert.strictEqual(r2.status, 200);
+    const r3 = await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: `${flow.consentCookie}; sid=browser-session` } });
+    assert.strictEqual(r3.status, 429);
+
+    // Approve with allow_physical=1
+    const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: `${flow.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: flow.consentId,
+        use_session: '1',
+        allow_physical: '1',
+        decision: 'approve',
+      }),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    assert.deepStrictEqual(api.state.lastMintBody?.scopes, ['doorking:read', 'doorking:physical']);
+    const authCode = new URL(approveRes.headers.get('location')!).searchParams.get('code')!;
+
+    const tokenRes = await (await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: flow.clientId,
+        code: authCode,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: flow.verifier,
+      }),
+    })).json() as { access_token: string; scope: string };
+    assert.strictEqual(tokenRes.scope, 'doorking:read doorking:physical');
+
+    const transport = new StreamableHTTPClientTransport(new URL(`${mcpOrigin}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${tokenRes.access_token}` } },
+    });
+    const client = new Client({ name: 'physical-only-client', version: '1.0.0' });
+    await client.connect(transport);
+    try {
+      const tools = (await client.listTools()).tools.map((t) => t.name);
+      assert.ok(tools.includes('send_to_gate'));
+      assert.ok(tools.includes('pulse_gate_relay'));
+      assert.ok(!tools.includes('upsert_directory_entry'), 'Tier 1 staging tools remain disabled in physical-only mode');
+    } finally {
+      await client.close();
+    }
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
   }
 });

@@ -1,0 +1,197 @@
+/**
+ * @module tools/resident
+ *
+ * Resident & self-service portal entrance tools (`list_my_gate_entrances`, `open_my_gate`, `get_my_recent_activity`).
+ */
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import * as z from 'zod';
+import type { DoorkingApiClient } from '../client.ts';
+import { runTool, type McpPolicy } from './common.ts';
+
+interface PortalMeLite {
+  gate: { phoneNumber: string; siteName: string };
+  unit: { directoryCode: string; name: string };
+  portal: {
+    buzzEnabled: boolean;
+    requirePasskeyForBuzz: boolean;
+    buzzRelayLabels: Array<{ relay: number; name: string }>;
+    allBuzzRelayLabels?: Array<{ relay: number; name: string }>;
+  };
+}
+
+interface PortalStatusLite {
+  available: boolean;
+  busyReason?: string;
+  percent: number | null;
+  cooldownSeconds: number;
+}
+
+interface GrantedEntrance {
+  phone: string;
+  gateName: string;
+  unitCode: string;
+  available: boolean;
+  status: string;
+  cooldownSeconds: number;
+  requirePasskey: boolean;
+  relays: Array<{ relay: number; name: string }>;
+}
+
+interface ActivityGate {
+  phone: string;
+  gateName: string;
+  unitCode: string;
+}
+
+export function hasGrantedRelays(policy: McpPolicy): boolean {
+  return Boolean(policy.grantedRelays && Object.values(policy.grantedRelays).some((list) => list.length > 0));
+}
+
+export function registerResidentTools(server: McpServer, client: DoorkingApiClient, policy: McpPolicy): void {
+  const canUseEntrances = Boolean(policy.residentOnly || hasGrantedRelays(policy));
+
+  const loadGrantedEntrances = async (): Promise<GrantedEntrance[]> => {
+    const gates = await client.listGates();
+    const out: GrantedEntrance[] = [];
+    for (const g of gates) {
+      const phone = g.phoneNumber;
+      if (!phone) continue;
+      const granted = policy.grantedRelays?.[phone];
+      if (policy.grantedRelays && (!granted || !granted.length)) continue;
+      const me = await client.request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`).catch(() => null);
+      if (!me || !me.portal.buzzEnabled) continue;
+      const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
+      const allowedRelays = granted
+        ? allRelays.filter((r) => granted.includes(r.relay))
+        : me.portal.buzzRelayLabels;
+      if (!allowedRelays.length) continue;
+      const st = await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null);
+      const status = st && !st.available
+        ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
+        : st && st.cooldownSeconds > 0
+          ? `Wait ${st.cooldownSeconds}s`
+          : 'Ready';
+      out.push({
+        phone,
+        gateName: me.gate.siteName || g.siteName || phone,
+        unitCode: me.unit.directoryCode,
+        available: st ? (st.available && st.cooldownSeconds === 0) : true,
+        status,
+        cooldownSeconds: st?.cooldownSeconds ?? 0,
+        requirePasskey: me.portal.requirePasskeyForBuzz,
+        relays: allowedRelays,
+      });
+    }
+    return out;
+  };
+
+  const loadActivityGates = async (): Promise<ActivityGate[]> => {
+    const gates = await client.listGates();
+    const out: ActivityGate[] = [];
+    for (const g of gates) {
+      const phone = g.phoneNumber;
+      if (!phone) continue;
+      const me = await client.request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`).catch(() => null);
+      if (!me || !me.unit?.directoryCode) continue;
+      out.push({
+        phone,
+        gateName: me.gate.siteName || g.siteName || phone,
+        unitCode: me.unit.directoryCode,
+      });
+    }
+    return out;
+  };
+
+  if (canUseEntrances) {
+    server.registerTool('list_my_gate_entrances', {
+      title: 'List authorized gate entrances',
+      description: 'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability and cooldown status. Never returns keypad entry codes.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, () => runTool(async () => ({ entrances: await loadGrantedEntrances() })));
+
+    server.registerTool('open_my_gate', {
+      title: 'Momentarily open an authorized gate entrance',
+      description: 'Momentarily pulses an authorized gate entrance relay (Buzz Me In) with fail-safe auto-release and 30-second cooldown. Specify relayName (e.g. "Entry") or relay index, plus optional gateName when multiple gates are linked.',
+      inputSchema: {
+        relayName: z.string().optional().describe('Entrance/relay name, e.g. "Entry" or "Exit".'),
+        relay: z.number().int().min(0).max(18).optional().describe('Optional numeric relay index (0-18).'),
+        gateName: z.string().optional().describe('Optional gate/site name or phone when you have access to multiple gates.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    }, ({ relayName, relay, gateName }) => runTool(async () => {
+      const entrances = await loadGrantedEntrances();
+      if (!entrances.length) throw new Error('No gate entrances are authorized for this AI client.');
+      const wantedGate = (gateName || '').trim().toLowerCase();
+      const gateMatches = wantedGate
+        ? entrances.filter((e) => e.gateName.toLowerCase().includes(wantedGate) || e.phone.includes(wantedGate.replace(/\D/g, '') || '__none__'))
+        : entrances;
+      if (!gateMatches.length) {
+        throw new Error(`No gate matched "${gateName}". Available: ${entrances.map((e) => e.gateName).join(', ')}`);
+      }
+      const candidates = gateMatches.flatMap((g) => g.relays.map((r) => ({ gate: g, relay: r })));
+      const wantedRelay = (relayName || '').trim().toLowerCase();
+      let matched = candidates;
+      if (relay !== undefined) {
+        matched = candidates.filter((c) => c.relay.relay === relay);
+      } else if (wantedRelay) {
+        const exact = candidates.filter((c) => c.relay.name.toLowerCase() === wantedRelay);
+        matched = exact.length
+          ? exact
+          : candidates.filter((c) => c.relay.name.toLowerCase().includes(wantedRelay) || wantedRelay.includes(c.relay.name.toLowerCase()));
+      }
+      if (!matched.length) {
+        throw new Error(`No authorized entrance matched. Available: ${candidates.map((c) => `${c.relay.name} (${c.gate.gateName})`).join(', ')}`);
+      }
+      if (matched.length > 1) {
+        throw new Error(`Multiple entrances match; please specify gateName and relayName. Matches: ${matched.map((c) => `${c.relay.name} at ${c.gate.gateName}`).join(', ')}`);
+      }
+      const target = matched[0]!;
+      const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(
+        'POST',
+        `/api/portal/gates/${encodeURIComponent(target.gate.phone)}/buzz`,
+        { relay: target.relay.relay, code: target.gate.unitCode },
+      );
+      return {
+        ok: true,
+        gateName: target.gate.gateName,
+        relay: target.relay.relay,
+        relayName: target.relay.name,
+        alreadyOpen: Boolean(res.alreadyOpen),
+        message: res.alreadyOpen ? `${target.relay.name} is already open.` : `${target.relay.name} opened.`,
+      };
+    }));
+  }
+
+  if (policy.allowResidentActivity) {
+    server.registerTool('get_my_recent_activity', {
+      title: 'Get my recent gate activity',
+      description: 'Lists recent gate activity strictly for your own linked unit (never exposes keypad entry codes or other residents).',
+      inputSchema: {
+        gateName: z.string().optional().describe('Optional gate/site name when multiple gates are linked.'),
+        limit: z.number().int().min(1).max(50).optional().describe('Max entries to return (default 15).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, ({ gateName, limit = 15 }) => runTool(async () => {
+      const gates = await loadActivityGates();
+      if (!gates.length) throw new Error('No accessible gates found.');
+      const wantedGate = (gateName || '').trim().toLowerCase();
+      const target = wantedGate
+        ? gates.find((g) => g.gateName.toLowerCase().includes(wantedGate) || g.phone.includes(wantedGate.replace(/\D/g, '') || '__none__'))
+        : gates[0];
+      if (!target) throw new Error(`No gate matched "${gateName}".`);
+      const act = await client.request<{ rows?: Array<Record<string, unknown>> }>(
+        'GET',
+        `/api/portal/gates/${encodeURIComponent(target.phone)}/activity?code=${encodeURIComponent(target.unitCode)}`,
+      );
+      const rows = (act.rows || []).slice(0, limit).map((r) => ({
+        date: r.date,
+        time: r.time,
+        eventType: r.source === 'portal' ? 'Portal Open' : r.eventType,
+        access: r.access,
+        relay: r.relay,
+      }));
+      return { gateName: target.gateName, unitCode: target.unitCode, rows };
+    }));
+  }
+}

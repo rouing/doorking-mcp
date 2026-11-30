@@ -18,6 +18,8 @@ import type {
   Transaction as OaTransaction,
 } from './generated/models/index.ts';
 
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
 export type GateInfo = OaGateInfo;
 export type ResidentRow = OaResident & {
   email?: string;
@@ -82,7 +84,7 @@ export function hashSendPreview(preview: SendPreview): string {
 
 export class DoorkingApiClient {
   readonly baseUrl: string;
-  readonly token: string;
+  private readonly token: string;
   readonly defaultGate: string;
   readonly timeoutMs: number;
 
@@ -99,19 +101,21 @@ export class DoorkingApiClient {
     return this.token.startsWith('dkg_');
   }
 
-  async request<T = Record<string, unknown>>(method: string, urlPath: string, body?: unknown): Promise<T> {
+  async request<T = Record<string, unknown>>(method: HttpMethod, urlPath: string, body?: unknown): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref();
     try {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${this.token}`,
         Accept: 'application/json',
       };
-      if (method !== 'GET') headers['Content-Type'] = 'application/json';
+      const sendBody = method !== 'GET' && !(method === 'DELETE' && body === undefined);
+      if (sendBody) headers['Content-Type'] = 'application/json';
       const res = await fetch(`${this.baseUrl}${urlPath}`, {
         method,
         headers,
-        body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+        body: sendBody ? JSON.stringify(body ?? {}) : undefined,
         signal: controller.signal,
       });
       const data = await res.json().catch(() => ({})) as Record<string, unknown>;
@@ -144,7 +148,8 @@ export class DoorkingApiClient {
     if (this.defaultGate) return this.defaultGate;
     if (!this.isGateApiKey) {
       const { gates } = await this.request<{ gates: GateInfo[] }>('GET', '/api/gates');
-      if (gates.length === 1) return cleanPhone(gates[0].phoneNumber || '');
+      const first = gates[0];
+      if (gates.length === 1 && first) return cleanPhone(first.phoneNumber || '');
       if (gates.length > 1) {
         throw new Error(`Multiple gates available (${gates.map((g) => g.phoneNumber).join(', ')}); pass the "phone" parameter.`);
       }

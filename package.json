@@ -14,7 +14,8 @@
     "registry": "https://npm.pkg.github.com"
   },
   "files": [
-    "src/"
+    "src/",
+    "!src/generated/api.ts"
   ],
   "bin": {
     "doorking-mcp": "./src/index.ts",

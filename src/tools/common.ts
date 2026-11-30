@@ -1,0 +1,106 @@
+/**
+ * @module tools/common
+ *
+ * Shared MCP policy types, validation fields, response formatters, and pending-diff helpers.
+ */
+import * as z from 'zod';
+import {
+  DoorkingApiClient,
+  DoorkingApiError,
+  hashSendPreview,
+  type SendPreview,
+} from '../client.ts';
+
+export interface McpPolicy {
+  /** Allow Tier 1 reversible working-copy edits, pulls, and portal request reviews (never touches physical board). */
+  allowWorkingCopyWrites: boolean;
+  /** Allow Tier 2 physical actions (`send_to_gate` with diffHash + momentary `pulse_gate_relay`). Default: false. */
+  allowPhysical: boolean;
+  /** True when the authenticated user is resident-only (hides all staff tools; exposes only granted resident tools). */
+  residentOnly?: boolean;
+  /** Per-gate relay allowlist explicitly granted during OAuth consent (`phone -> relay[]`). */
+  grantedRelays?: Record<string, number[]>;
+  /** True when the user opted in to exposing their own recent gate activity to this AI client. */
+  allowResidentActivity?: boolean;
+}
+
+export const DEFAULT_LIMIT = 25;
+export const MAX_LIMIT = 100;
+
+export const phoneField = z
+  .string()
+  .optional()
+  .describe('Gate phone number (digits). Optional if DOORKING_DEFAULT_GATE is set or only one gate is accessible.');
+
+export const directoryCodeField = z
+  .string()
+  .trim()
+  .regex(/^\d{1,6}$/, 'Directory code must be digits');
+
+export function jsonResult(data: unknown) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+export function formatErrorMessage(err: unknown): string {
+  if (err instanceof DoorkingApiError) {
+    return `DoorKing API error (${err.status}): ${err.message}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function errorResult(err: unknown) {
+  return {
+    isError: true as const,
+    content: [{ type: 'text' as const, text: formatErrorMessage(err) }],
+  };
+}
+
+export async function runTool<T>(fn: () => Promise<T>) {
+  try {
+    return jsonResult(await fn());
+  } catch (err) {
+    return errorResult(err);
+  }
+}
+
+export interface PendingDiffResult {
+  hasPendingChanges: boolean;
+  diffHash: string | null;
+  changeCount: number;
+  changes: NonNullable<SendPreview['changes']>;
+  changedBlocks: Record<string, number[]>;
+  residentCounts?: number[];
+  message?: string;
+}
+
+/** Shared helper for `preview_pending_changes` tool and `gate-pending-diff` resource. */
+export async function fetchPendingDiff(client: DoorkingApiClient, phone: string): Promise<PendingDiffResult> {
+  try {
+    const preview = await client.request<SendPreview>('GET', client.gatePath(phone, '/send'));
+    const changes = preview.changes || [];
+    const changedBlocks = preview.changedBlocks || {};
+    const changeCount = changes.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
+    return {
+      hasPendingChanges: true,
+      diffHash: hashSendPreview(preview),
+      changeCount,
+      changes,
+      changedBlocks,
+      residentCounts: preview.residentCounts,
+    };
+  } catch (err) {
+    if (err instanceof DoorkingApiError && err.status === 409) {
+      return {
+        hasPendingChanges: false,
+        diffHash: null,
+        changeCount: 0,
+        changes: [],
+        changedBlocks: {},
+        message: err.message,
+      };
+    }
+    throw err;
+  }
+}
