@@ -10,6 +10,7 @@ import type { PrefsFeatures } from './prefsFeatures.ts';
 import type { PrefsGateConfig } from './prefsGateConfig.ts';
 import type { PrefsRelayLabels } from './prefsRelayLabels.ts';
 import type { PrefsTracker } from './prefsTracker.ts';
+import type { ResidentPortalPrefs } from './residentPortalPrefs.ts';
 
 export interface Prefs {
   gateConfig?: PrefsGateConfig;
@@ -18,4 +19,5 @@ export interface Prefs {
   deviceAssociation?: PrefsDeviceAssociationItem[];
   features?: PrefsFeatures;
   tracker?: PrefsTracker;
+  residentPortal?: ResidentPortalPrefs;
 }

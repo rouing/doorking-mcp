@@ -18,6 +18,7 @@ export type PortalMeReplyPortal = {
   pulseSeconds?: number;
   maxRerollsPerDay?: number;
   autoSendReroll?: boolean;
+  autoSendVisibility?: boolean;
   showSnapshots?: boolean;
   allowRequests?: boolean;
   requirePasskeyForBuzz?: boolean;

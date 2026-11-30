@@ -159,6 +159,8 @@ import type {
   PostApiPortalGatesPhoneRequestsBody,
   PostApiPortalGatesPhoneRerollCode200,
   PostApiPortalGatesPhoneRerollCodeBody,
+  PostApiPortalGatesPhoneVisibility200,
+  PostApiPortalGatesPhoneVisibilityBody,
   PostApiSessionBody,
   PostApiSessionMintBearer200,
   PostApiSessionMintBearerBody,
@@ -7924,6 +7926,67 @@ export const postApiPortalGatesPhoneRerollCode = async (phone: string,
 
   const data: postApiPortalGatesPhoneRerollCodeResponse['data'] = body ? JSON.parse(body) : {}
   return { data, status: res.status, headers: res.headers } as postApiPortalGatesPhoneRerollCodeResponse
+}
+
+
+
+export type postApiPortalGatesPhoneVisibilityResponse200 = {
+  data: PostApiPortalGatesPhoneVisibility200
+  status: 200
+}
+
+export type postApiPortalGatesPhoneVisibilityResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type postApiPortalGatesPhoneVisibilityResponse401 = {
+  data: UnauthorizedResponse
+  status: 401
+}
+
+export type postApiPortalGatesPhoneVisibilityResponse403 = {
+  data: ForbiddenResponse
+  status: 403
+}
+
+export type postApiPortalGatesPhoneVisibilityResponseSuccess = (postApiPortalGatesPhoneVisibilityResponse200) & {
+  headers: Headers;
+};
+export type postApiPortalGatesPhoneVisibilityResponseError = (postApiPortalGatesPhoneVisibilityResponse400 | postApiPortalGatesPhoneVisibilityResponse401 | postApiPortalGatesPhoneVisibilityResponse403) & {
+  headers: Headers;
+};
+
+export type postApiPortalGatesPhoneVisibilityResponse = (postApiPortalGatesPhoneVisibilityResponseSuccess | postApiPortalGatesPhoneVisibilityResponseError)
+
+export const getPostApiPortalGatesPhoneVisibilityUrl = (phone: string,) => {
+
+
+
+
+  return `/api/portal/gates/${phone}/visibility`
+}
+
+/**
+ * @summary Toggle resident unit visibility in the gate entry-panel directory
+ */
+export const postApiPortalGatesPhoneVisibility = async (phone: string,
+    postApiPortalGatesPhoneVisibilityBody: PostApiPortalGatesPhoneVisibilityBody, options?: RequestInit): Promise<postApiPortalGatesPhoneVisibilityResponse> => {
+
+  const res = await fetch(getPostApiPortalGatesPhoneVisibilityUrl(phone),
+  {
+    ...options,
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
+    body: JSON.stringify(postApiPortalGatesPhoneVisibilityBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: postApiPortalGatesPhoneVisibilityResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as postApiPortalGatesPhoneVisibilityResponse
 }
 
 
