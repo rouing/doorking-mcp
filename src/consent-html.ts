@@ -155,6 +155,20 @@ export function renderConsentPage(params: ConsentPageParams): string {
   const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
   const bufToB64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 
+  // Cross-site redirects (from Gemini/Claude or Google SSO) withhold SameSite=Strict session
+  // cookies on the initial GET. Probe same-origin /api/session once; if already signed in,
+  // perform a same-site navigation so Step 2 (permissions) loads automatically.
+  if (${signedInUser ? 'false' : 'true'} && !window.location.search.includes('s=1')) {
+    fetch('/api/session', { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.loggedIn && d.user) {
+          window.location.replace('/oauth/consent/${escapeHtml(consentId)}?s=1');
+        }
+      })
+      .catch(() => {});
+  }
+
   const form = document.getElementById('consentForm');
   const pwNextBtn = document.getElementById('pwNextBtn');
   if (form && pwNextBtn) {
