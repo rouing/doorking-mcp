@@ -227,6 +227,7 @@ test('Streamable HTTP MCP: 2-step use_session=1 mint-bearer flow, security heade
     });
     assert.strictEqual(step1Res.status, 200);
     assert.strictEqual(step1Res.headers.get('x-frame-options'), 'DENY');
+    assert.match(step1Res.headers.get('content-security-policy') || '', /form-action 'self' http:\/\/127\.0\.0\.1:9999/);
     assert.match(step1Res.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
     assert.strictEqual(step1Res.headers.get('cache-control'), 'no-store');
     const step1Html = await step1Res.text();

@@ -65,15 +65,33 @@ const CODE_TTL_MS = 5 * 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
 const CONSENT_COOKIE_NAME = 'dk_mcp_consent';
 
-const CONSENT_CSP = [
-  "default-src 'none'",
-  "style-src 'unsafe-inline'",
-  "script-src 'unsafe-inline'",
-  "connect-src 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-  "base-uri 'none'",
-].join('; ');
+function consentFormActionDirective(redirectUri?: string): string {
+  if (!redirectUri) return "form-action 'self'";
+  try {
+    const parsed = new URL(redirectUri);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return `form-action 'self' ${parsed.origin}`;
+    }
+    if (/^[a-z][a-z0-9+.-]*:$/i.test(parsed.protocol)) {
+      return `form-action 'self' ${parsed.protocol}`;
+    }
+  } catch {
+    // Ignore malformed redirectUri; keep strict self-only form-action.
+  }
+  return "form-action 'self'";
+}
+
+function buildConsentCsp(redirectUri?: string): string {
+  return [
+    "default-src 'none'",
+    "style-src 'unsafe-inline'",
+    "script-src 'unsafe-inline'",
+    "connect-src 'self'",
+    consentFormActionDirective(redirectUri),
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+  ].join('; ');
+}
 
 function parseCookie(header: string | undefined, name: string): string | undefined {
   if (!header) return undefined;
@@ -93,9 +111,9 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function applyConsentSecurityHeaders(res: Response): void {
+function applyConsentSecurityHeaders(res: Response, redirectUri?: string): void {
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Content-Security-Policy', CONSENT_CSP);
+  res.setHeader('Content-Security-Policy', buildConsentCsp(redirectUri));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
 }
@@ -237,7 +255,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       binding,
       expiresAt: Date.now() + CONSENT_TTL_MS,
     });
-    applyConsentSecurityHeaders(res);
+    applyConsentSecurityHeaders(res, params.redirectUri);
     res.setHeader('Set-Cookie', this.consentCookieHeader(binding, Math.floor(CONSENT_TTL_MS / 1000)));
     res.redirect(302, `/oauth/consent/${consentId}`);
   }
@@ -298,6 +316,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       return;
     }
     const forceSwitch = req.query.switch === '1';
+    applyConsentSecurityHeaders(res, consent.redirectUri);
     const session = await this.fetchBrowserSession(forceSwitch ? undefined : req.headers.cookie);
     res.type('text/html; charset=utf-8').send(
       renderConsentPage({
@@ -356,6 +375,8 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       );
       return;
     }
+
+    applyConsentSecurityHeaders(res, consent.redirectUri);
 
     if (body.decision === 'deny') {
       this.pending.delete(consentId);
