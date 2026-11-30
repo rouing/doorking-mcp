@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createDoorkingHttpApp, createDoorkingHttpServer } from '../src/http.ts';
-import type { McpGrantData } from '../src/oauth.ts';
+import { InMemoryClientsStore, type McpGrantData } from '../src/oauth.ts';
 
 function extractCookiePair(setCookie: string | null, name: string): string | null {
   if (!setCookie) return null;
@@ -216,7 +219,7 @@ test('Streamable HTTP MCP: 2-step use_session=1 mint-bearer flow, security heade
     assert.strictEqual(flow.authRes.headers.get('x-frame-options'), 'DENY');
     assert.strictEqual(flow.authRes.headers.get('x-content-type-options'), 'nosniff');
     assert.match(flow.authRes.headers.get('set-cookie') || '', /HttpOnly/i);
-    assert.match(flow.authRes.headers.get('set-cookie') || '', /SameSite=Strict/i);
+    assert.match(flow.authRes.headers.get('set-cookie') || '', /SameSite=Lax/i);
 
     // Step 1 (logged out) shows redirect host and puts Continue before Deny in DOM order
     const step1Res = await fetch(`${mcpOrigin}${flow.consentPath}`, {
@@ -600,5 +603,30 @@ test('Physical-only HTTP mode uses doorking:physical scope; 0.0.0.0 enforces def
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
     await api.close();
+  }
+});
+
+test('OAuth dynamic client registrations persist to disk across restarts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkmcp-clients-'));
+  const file = path.join(dir, 'oauth-clients.json');
+  try {
+    const store1 = new InMemoryClientsStore(file);
+    const reg = store1.registerClient({
+      client_name: 'Gemini Client',
+      redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/test'],
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    });
+    assert.ok(fs.existsSync(file));
+
+    // Simulate process restart: new store instance loads persisted client_id.
+    const store2 = new InMemoryClientsStore(file);
+    const reloaded = store2.getClient(reg.client_id);
+    assert.ok(reloaded);
+    assert.strictEqual(reloaded.client_name, 'Gemini Client');
+    assert.deepStrictEqual(reloaded.redirect_uris, ['https://oauth-redirect.googleusercontent.com/r/test']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

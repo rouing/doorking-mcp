@@ -31,6 +31,7 @@ export interface HttpMcpServerOptions {
   host?: string;
   allowedHosts?: readonly string[];
   trustProxy?: boolean;
+  clientsFile?: string;
   policy: McpPolicy;
   consentRateLimit?: { windowMs: number; max: number };
   approveRateLimit?: { windowMs: number; max: number };
@@ -72,6 +73,7 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     issuerUrl,
     allowWorkingCopyWrites: opts.policy.allowWorkingCopyWrites,
     allowPhysical: opts.policy.allowPhysical,
+    clientsFile: opts.clientsFile,
   });
 
   const consentLimiter = createRateLimiter(opts.consentRateLimit ?? { windowMs: 15 * 60_000, max: 60 });
@@ -226,6 +228,7 @@ if (isDirectExecution()) {
     defaultGate: cfg.defaultGate,
     allowedHosts: cfg.allowedHosts,
     trustProxy: cfg.trustProxy,
+    clientsFile: cfg.clientsFile,
     policy: cfg.policy,
   });
 

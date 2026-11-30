@@ -6,6 +6,8 @@
  * issuance/revocation strictly to `api/` over REST.
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Request, Response } from 'express';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
 import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
@@ -108,6 +110,47 @@ function evictOldestIfFull<K, V>(map: Map<K, V>, max: number): void {
 
 export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   private readonly clients = new Map<string, OAuthClientInformationFull>();
+  private readonly filePath?: string;
+
+  constructor(filePath?: string) {
+    this.filePath = filePath?.trim() || undefined;
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    if (!this.filePath) return;
+    try {
+      if (!fs.existsSync(this.filePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown;
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (item && typeof item === 'object' && typeof (item as { client_id?: unknown }).client_id === 'string') {
+          const client = item as OAuthClientInformationFull;
+          this.clients.set(client.client_id, client);
+        }
+      }
+      while (this.clients.size > MAX_CLIENTS) {
+        const oldest = this.clients.keys().next().value;
+        if (oldest === undefined) break;
+        this.clients.delete(oldest);
+      }
+    } catch (err) {
+      logError('oauth', `Failed to load persisted OAuth clients from ${this.filePath}`, err);
+    }
+  }
+
+  private saveToDisk(): void {
+    if (!this.filePath) return;
+    try {
+      const dir = path.dirname(this.filePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify([...this.clients.values()], null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, this.filePath);
+    } catch (err) {
+      logError('oauth', `Failed to persist OAuth clients to ${this.filePath}`, err);
+    }
+  }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
     return this.clients.get(clientId);
@@ -121,6 +164,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
       client_id_issued_at: Math.floor(Date.now() / 1000),
     };
     this.clients.set(full.client_id, full);
+    this.saveToDisk();
     return full;
   }
 }
@@ -130,10 +174,11 @@ export interface DoorkingOAuthOptions {
   issuerUrl: URL;
   allowWorkingCopyWrites: boolean;
   allowPhysical: boolean;
+  clientsFile?: string;
 }
 
 export class DoorkingOAuthProvider implements OAuthServerProvider {
-  readonly clientsStore = new InMemoryClientsStore();
+  readonly clientsStore: InMemoryClientsStore;
   private readonly apiBaseUrl: string;
   private readonly issuerUrl: URL;
   private readonly allowWorkingCopyWrites: boolean;
@@ -143,6 +188,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
   constructor(opts: DoorkingOAuthOptions) {
+    this.clientsStore = new InMemoryClientsStore(opts.clientsFile);
     this.apiBaseUrl = opts.apiBaseUrl.replace(/\/+$/, '');
     this.issuerUrl = opts.issuerUrl;
     this.allowWorkingCopyWrites = opts.allowWorkingCopyWrites;
@@ -164,7 +210,9 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
   private consentCookieHeader(value: string, maxAgeSeconds: number): string {
     const secure = this.issuerUrl.protocol === 'https:' ? '; Secure' : '';
-    return `${CONSENT_COOKIE_NAME}=${value}; HttpOnly; SameSite=Strict; Path=/oauth; Max-Age=${maxAgeSeconds}${secure}`;
+    // SameSite=Lax blocks cross-site POST CSRF (alongside Origin check) while allowing
+    // top-level GET redirects back from Google/OIDC SSO to /oauth/consent/:id.
+    return `${CONSENT_COOKIE_NAME}=${value}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=${maxAgeSeconds}${secure}`;
   }
 
   private hasValidConsentBinding(req: Request, expectedBinding: string): boolean {

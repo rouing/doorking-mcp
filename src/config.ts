@@ -4,6 +4,7 @@
  * Environment parsing, port validation, and frozen runtime configuration for stdio and HTTP MCP entrypoints.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import type { McpPolicy } from './tools/common.ts';
 
 const pkgJson = JSON.parse(
@@ -62,6 +63,7 @@ export interface HttpConfig {
   readonly defaultGate: string;
   readonly allowedHosts: readonly string[];
   readonly trustProxy: boolean | undefined;
+  readonly clientsFile: string;
   readonly policy: Readonly<McpPolicy>;
 }
 
@@ -78,6 +80,8 @@ export function loadHttpConfig(): Readonly<HttpConfig> {
       .filter(Boolean),
   );
   const trustProxy = optionalBoolEnv('MCP_TRUST_PROXY');
+  const clientsFile = (process.env.MCP_CLIENTS_FILE || '').trim()
+    || path.resolve(process.cwd(), 'data', 'oauth-clients.json');
   const policy: Readonly<McpPolicy> = Object.freeze({
     allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),
     allowPhysical: boolEnv('DOORKING_ALLOW_PHYSICAL', false),
@@ -90,6 +94,7 @@ export function loadHttpConfig(): Readonly<HttpConfig> {
     defaultGate,
     allowedHosts,
     trustProxy,
+    clientsFile,
     policy,
   });
 }
