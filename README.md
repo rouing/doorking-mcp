@@ -1,4 +1,4 @@
-# DoorKing Gate Manager — MCP Server (`@rouing/doorking-mcp` `v1.0.4`)
+# DoorKing Gate Manager — MCP Server (`@rouing/doorking-mcp`)
 
 Model Context Protocol (MCP) server for [DoorKing Gate Manager](https://github.com/rouing/doorking-api). Exposes structured, guarded AI-agent access to DoorKing gates strictly through the REST API — supporting both **local stdio** and **remote Streamable HTTP (OAuth 2.1 + PKCE)** transports.
 
@@ -132,13 +132,14 @@ docker run -p 8081:8081 \
 | `MCP_PUBLIC_URL` | `http://127.0.0.1:<port>` | External HTTPS issuer URL for OAuth 2.1 metadata |
 | `MCP_ALLOWED_HOSTS` | `[<MCP_PUBLIC_URL host>, 127.0.0.1, localhost]` | Comma-separated allowed `Host` headers for DNS-rebinding protection (always enforced, even when binding `0.0.0.0`) |
 | `MCP_TRUST_PROXY` | `true` on loopback (`127.0.0.1`/`::1`), `false` on `0.0.0.0` | Trust 1 reverse-proxy hop (`X-Forwarded-For`) for rate limiting and request logging |
+| `MCP_CLIENTS_FILE` | `./data/oauth-clients.json` | JSON file path for persisting dynamic OAuth 2.1 client registrations across restarts |
+| `MCP_ICON_URL` | *(derived from `MCP_PUBLIC_URL`)* | Optional custom icon URL advertised in MCP server metadata |
 
 ## Development & Tests
 
 ```bash
 npm run typecheck
 node --test
-npm run gen:types   # Regenerate OpenAPI TypeScript models via Orval
 ```
 
 ## Related Repositories

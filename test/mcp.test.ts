@@ -137,7 +137,38 @@ async function withMockApi(
         return send(200, { ok: true });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/residents/101/history') {
-        return send(200, { changes: [{ id: 'ev1', summary: 'Edited 101' }] });
+        return send(200, {
+          changes: [{
+            id: 'ev1',
+            summary: 'Edited 101',
+            fields: [
+              { field: 'Name', from: 'Smith, J', to: 'Smith, Jane' },
+              { field: 'Entry code', from: '1234', to: '4829' },
+              { field: 'Phone', from: '214-555-0100', to: '214-555-0142' },
+            ],
+          }],
+        });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/history') {
+        return send(200, {
+          events: [{
+            id: 'h1',
+            time: '2026-11-22T11:00:00Z',
+            user: 'alice',
+            action: 'resident-edit',
+            summary: 'Updated 101',
+            details: [{
+              key: '101',
+              label: '101 Smith, J',
+              change: 'changed',
+              fields: [
+                { field: 'Name', from: 'Smith, J', to: 'Smith, Jane' },
+                { field: 'Entry code', from: '1234', to: '4829' },
+                { field: 'Phone', from: '214-555-0100', to: '214-555-0142' },
+              ],
+            }],
+          }],
+        });
       }
       if (req.method === 'POST' && req.url === '/api/gates/5550100/residents') {
         return send(201, { changed: { 'names.bin': [1] } });
@@ -245,14 +276,50 @@ test('default read-only MCP hides write/physical tools, masks PII in search, and
     assert.strictEqual(searchJson.entries[0]?.phoneMasked, '•••-•••-0142');
     assert.strictEqual(state.lastAuth, 'Bearer dkg_test_token');
 
+    // Default get_resident_details masks entry code & phone in both entry and recentChanges
+    const maskedDetailRes = await mcp.callTool({ name: 'get_resident_details', arguments: { directoryCode: '101' } });
+    const maskedDetailJson = JSON.parse(getToolText(maskedDetailRes)) as {
+      entry: { entryCodeMasked?: string; entryCode?: string };
+      recentChanges: Array<{ fields: Array<{ field: string; from: string; to: string }> }>;
+    };
+    assert.strictEqual(maskedDetailJson.entry.entryCodeMasked, '••••');
+    assert.strictEqual(maskedDetailJson.entry.entryCode, undefined);
+    assert.deepStrictEqual(maskedDetailJson.recentChanges[0]?.fields, [
+      { field: 'Name', from: 'Smith, J', to: 'Smith, Jane' },
+      { field: 'Entry code', from: '••••', to: '••••' },
+      { field: 'Phone', from: '•••-•••-0100', to: '•••-•••-0142' },
+    ]);
+
     const detailRes = await mcp.callTool({ name: 'get_resident_details', arguments: { directoryCode: '101', includeSensitive: true } });
     const detailJson = JSON.parse(getToolText(detailRes)) as {
-      entry: { entryCode: string; phone: string; email: string }; recentChanges: unknown[];
+      entry: { entryCode: string; phone: string; email: string };
+      recentChanges: Array<{ fields: Array<{ field: string; from: string; to: string }> }>;
     };
     assert.strictEqual(detailJson.entry.entryCode, '4829');
     assert.strictEqual(detailJson.entry.phone, '5550142');
     assert.strictEqual(detailJson.entry.email, 'smith@example.com');
     assert.strictEqual(detailJson.recentChanges.length, 1);
+    assert.deepStrictEqual(detailJson.recentChanges[0]?.fields, [
+      { field: 'Name', from: 'Smith, J', to: 'Smith, Jane' },
+      { field: 'Entry code', from: '1234', to: '4829' },
+      { field: 'Phone', from: '214-555-0100', to: '214-555-0142' },
+    ]);
+
+    // get_change_history always masks Entry code and Phone diffs
+    const histRes = await mcp.callTool({ name: 'get_change_history', arguments: {} });
+    const histJson = JSON.parse(getToolText(histRes)) as {
+      events: Array<{ details: Array<{ fields: Array<{ field: string; from: string; to: string }> }> }>;
+    };
+    assert.deepStrictEqual(histJson.events[0]?.details[0]?.fields, [
+      { field: 'Name', from: 'Smith, J', to: 'Smith, Jane' },
+      { field: 'Entry code', from: '••••', to: '••••' },
+      { field: 'Phone', from: '•••-•••-0100', to: '•••-•••-0142' },
+    ]);
+
+    // gate-recent-transactions resource passes ?limit=50 to /data
+    const recentTx = await mcp.readResource({ uri: 'doorking://gates/5550100/transactions/recent' });
+    assert.ok((recentTx.contents[0] as { text?: string })?.text);
+    assert.ok(state.calls.some((c) => c.method === 'GET' && c.url === '/api/gates/5550100/data?limit=50'));
 
     const summaryResource = await mcp.readResource({ uri: 'doorking://gates/5550100/summary' });
     const firstContent = summaryResource.contents[0] as { text?: string } | undefined;
@@ -333,11 +400,15 @@ test('resident-only mode hides staff tools and exposes explicitly granted hidden
         entrances: Array<{ relays: Array<{ relay: number; name: string }> }>;
       };
       assert.deepStrictEqual(entJson.entrances[0]?.relays, [{ relay: 2, name: 'Service Gate' }]);
+      const statusCallsAfterList = state.calls.filter((c) => c.url === '/api/portal/gates/5550100/status').length;
+      assert.strictEqual(statusCallsAfterList, 1, 'list_my_gate_entrances fetches /status');
 
       const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relayName: 'Service Gate' } });
       assert.ok(!openRes.isError);
       const buzzCall = state.calls.find((c) => c.method === 'POST' && c.url === '/api/portal/gates/5550100/buzz');
       assert.deepStrictEqual(buzzCall?.body, { relay: 2, code: '101' });
+      const statusCallsAfterOpen = state.calls.filter((c) => c.url === '/api/portal/gates/5550100/status').length;
+      assert.strictEqual(statusCallsAfterOpen, statusCallsAfterList, 'open_my_gate skips unused /status fetch');
     },
     { token: 'dks_resident_token' },
   );

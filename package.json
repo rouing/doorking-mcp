@@ -1,6 +1,6 @@
 {
   "name": "@rouing/doorking-mcp",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "REST API-backed Model Context Protocol (MCP) server for DoorKing Gate Manager.",
   "type": "module",
   "engines": {
@@ -14,8 +14,7 @@
     "registry": "https://npm.pkg.github.com"
   },
   "files": [
-    "src/",
-    "!src/generated/api.ts"
+    "src/"
   ],
   "bin": {
     "doorking-mcp": "./src/index.ts",
@@ -24,7 +23,6 @@
   "scripts": {
     "start": "node src/index.ts",
     "start:http": "node src/http.ts",
-    "gen:types": "npx --yes orval@8.49.0",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test"
   },

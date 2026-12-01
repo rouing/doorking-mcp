@@ -53,3 +53,48 @@ export function formatSensitiveResident(row: ResidentRow): Record<string, unknow
   if (row.email) out.email = row.email;
   return out;
 }
+
+export interface HistoryFieldDiff {
+  field?: string;
+  from?: string;
+  to?: string;
+}
+
+/** Masks sensitive `Entry code` and `Phone` values inside history field diffs. */
+export function maskHistoryFields<T extends HistoryFieldDiff>(fields: T[] | undefined): T[] | undefined {
+  if (!fields) return fields;
+  return fields.map((f) => {
+    if (f.field === 'Entry code') {
+      return {
+        ...f,
+        ...(f.from !== undefined ? { from: maskEntryCode(f.from) } : {}),
+        ...(f.to !== undefined ? { to: maskEntryCode(f.to) } : {}),
+      };
+    }
+    if (f.field === 'Phone') {
+      return {
+        ...f,
+        ...(f.from !== undefined ? { from: maskPhone('', f.from) } : {}),
+        ...(f.to !== undefined ? { to: maskPhone('', f.to) } : {}),
+      };
+    }
+    return f;
+  });
+}
+
+/** Masks sensitive field diffs in both gate history events (`details[].fields[]`) and resident history items (`fields[]`). */
+export function maskHistoryEvent<
+  T extends {
+    fields?: HistoryFieldDiff[];
+    details?: Array<{ fields?: HistoryFieldDiff[] }>;
+  },
+>(event: T): T {
+  const out: T = { ...event };
+  if (Array.isArray(out.fields)) {
+    out.fields = maskHistoryFields(out.fields);
+  }
+  if (Array.isArray(out.details)) {
+    out.details = out.details.map((d) => (Array.isArray(d.fields) ? { ...d, fields: maskHistoryFields(d.fields) } : d));
+  }
+  return out;
+}

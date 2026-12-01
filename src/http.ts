@@ -206,6 +206,7 @@ export function createDoorkingHttpServer(opts: HttpMcpServerOptions & { port: nu
     if (!server.listening) return;
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
+      server.closeIdleConnections();
     });
   };
 

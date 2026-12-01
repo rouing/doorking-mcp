@@ -50,28 +50,29 @@ export function hasGrantedRelays(policy: McpPolicy): boolean {
 export function registerResidentTools(server: McpServer, client: DoorkingApiClient, policy: McpPolicy): void {
   const canUseEntrances = Boolean(policy.residentOnly || hasGrantedRelays(policy));
 
-  const loadGrantedEntrances = async (): Promise<GrantedEntrance[]> => {
+  const loadGrantedEntrances = async (includeStatus = true): Promise<GrantedEntrance[]> => {
     const gates = await client.listGates();
-    const out: GrantedEntrance[] = [];
-    for (const g of gates) {
+    const results = await Promise.all(gates.map(async (g): Promise<GrantedEntrance | null> => {
       const phone = g.phoneNumber;
-      if (!phone) continue;
+      if (!phone) return null;
       const granted = policy.grantedRelays?.[phone];
-      if (policy.grantedRelays && (!granted || !granted.length)) continue;
+      if (policy.grantedRelays && (!granted || !granted.length)) return null;
       const me = await client.request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`).catch(() => null);
-      if (!me || !me.portal.buzzEnabled) continue;
+      if (!me || !me.portal.buzzEnabled) return null;
       const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
       const allowedRelays = granted
         ? allRelays.filter((r) => granted.includes(r.relay))
         : me.portal.buzzRelayLabels;
-      if (!allowedRelays.length) continue;
-      const st = await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null);
+      if (!allowedRelays.length) return null;
+      const st = includeStatus
+        ? await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null)
+        : null;
       const status = st && !st.available
         ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
         : st && st.cooldownSeconds > 0
           ? `Wait ${st.cooldownSeconds}s`
           : 'Ready';
-      out.push({
+      return {
         phone,
         gateName: me.gate.siteName || g.siteName || phone,
         unitCode: me.unit.directoryCode,
@@ -80,26 +81,25 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         cooldownSeconds: st?.cooldownSeconds ?? 0,
         requirePasskey: me.portal.requirePasskeyForBuzz,
         relays: allowedRelays,
-      });
-    }
-    return out;
+      };
+    }));
+    return results.filter((entry): entry is GrantedEntrance => entry !== null);
   };
 
   const loadActivityGates = async (): Promise<ActivityGate[]> => {
     const gates = await client.listGates();
-    const out: ActivityGate[] = [];
-    for (const g of gates) {
+    const results = await Promise.all(gates.map(async (g): Promise<ActivityGate | null> => {
       const phone = g.phoneNumber;
-      if (!phone) continue;
+      if (!phone) return null;
       const me = await client.request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`).catch(() => null);
-      if (!me || !me.unit?.directoryCode) continue;
-      out.push({
+      if (!me || !me.unit?.directoryCode) return null;
+      return {
         phone,
         gateName: me.gate.siteName || g.siteName || phone,
         unitCode: me.unit.directoryCode,
-      });
-    }
-    return out;
+      };
+    }));
+    return results.filter((entry): entry is ActivityGate => entry !== null);
   };
 
   if (canUseEntrances) {
@@ -108,7 +108,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       description: 'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability and cooldown status. Never returns keypad entry codes.',
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    }, () => runTool(async () => ({ entrances: await loadGrantedEntrances() })));
+    }, () => runTool(async () => ({ entrances: await loadGrantedEntrances(true) })));
 
     server.registerTool('open_my_gate', {
       title: 'Momentarily open an authorized gate entrance',
@@ -120,7 +120,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     }, ({ relayName, relay, gateName }) => runTool(async () => {
-      const entrances = await loadGrantedEntrances();
+      const entrances = await loadGrantedEntrances(false);
       if (!entrances.length) throw new Error('No gate entrances are authorized for this AI client.');
       const wantedGate = (gateName || '').trim().toLowerCase();
       const gateMatches = wantedGate

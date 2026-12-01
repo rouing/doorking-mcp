@@ -17,5 +17,5 @@
     "skipLibCheck": true
   },
   "include": ["src", "test"],
-  "exclude": ["node_modules", "src/generated/api.ts"]
+  "exclude": ["node_modules"]
 }

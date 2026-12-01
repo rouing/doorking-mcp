@@ -72,7 +72,7 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
     mimeType: 'application/json',
   }, (uri, vars) => runResource(uri, async () => {
     const p = await client.resolveGate(String(vars.phone || ''));
-    const data = await client.request<DataReply>('GET', client.gatePath(p, '/data'));
+    const data = await client.request<DataReply>('GET', client.gatePath(p, '/data?limit=50'));
     const rows = (data.transactions?.rows || []).slice(0, 50).map((r) => ({
       ...r,
       number: r.lookup === 'entryCode' ? maskEntryCode(String(r.number ?? '')) : r.number,

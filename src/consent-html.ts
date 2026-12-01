@@ -158,7 +158,8 @@ export function renderConsentPage(params: ConsentPageParams): string {
   // Cross-site redirects (from Gemini/Claude or Google SSO) withhold SameSite=Strict session
   // cookies on the initial GET. Probe same-origin /api/session once; if already signed in,
   // perform a same-site navigation so Step 2 (permissions) loads automatically.
-  if (${signedInUser ? 'false' : 'true'} && !window.location.search.includes('s=1')) {
+  // Skip when switching accounts (?switch=1) or when an error (e.g. step-up required) is displayed.
+  if (${signedInUser || error ? 'false' : 'true'} && !window.location.search.includes('s=1') && !window.location.search.includes('switch=1')) {
     fetch('/api/session', { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {

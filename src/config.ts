@@ -11,7 +11,7 @@ const pkgJson = JSON.parse(
   fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ) as { version?: string };
 
-export const PACKAGE_VERSION: string = pkgJson.version || '1.0.4';
+export const PACKAGE_VERSION: string = pkgJson.version || '1.0.12';
 
 export function boolEnv(name: string, fallback = false): boolean {
   const raw = (process.env[name] || '').trim().toLowerCase();

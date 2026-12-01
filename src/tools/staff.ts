@@ -19,7 +19,7 @@ import {
   type SettingsReply,
 } from '../client.ts';
 import { generateSafeEntryCode } from '../entry-codes.ts';
-import { formatSensitiveResident, maskEntryCode, maskResident } from '../masking.ts';
+import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskResident, type HistoryFieldDiff } from '../masking.ts';
 import {
   DEFAULT_LIMIT,
   MAX_LIMIT,
@@ -112,13 +112,17 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
     const code = encodeURIComponent(directoryCode);
     const [entry, hist] = await Promise.all([
       client.request<{ row?: ResidentRow } & ResidentRow>('GET', client.gatePath(p, `/residents/${code}`)),
-      client.request<{ changes?: unknown[] }>('GET', client.gatePath(p, `/residents/${code}/history`)).catch(() => ({ changes: [] })),
+      client.request<{ changes?: Array<Record<string, unknown> & { fields?: HistoryFieldDiff[] }> }>(
+        'GET',
+        client.gatePath(p, `/residents/${code}/history`),
+      ).catch(() => ({ changes: [] })),
     ]);
     const row = entry.row || entry;
+    const recentChanges = (hist.changes || []).slice(0, 10);
     return {
       phone: p,
       entry: includeSensitive ? formatSensitiveResident(row) : maskResident(row),
-      recentChanges: (hist.changes || []).slice(0, 10),
+      recentChanges: includeSensitive ? recentChanges : recentChanges.map((c) => maskHistoryEvent(c)),
     };
   }));
 
@@ -364,7 +368,11 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
     const p = await client.resolveGate(phone);
     const data = await client.request<{ events: HistoryEvent[] }>('GET', client.gatePath(p, '/history'));
     const cap = Math.min(limit ?? DEFAULT_LIMIT, MAX_LIMIT);
-    return { phone: p, total: (data.events || []).length, events: (data.events || []).slice(0, cap) };
+    return {
+      phone: p,
+      total: (data.events || []).length,
+      events: (data.events || []).slice(0, cap).map((e) => maskHistoryEvent(e)),
+    };
   }));
 
   server.registerTool('list_past_pulls', {

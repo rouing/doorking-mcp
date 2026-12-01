@@ -5,39 +5,151 @@
  * Never touches PostgreSQL, config files, or DKS Cloud directly — every operation is an authenticated HTTP call.
  */
 import crypto from 'node:crypto';
-import type {
-  GateInfo as OaGateInfo,
-  HistoryEvent as OaHistoryEvent,
-  Job as OaJob,
-  Relay as OaRelay,
-  Resident as OaResident,
-  ResidentsReply as OaResidentsReply,
-  Schedule as OaSchedule,
-  SettingField as OaSettingField,
-  SettingsReply as OaSettingsReply,
-  Transaction as OaTransaction,
-} from './generated/models/index.ts';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
-export type GateInfo = OaGateInfo;
-export type ResidentRow = OaResident & {
+export interface GateInfo {
+  phoneNumber?: string;
+  siteName?: string;
+  addedAt?: string;
+  role?: string;
+}
+
+export interface ResidentRow {
+  directoryCode?: string;
+  name?: string;
+  type?: string;
+  hidden?: boolean;
+  areaCode?: string;
+  areaCodeIndex?: number | null;
+  phone?: string;
+  entryCode?: string;
+  securityLevel?: number | '';
+  elevatorRef?: number | '';
+  floor?: number | '';
+  cards?: string[];
+  entryOffset?: number | null;
+  recordOffset?: number | null;
+  note?: string;
   email?: string;
   portalEnabled?: boolean;
   portalInvited?: boolean;
-};
-export type ResidentsReply = OaResidentsReply;
-export type TransactionRow = OaTransaction;
+}
+
+export interface WorkingCopyCache {
+  exists?: boolean;
+  edited?: boolean;
+  conflicts?: Array<{ kind: string; key: string; label: string; gate: string; mine: string }>;
+}
+
+export interface ResidentsReply {
+  rows?: ResidentRow[];
+  unassignedCards?: string[];
+  areaCodes?: Array<{ index?: number; code?: string }>;
+  emptyCodes?: string[];
+  dirDigits?: number;
+  cache?: WorkingCopyCache;
+  pulled?: string;
+  saved?: string;
+  duplicates?: Array<Record<string, unknown>>;
+}
+
+export interface TransactionRow {
+  ts?: number;
+  minute?: string;
+  date?: string;
+  time?: string;
+  eventType?: string;
+  number?: string | null;
+  lookup?: string | null;
+  name?: string;
+  access?: string;
+  relay?: string;
+  apb?: string;
+  directoryCode?: string;
+  camera?: boolean;
+  raw?: string;
+}
+
 export interface DataReply {
   transactions: { updated: string; rows: TransactionRow[]; next?: number | null } | null;
   apbEnabled?: boolean;
 }
-export type GateSettingRow = OaSettingField;
-export type SettingsReply = OaSettingsReply;
-export type Job = OaJob;
-export type Relay = OaRelay;
-export type Schedule = OaSchedule;
-export type HistoryEvent = OaHistoryEvent;
+
+export interface GateSettingRow {
+  key?: string;
+  group?: string;
+  name?: string;
+  offset?: number;
+  size?: number;
+  value?: string;
+  gate?: string;
+  editable?: boolean;
+  secret?: boolean;
+  note?: string | null;
+  maxLength?: number | null;
+}
+
+export interface SettingsReply {
+  fields?: GateSettingRow[];
+  pulled?: string;
+  saved?: string;
+  cache?: { exists?: boolean; edited?: boolean };
+}
+
+export interface Job {
+  state: string;
+  what?: string;
+  phoneNumber?: string;
+  user?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  log: string[];
+  error?: string;
+  busyElsewhere?: boolean;
+}
+
+export interface Relay {
+  relay?: number;
+  code?: string;
+  state?: string;
+  name?: string;
+}
+
+export interface Schedule {
+  id?: string;
+  phoneNumber?: string;
+  user?: string;
+  enabled?: boolean;
+  name?: string;
+  actions?: string[];
+  time?: string;
+  days?: number[];
+  createdAt?: string;
+  nextRun?: string | null;
+  lastRun?: string | null;
+  lastResult?: string | null;
+  lastError?: string | null;
+  queued?: boolean;
+}
+
+export interface HistoryEvent {
+  id?: string;
+  time?: string;
+  user?: string;
+  action?: string;
+  summary?: string;
+  result?: string;
+  error?: string;
+  details?: Array<{
+    key?: string;
+    label?: string;
+    change?: string;
+    fields?: Array<{ field?: string; from?: string; to?: string }>;
+  }>;
+  revertible?: boolean;
+  revertedBy?: Record<string, unknown> | null;
+}
 
 export interface SendPreview {
   changedBlocks: Record<string, number[]>;

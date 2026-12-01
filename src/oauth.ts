@@ -14,6 +14,7 @@ import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprot
 import {
   InvalidGrantError,
   InvalidTokenError,
+  ServerError,
   UnsupportedGrantTypeError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
@@ -103,11 +104,13 @@ function applyConsentSecurityHeaders(res: Response): void {
   res.setHeader('Cache-Control', 'no-store');
 }
 
-function evictOldestIfFull<K, V>(map: Map<K, V>, max: number): void {
+function evictOldestIfFull<K, V>(map: Map<K, V>, max: number, onEvict?: (value: V) => void): void {
   while (map.size >= max) {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
+    const value = map.get(oldest);
     map.delete(oldest);
+    if (value !== undefined && onEvict) onEvict(value);
   }
 }
 
@@ -156,7 +159,12 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
-    return this.clients.get(clientId);
+    const existing = this.clients.get(clientId);
+    if (!existing) return undefined;
+    // Promote hit to most-recently-used so evictOldestIfFull performs LRU eviction.
+    this.clients.delete(clientId);
+    this.clients.set(clientId, existing);
+    return existing;
   }
 
   registerClient(client: Omit<OAuthClientInformationFull, 'client_id' | 'client_id_issued_at'>): OAuthClientInformationFull {
@@ -206,9 +214,25 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     this.codes.clear();
   }
 
+  private revokeDksTokenBestEffort(dksToken: string): void {
+    if (!dksToken.startsWith('dks_')) return;
+    void fetch(`${this.apiBaseUrl}/api/session`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${dksToken}` },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    }).catch((err) => {
+      logError('oauth', 'Best-effort orphan session cleanup failed', err);
+    });
+  }
+
   private sweep(now = Date.now()): void {
     for (const [k, v] of this.pending) if (v.expiresAt <= now) this.pending.delete(k);
-    for (const [k, v] of this.codes) if (v.expiresAt <= now) this.codes.delete(k);
+    for (const [k, v] of this.codes) {
+      if (v.expiresAt <= now) {
+        this.codes.delete(k);
+        this.revokeDksTokenBestEffort(v.dksToken);
+      }
+    }
   }
 
   private consentCookieHeader(value: string, maxAgeSeconds: number): string {
@@ -396,7 +420,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       'doorking:read',
       ...(grantStage ? ['doorking:stage'] : []),
       ...(grantPhysical ? ['doorking:physical'] : []),
-      ...(hasRelayGrant ? ['doorking:portal'] : []),
+      ...(hasRelayGrant || allowActivity ? ['doorking:portal'] : []),
     ];
 
     let mintRes: globalThis.Response;
@@ -418,6 +442,17 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       });
     } catch {
       res.status(502).type('text/html; charset=utf-8').send(
+        renderConsentErrorPage('Could not reach DoorKing API. Please try again.'),
+      );
+      return;
+    }
+
+    const data = await mintRes.json().catch(() => ({})) as {
+      error?: string; stepUp?: boolean; token?: string; user?: string; mcpGrant?: McpGrantData;
+    };
+    if (mintRes.status === 403 && data.stepUp) {
+      const session = await this.fetchBrowserSession(undefined);
+      res.status(403).type('text/html; charset=utf-8').send(
         renderConsentPage({
           consentId,
           clientName: consent.clientName,
@@ -425,15 +460,12 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           requestedScopes: consent.requestedScopes,
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
-          error: 'Could not reach DoorKing API.',
+          ssoProviders: session.sso,
+          error: data.error || 'Confirm with your passkey (or sign in again) to grant working-copy or physical gate permissions.',
         }),
       );
       return;
     }
-
-    const data = await mintRes.json().catch(() => ({})) as {
-      error?: string; token?: string; user?: string; mcpGrant?: McpGrantData;
-    };
     if (!mintRes.ok || !data.token || !data.user) {
       const session = await this.fetchBrowserSession(undefined);
       res.status(401).type('text/html; charset=utf-8').send(
@@ -454,7 +486,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     const effectiveScopes = data.mcpGrant?.scopes?.length ? data.mcpGrant.scopes : requestedScopes;
 
     this.pending.delete(consentId);
-    evictOldestIfFull(this.codes, MAX_CODES);
+    evictOldestIfFull(this.codes, MAX_CODES, (evicted) => this.revokeDksTokenBestEffort(evicted.dksToken));
     const code = crypto.randomBytes(24).toString('base64url');
     this.codes.set(code, {
       clientId: consent.clientId,
@@ -494,7 +526,13 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError('Invalid or expired authorization code');
     }
     this.codes.delete(authorizationCode);
-    if ((redirectUri !== undefined || entry.redirectUri) && redirectUri !== entry.redirectUri) {
+    const singleRegisteredMatches =
+      redirectUri === undefined
+      && Array.isArray(client.redirect_uris)
+      && client.redirect_uris.length === 1
+      && client.redirect_uris[0] === entry.redirectUri;
+    if (!singleRegisteredMatches && redirectUri !== entry.redirectUri) {
+      this.revokeDksTokenBestEffort(entry.dksToken);
       throw new InvalidGrantError('redirect_uri does not match authorization request');
     }
     return {
@@ -517,6 +555,9 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
+      if (res.status >= 500) {
+        throw new ServerError('Upstream DoorKing API unavailable');
+      }
       const data = await res.json().catch(() => ({})) as {
         loggedIn?: boolean; user?: string; isResidentOnly?: boolean; mcpGrant?: McpGrantData | null;
       };
@@ -545,6 +586,9 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
+      if (res.status >= 500) {
+        throw new ServerError('Upstream DoorKing API unavailable');
+      }
       const data = await res.json().catch(() => ({})) as {
         id?: string; name?: string; phone?: string; role?: string; scopes?: string[] | null;
       };
@@ -552,7 +596,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         throw new InvalidTokenError('API key is invalid or expired');
       }
       const hasWriteScope = !data.scopes || data.scopes.some((s) => s === 'directory:write' || s === 'settings:write' || s === 'gate:pull');
-      const hasPhysicalScope = !data.scopes || data.scopes.some((s) => s === 'gate:send' || s === 'relays:write');
+      const hasPhysicalScope = !data.scopes || data.scopes.some((s) => s === 'gate:send' || s === 'relays:trigger');
       const scopes = ['doorking:read'];
       if (data.role !== 'readonly' && this.allowWorkingCopyWrites && hasWriteScope) {
         scopes.push('doorking:stage');
@@ -575,17 +619,20 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
   async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const token = request.token;
     if (token.startsWith('dks_')) {
+      let res: globalThis.Response;
       try {
-        const res = await fetch(`${this.apiBaseUrl}/api/session`, {
+        res = await fetch(`${this.apiBaseUrl}/api/session`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         });
-        if (!res.ok && res.status !== 401 && res.status !== 404) {
-          logError('oauth', `Upstream session revocation failed with HTTP ${res.status}`);
-        }
       } catch (err) {
         logError('oauth', 'Upstream session revocation request failed', err);
+        throw new ServerError('Upstream session revocation failed');
+      }
+      if (!res.ok && res.status !== 401 && res.status !== 404) {
+        logError('oauth', `Upstream session revocation failed with HTTP ${res.status}`);
+        throw new ServerError(`Upstream session revocation failed (HTTP ${res.status})`);
       }
     }
   }
