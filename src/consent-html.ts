@@ -104,9 +104,11 @@ export function renderConsentPage(params: ConsentPageParams): string {
     <button type="button" class="ok" id="pkBtn">Sign in with passkey</button>
     ${ssoButtons}
   </div>
+  <div id="dynSso" class="stack"></div>
   <div class="sep"><span>or username &amp; password</span></div>
   <label for="u">Username or email</label><input id="u" name="user" type="text" autocomplete="username" required>
-  <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+  <div id="pwWrap"><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required></div>
+  <div id="ssoReqNote" style="display:none;color:#94a3b8;font-size:.86rem;margin-bottom:10px">Your organization requires single sign-on for this account.</div>
   <div class="row">
     <button class="ok" type="submit" id="pwNextBtn">Continue</button>
     <button class="no" type="submit" name="decision" value="deny" formnovalidate>Deny</button>
@@ -128,6 +130,7 @@ export function renderConsentPage(params: ConsentPageParams): string {
   .box-title{font-size:.8rem;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;margin-bottom:8px}
   .gate-lbl{font-size:.82rem;font-weight:600;color:#cbd5e1;margin:8px 0 4px}
   .stack{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+  .stack:empty{display:none}
   .sep{display:flex;align-items:center;gap:10px;color:#64748b;font-size:.8rem;margin:14px 0}
   .sep:before,.sep:after{content:"";flex:1;height:1px;background:#334155}
   label{display:block;font-size:.85rem;margin-bottom:4px;color:#cbd5e1}
@@ -172,12 +175,17 @@ export function renderConsentPage(params: ConsentPageParams): string {
 
   const form = document.getElementById('consentForm');
   const pwNextBtn = document.getElementById('pwNextBtn');
+  const pwWrap = document.getElementById('pwWrap');
   if (form && pwNextBtn) {
     form.addEventListener('submit', async (e) => {
       if (e.submitter && e.submitter.getAttribute('name') === 'decision' && e.submitter.getAttribute('value') === 'deny') {
         return;
       }
       e.preventDefault();
+      if (pwWrap && pwWrap.style.display === 'none') {
+        showErr('Your organization requires single sign-on for this account.');
+        return;
+      }
       const u = (document.getElementById('u') || {}).value || '';
       const p = (document.getElementById('p') || {}).value || '';
       if (!u.trim() || !p) { showErr('Enter your username/email and password.'); return; }
@@ -231,13 +239,13 @@ export function renderConsentPage(params: ConsentPageParams): string {
     });
   }
 
-  document.querySelectorAll('[data-sso]').forEach((btn) => {
+  const bindSsoButton = (btn) => {
     btn.addEventListener('click', async () => {
       btn.disabled = true; errBox.style.display = 'none';
       try {
         document.cookie = 'dk_return_to=' + encodeURIComponent('/oauth/consent/${escapeHtml(consentId)}') + '; Path=/; Max-Age=600; SameSite=Lax; Secure';
         const r = await fetch('/api/sso/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: btn.dataset.sso }) });
-        const d = await r.json();
+        const d = await r.json().catch(() => ({}));
         if (!r.ok || !d.url) throw new Error(d.error || 'Could not start SSO');
         window.location.href = d.url;
       } catch (err) {
@@ -245,7 +253,117 @@ export function renderConsentPage(params: ConsentPageParams): string {
         btn.disabled = false;
       }
     });
-  });
+  };
+  const staticSsoBtns = Array.from(document.querySelectorAll('[data-sso]'));
+  const staticSsoIds = new Set(staticSsoBtns.map((b) => b.dataset.sso));
+  staticSsoBtns.forEach(bindSsoButton);
+
+  const uInput = document.getElementById('u');
+  const pInput = document.getElementById('p');
+  const dynSso = document.getElementById('dynSso');
+  const ssoReqNote = document.getElementById('ssoReqNote');
+  if (uInput && dynSso) {
+    let lookupTimer = null;
+    let lookupSeq = 0;
+    let lastLookedUp = '';
+
+    const setSsoRequired = (required) => {
+      if (pwWrap) pwWrap.style.display = required ? 'none' : '';
+      if (pwNextBtn) pwNextBtn.style.display = required ? 'none' : '';
+      if (pInput) pInput.required = !required;
+      if (ssoReqNote) ssoReqNote.style.display = required ? 'block' : 'none';
+    };
+
+    const clearDynamicSso = () => {
+      dynSso.replaceChildren();
+      staticSsoBtns.forEach((b) => { b.className = 'alt'; });
+    };
+
+    const resetLookup = () => {
+      clearTimeout(lookupTimer);
+      lookupSeq += 1;
+      lastLookedUp = '';
+      clearDynamicSso();
+      setSsoRequired(false);
+    };
+
+    const runLookup = async (raw) => {
+      const identifier = String(raw || '').trim();
+      if (!identifier) { resetLookup(); return; }
+      const key = identifier.toLowerCase();
+      if (key === lastLookedUp) return;
+      const seq = ++lookupSeq;
+      lastLookedUp = key;
+      try {
+        const r = await fetch('/api/auth/lookup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier }),
+        });
+        if (seq !== lookupSeq) return;
+        if (!r.ok) {
+          lastLookedUp = '';
+          clearDynamicSso();
+          setSsoRequired(false);
+          return;
+        }
+        const data = await r.json().catch(() => ({}));
+        if (seq !== lookupSeq) return;
+
+        const providers = Array.isArray(data && data.providers) ? data.providers : [];
+        const seen = new Set(staticSsoIds);
+        const toRender = [];
+        const matchedStaticIds = new Set();
+        for (const p of providers) {
+          if (!p || typeof p.id !== 'string' || !p.id || typeof p.name !== 'string' || !p.name) continue;
+          if (staticSsoIds.has(p.id)) {
+            matchedStaticIds.add(p.id);
+            continue;
+          }
+          if (seen.has(p.id)) continue;
+          seen.add(p.id);
+          toRender.push(p);
+        }
+
+        const hasVisibleSso = staticSsoBtns.length + toRender.length > 0;
+        const requireSso = Boolean(data && data.ssoRequired === true && hasVisibleSso);
+
+        clearDynamicSso();
+        for (const p of toRender) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = requireSso ? 'ok' : 'alt';
+          btn.dataset.sso = p.id;
+          btn.textContent = 'Sign in with ' + p.name;
+          bindSsoButton(btn);
+          dynSso.appendChild(btn);
+        }
+        if (requireSso) {
+          staticSsoBtns.forEach((b) => {
+            if (matchedStaticIds.has(b.dataset.sso)) b.className = 'ok';
+          });
+        }
+        setSsoRequired(requireSso);
+      } catch {
+        if (seq !== lookupSeq) return;
+        lastLookedUp = '';
+        clearDynamicSso();
+        setSsoRequired(false);
+      }
+    };
+
+    uInput.addEventListener('input', () => {
+      clearTimeout(lookupTimer);
+      if (!uInput.value.trim()) { resetLookup(); return; }
+      lookupTimer = setTimeout(() => { void runLookup(uInput.value); }, 300);
+    });
+
+    uInput.addEventListener('blur', () => {
+      clearTimeout(lookupTimer);
+      if (!uInput.value.trim()) { resetLookup(); return; }
+      void runLookup(uInput.value);
+    });
+  }
 })();
 </script></body></html>`;
 }

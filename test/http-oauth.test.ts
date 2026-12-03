@@ -6,6 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createDoorkingHttpApp, createDoorkingHttpServer } from '../src/http.ts';
@@ -972,6 +973,311 @@ test('Upstream 503 returns 500 server_error (not 401), dkg_ relays:trigger unloc
     // Allow best-effort fire-and-forget DELETE /api/session to land on local mock server
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(api.state.revokeCalls.length > revokeCountBefore, 'rejected authorization code triggers orphan session cleanup');
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+interface FakeElement {
+  tagName: string;
+  type: string;
+  className: string;
+  value: string;
+  textContent: string;
+  disabled: boolean;
+  required: boolean;
+  dataset: Record<string, string>;
+  style: Record<string, string>;
+  children: FakeElement[];
+  addEventListener: (ev: string, fn: (arg?: unknown) => unknown) => void;
+  appendChild: (child: FakeElement) => FakeElement;
+  replaceChildren: () => void;
+  trigger: (ev: string, arg?: unknown) => Promise<void>;
+}
+
+function makeFakeElement(tagName: string, init: Partial<FakeElement> = {}): FakeElement {
+  const listeners = new Map<string, Array<(arg?: unknown) => unknown>>();
+  const el: FakeElement = {
+    tagName,
+    type: init.type ?? '',
+    className: init.className ?? '',
+    value: init.value ?? '',
+    textContent: init.textContent ?? '',
+    disabled: init.disabled ?? false,
+    required: init.required ?? false,
+    dataset: { ...(init.dataset ?? {}) },
+    style: { ...(init.style ?? {}) },
+    children: [],
+    addEventListener(ev, fn) {
+      const list = listeners.get(ev) ?? [];
+      list.push(fn);
+      listeners.set(ev, list);
+    },
+    appendChild(child) {
+      el.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      el.children = [];
+    },
+    async trigger(ev, arg) {
+      for (const fn of listeners.get(ev) ?? []) {
+        await fn(arg);
+      }
+    },
+  };
+  return el;
+}
+
+function runConsentScript(
+  html: string,
+  opts: {
+    staticSsoIds?: string[];
+    fetchImpl: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{
+      ok: boolean;
+      json: () => Promise<unknown>;
+    }>;
+  },
+) {
+  const match = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(match?.[1], 'consent HTML contains inline <script>');
+  const scriptSrc = match[1];
+
+  const elements: Record<string, FakeElement> = {
+    errBox: makeFakeElement('div', { style: { display: 'none' } }),
+    consentForm: makeFakeElement('form'),
+    pwNextBtn: makeFakeElement('button', { type: 'submit', className: 'ok', style: { display: '' } }),
+    pwWrap: makeFakeElement('div', { style: { display: '' } }),
+    pkBtn: makeFakeElement('button', { type: 'button', className: 'ok', style: { display: '' } }),
+    u: makeFakeElement('input', { type: 'text', required: true }),
+    p: makeFakeElement('input', { type: 'password', required: true }),
+    dynSso: makeFakeElement('div', { className: 'stack' }),
+    ssoReqNote: makeFakeElement('div', { style: { display: 'none' } }),
+  };
+  const staticSsoBtns = (opts.staticSsoIds ?? []).map((id) =>
+    makeFakeElement('button', { type: 'button', className: 'alt', dataset: { sso: id } }),
+  );
+
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => unknown; ms: number }>();
+  const windowObj = {
+    location: { search: '?switch=1', href: '', replace: () => {} },
+    PublicKeyCredential: undefined,
+  };
+  const documentObj = {
+    cookie: '',
+    getElementById: (id: string) => elements[id] ?? null,
+    querySelectorAll: (sel: string) => (sel === '[data-sso]' ? [...staticSsoBtns, ...elements.dynSso!.children] : []),
+    createElement: (tag: string) => makeFakeElement(tag),
+  };
+
+  vm.runInNewContext(scriptSrc, {
+    window: windowObj,
+    document: documentObj,
+    fetch: opts.fetchImpl,
+    encodeURIComponent,
+    setTimeout: (fn: () => unknown, ms: number) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
+    },
+  });
+
+  const flushTimers = async () => {
+    const pending = [...timers.entries()];
+    timers.clear();
+    for (const [, t] of pending) {
+      await t.fn();
+    }
+    await new Promise((r) => setImmediate(r));
+  };
+
+  return { elements, staticSsoBtns, timers, windowObj, documentObj, flushTimers };
+}
+
+test('OAuth consent Step 1 supports email-first /api/auth/lookup dynamic SSO reveal without breaking CSP', async () => {
+  const api = await createMockApi({ ssoProviders: [{ id: 'google', name: 'Google' }] });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
+
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: true, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; token_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+
+    const step1Res = await fetch(`${mcpOrigin}${flow.consentPath}`, {
+      headers: { Cookie: flow.consentCookie },
+    });
+    assert.strictEqual(step1Res.status, 200);
+    const csp = step1Res.headers.get('content-security-policy') || '';
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /connect-src 'self'/);
+    assert.match(csp, /script-src 'unsafe-inline'/);
+    assert.match(csp, /style-src 'unsafe-inline'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /base-uri 'none'/);
+
+    const step1Html = await step1Res.text();
+    assert.match(step1Html, /<div id="dynSso" class="stack"><\/div>/, 'includes dynamic SSO container');
+    assert.match(step1Html, /<div id="pwWrap"><label for="p">Password<\/label><input id="p"/, 'wraps password field in #pwWrap');
+    assert.match(
+      step1Html,
+      /<div id="ssoReqNote"[^>]*display:none[^>]*>Your organization requires single sign-on for this account\.<\/div>/,
+      'includes hidden SSO-required helper notice',
+    );
+    assert.match(step1Html, /fetch\('\/api\/auth\/lookup'/, 'wires /api/auth/lookup fetch');
+    assert.match(step1Html, /const bindSsoButton =/, 'wires shared bindSsoButton helper');
+    assert.doesNotMatch(step1Html, /innerHTML/, 'never uses innerHTML (XSS-safe)');
+
+    // Step 2 (logged in) omits Step 1 dynamic SSO and password elements
+    const step2Res = await fetch(`${mcpOrigin}${flow.consentPath}`, {
+      headers: { Cookie: `${flow.consentCookie}; sid=browser-session` },
+    });
+    assert.strictEqual(step2Res.status, 200);
+    const step2Html = await step2Res.text();
+    assert.doesNotMatch(step2Html, /id="dynSso"/);
+    assert.doesNotMatch(step2Html, /id="pwWrap"/);
+    assert.doesNotMatch(step2Html, /id="ssoReqNote"/);
+
+    // Runtime verification of rendered Step 1 inline script: debounce, dedupe, XSS-safe textContent,
+    // ssoRequired toggle, stale sequence ignoring, blank reset, and shared bindSsoButton click handler.
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const lookupResolvers = new Map<string, (val: { ok: boolean; json: () => Promise<unknown> }) => void>();
+    const ctx = runConsentScript(step1Html, {
+      staticSsoIds: ['google'],
+      fetchImpl: (url, init) => {
+        const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        calls.push({ url, body });
+        if (url === '/api/sso/start') {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ url: `https://idp.example/start?p=${String(body.provider)}` }),
+          });
+        }
+        const id = String(body.identifier || '');
+        if (id.startsWith('deferred-')) {
+          return new Promise((resolve) => {
+            lookupResolvers.set(id, resolve);
+          });
+        }
+        if (id === 'optional@hoa.example') {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              providers: [
+                { id: 'google', name: 'Google' },
+                { id: 'g_okta', name: 'Okta <img src=x onerror=alert(1)>' },
+              ],
+              ssoRequired: false,
+            }),
+          });
+        }
+        if (id === 'required@hoa.example') {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              providers: [{ id: 'g_entra', name: 'Microsoft Entra' }],
+              ssoRequired: true,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: async () => ({ providers: [], ssoRequired: false }) });
+      },
+    });
+
+    // 1. Debounced input (300ms) -> deduplicates static 'google' and renders dynamic button safely via textContent
+    ctx.elements.u!.value = 'optional@hoa.example';
+    await ctx.elements.u!.trigger('input');
+    assert.strictEqual(ctx.timers.size, 1);
+    assert.strictEqual([...ctx.timers.values()][0]?.ms, 300);
+    await ctx.flushTimers();
+
+    assert.strictEqual(ctx.elements.dynSso!.children.length, 1, 'static google provider is deduplicated');
+    const dynBtn = ctx.elements.dynSso!.children[0]!;
+    assert.strictEqual(dynBtn.dataset.sso, 'g_okta');
+    assert.strictEqual(dynBtn.className, 'alt');
+    assert.strictEqual(dynBtn.textContent, 'Sign in with Okta <img src=x onerror=alert(1)>');
+    assert.strictEqual(ctx.elements.pwWrap!.style.display, '');
+    assert.strictEqual(ctx.elements.pwNextBtn!.style.display, '');
+    assert.strictEqual(ctx.elements.p!.required, true);
+    assert.strictEqual(ctx.elements.ssoReqNote!.style.display, 'none');
+
+    // Clicking dynamically revealed button uses shared bindSsoButton handler -> POST /api/sso/start
+    await dynBtn.trigger('click');
+    assert.strictEqual(ctx.windowObj.location.href, 'https://idp.example/start?p=g_okta');
+    assert.ok(calls.some((c) => c.url === '/api/sso/start' && c.body.provider === 'g_okta'));
+
+    // 2. ssoRequired: true hides password + Continue, sets required=false, shows note, styles button 'ok'
+    ctx.elements.u!.value = 'required@hoa.example';
+    await ctx.elements.u!.trigger('blur');
+    await new Promise((r) => setImmediate(r));
+
+    assert.strictEqual(ctx.elements.dynSso!.children.length, 1);
+    assert.strictEqual(ctx.elements.dynSso!.children[0]!.dataset.sso, 'g_entra');
+    assert.strictEqual(ctx.elements.dynSso!.children[0]!.className, 'ok');
+    assert.strictEqual(ctx.elements.pwWrap!.style.display, 'none');
+    assert.strictEqual(ctx.elements.pwNextBtn!.style.display, 'none');
+    assert.strictEqual(ctx.elements.p!.required, false);
+    assert.strictEqual(ctx.elements.ssoReqNote!.style.display, 'block');
+
+    // 3. Stale out-of-order response is ignored
+    ctx.elements.u!.value = 'deferred-stale@hoa.example';
+    await ctx.elements.u!.trigger('blur');
+    ctx.elements.u!.value = 'deferred-fresh@hoa.example';
+    await ctx.elements.u!.trigger('blur');
+
+    lookupResolvers.get('deferred-fresh@hoa.example')!({
+      ok: true,
+      json: async () => ({ providers: [{ id: 'g_fresh', name: 'Fresh IdP' }], ssoRequired: false }),
+    });
+    await new Promise((r) => setImmediate(r));
+    lookupResolvers.get('deferred-stale@hoa.example')!({
+      ok: true,
+      json: async () => ({ providers: [{ id: 'g_stale', name: 'Stale IdP' }], ssoRequired: true }),
+    });
+    await new Promise((r) => setImmediate(r));
+
+    assert.strictEqual(ctx.elements.dynSso!.children.length, 1);
+    assert.strictEqual(ctx.elements.dynSso!.children[0]!.dataset.sso, 'g_fresh');
+    assert.strictEqual(ctx.elements.pwWrap!.style.display, '', 'stale ssoRequired response is ignored');
+
+    // 4. Clearing #u restores password UI and removes dynamic SSO buttons
+    ctx.elements.u!.value = '   ';
+    await ctx.elements.u!.trigger('input');
+    assert.strictEqual(ctx.elements.dynSso!.children.length, 0);
+    assert.strictEqual(ctx.elements.pwWrap!.style.display, '');
+    assert.strictEqual(ctx.elements.pwNextBtn!.style.display, '');
+    assert.strictEqual(ctx.elements.p!.required, true);
+    assert.strictEqual(ctx.elements.ssoReqNote!.style.display, 'none');
+
+    // 5. ssoRequired: true with zero static or dynamic SSO buttons never hides password login
+    const noStaticCtx = runConsentScript(step1Html, {
+      staticSsoIds: [],
+      fetchImpl: async () => ({ ok: true, json: async () => ({ providers: [], ssoRequired: true }) }),
+    });
+    noStaticCtx.elements.u!.value = 'nobody@hoa.example';
+    await noStaticCtx.elements.u!.trigger('blur');
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(noStaticCtx.elements.pwWrap!.style.display, '');
+    assert.strictEqual(noStaticCtx.elements.pwNextBtn!.style.display, '');
+    assert.strictEqual(noStaticCtx.elements.p!.required, true);
+    assert.strictEqual(noStaticCtx.elements.ssoReqNote!.style.display, 'none');
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));

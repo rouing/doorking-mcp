@@ -5,7 +5,7 @@ Model Context Protocol (MCP) server for [DoorKing Gate Manager](https://github.c
 ## Safety, Consent & Guardrails
 
 - **2-Step OAuth 2.1 Consent Flow (`/oauth/consent/:id` → `/oauth/approve`):**
-  - **Step 1 (Authentication):** Supports WebAuthn Passkey sign-in, OIDC Single Sign-On (e.g. Google), Username/Password, or automatic reuse of an existing same-origin DoorKing browser session.
+  - **Step 1 (Authentication):** Supports WebAuthn Passkey sign-in, OIDC Single Sign-On (global providers plus NinjaRMM-style email-first per-gate staff SSO discovery via `POST /api/auth/lookup` as the user enters their username or work email, hiding the password box when SSO is required), Username/Password, or automatic reuse of an existing same-origin DoorKing browser session.
   - **Step 2 (Granular Permissions):** Users choose exact per-relay Buzz Me In permissions across their accessible gates, optional access to their own recent gate activity, and (for Admins and Editors only when server-enabled) working-copy staging edits (`doorking:stage`) and Tier 2 physical gate control (`doorking:physical`).
   - **Consent Hardening:** Displays the client's `redirect_uri` host, binds the consent session with an `HttpOnly; SameSite=Lax` CSRF token (`dk_mcp_consent`), enforces `Origin` validation on `POST /oauth/approve`, sets `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`frame-ancestors 'none'`), and rate-limits `/oauth/consent/:id` (60/15m) and `/oauth/approve` (30/15m).
 - **Persistent Grants & Instant Revocation:** Per-relay and scope grants are stored in PostgreSQL (`sessions.mcp_grant`), survive server restarts, and are verified live against `GET /api/session` on every MCP request (zero verify cache) so revoking a client in **User Settings → Connected AI Clients** (`GET/DELETE /api/me/ai-clients`) or `/revoke` takes effect immediately.
@@ -98,7 +98,7 @@ Start the HTTP server (serves `/mcp`, `/mcp/health`, `/.well-known/oauth-authori
 ```bash
 DOORKING_API_URL=http://127.0.0.1:8080 \
 MCP_PUBLIC_URL=https://gate.example.com \
-MCP_ALLOWED_HOSTS=gate.example.com,127.0.0.1,localhost \
+MCP_ALLOWED_HOSTS=gate.example.com,app.example.com,127.0.0.1,localhost \
 MCP_HOST=127.0.0.1 \
 MCP_PORT=8081 \
 DOORKING_ALLOW_WRITES=true \
@@ -130,7 +130,7 @@ docker run -p 8081:8081 \
 | `MCP_HOST` | `127.0.0.1` | Bind host for Streamable HTTP mode |
 | `MCP_PORT` | `8081` | Bind port for Streamable HTTP mode |
 | `MCP_PUBLIC_URL` | `http://127.0.0.1:<port>` | External HTTPS issuer URL for OAuth 2.1 metadata |
-| `MCP_ALLOWED_HOSTS` | `[<MCP_PUBLIC_URL host>, 127.0.0.1, localhost]` | Comma-separated allowed `Host` headers for DNS-rebinding protection (always enforced, even when binding `0.0.0.0`) |
+| `MCP_ALLOWED_HOSTS` | `[<MCP_PUBLIC_URL host>, 127.0.0.1, localhost]` | Comma-separated allowed `Host` headers for DNS-rebinding protection and multi-host deployments (for example `gate.example.com,app.example.com,127.0.0.1,localhost` when paired with `EXTRA_PUBLIC_HOSTS`; always enforced, even when binding `0.0.0.0`) |
 | `MCP_TRUST_PROXY` | `true` on loopback (`127.0.0.1`/`::1`), `false` on `0.0.0.0` | Trust 1 reverse-proxy hop (`X-Forwarded-For`) for rate limiting and request logging |
 | `MCP_CLIENTS_FILE` | `./data/oauth-clients.json` | JSON file path for persisting dynamic OAuth 2.1 client registrations across restarts |
 | `MCP_ICON_URL` | *(derived from `MCP_PUBLIC_URL`)* | Optional custom icon URL advertised in MCP server metadata |

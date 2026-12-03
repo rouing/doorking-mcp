@@ -1,6 +1,6 @@
 {
   "name": "@rouing/doorking-mcp",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "REST API-backed Model Context Protocol (MCP) server for DoorKing Gate Manager.",
   "type": "module",
   "engines": {
