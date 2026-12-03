@@ -1,57 +1,102 @@
-# DoorKing Gate Manager — MCP Server (`@rouing/doorking-mcp`)
+<div align="center">
+  <img src="docs/icon.png" alt="DoorKing Gate Manager" width="96" />
+  <h1>DoorKing Gate Manager — MCP Server</h1>
+  <p><em>Model Context Protocol (MCP) server (<code>@rouing/doorking-mcp</code>) exposing guarded AI-agent access to DoorKing gates over stdio and Streamable HTTP (OAuth 2.1 + PKCE).</em></p>
+  <p>
+    <a href="https://github.com/rouing/doorking-mcp/actions/workflows/docker.yml"><img src="https://img.shields.io/github/actions/workflow/status/rouing/doorking-mcp/docker.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=GHCR%20build" alt="GHCR Build" /></a>
+    <a href="https://github.com/rouing/doorking-mcp/actions/workflows/publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/rouing/doorking-mcp/publish.yml?style=flat-square&logo=npm&logoColor=white&label=npm%20publish" alt="npm Publish" /></a>
+    <a href="https://github.com/rouing/doorking-mcp/tags"><img src="https://img.shields.io/github/v/tag/rouing/doorking-mcp?style=flat-square&label=version&color=0078D4" alt="Version" /></a>
+    <a href="https://github.com/rouing/doorking-mcp"><img src="https://img.shields.io/github/languages/top/rouing/doorking-mcp?style=flat-square" alt="Top Language" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/rouing/doorking-mcp?style=flat-square&color=blue" alt="License" /></a>
+  </p>
+  <p>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 24" /></a>
+    <a href="#2-remote-streamable-http-oauth-21--pkce"><img src="https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE-0078D4?style=flat-square" alt="Auth: OAuth 2.1 + PKCE" /></a>
+    <a href="#usage"><img src="https://img.shields.io/badge/Transports-stdio%20%C2%B7%20Streamable%20HTTP-5A0FC8?style=flat-square" alt="Transports: stdio · Streamable HTTP" /></a>
+  </p>
+</div>
 
-Model Context Protocol (MCP) server for [DoorKing Gate Manager](https://github.com/rouing/doorking-api). Exposes structured, guarded AI-agent access to DoorKing gates strictly through the REST API — supporting both **local stdio** and **remote Streamable HTTP (OAuth 2.1 + PKCE)** transports.
+---
+
+## About
+
+`@rouing/doorking-mcp` is the Model Context Protocol (MCP) server for [DoorKing Gate Manager](https://github.com/rouing/doorking-api). It connects AI assistants (Claude Desktop, Cursor, Auggie, and remote MCP clients) to DoorKing telephone-entry gates strictly through the `doorking-api` REST interface, supporting both **local `stdio`** with scoped API keys and **remote Streamable HTTP** with interactive **OAuth 2.1 + PKCE** user consent.
 
 ## Safety, Consent & Guardrails
 
 - **2-Step OAuth 2.1 Consent Flow (`/oauth/consent/:id` → `/oauth/approve`):**
-  - **Step 1 (Authentication):** Supports WebAuthn Passkey sign-in, OIDC Single Sign-On (per-gate staff SSO with NinjaRMM-style email-first discovery via `POST /api/auth/lookup` as the user enters their username or work email, hiding the password box when SSO is required), Username/Password, or automatic reuse of an existing same-origin DoorKing browser session.
+  - **Step 1 (Authentication):** Supports WebAuthn Passkey sign-in, per-gate OIDC Single Sign-On (with email-first discovery via `POST /api/auth/lookup` as the user enters their username or work email, hiding the password box when SSO is required), Username/Password, or automatic reuse of an existing same-origin DoorKing browser session.
   - **Step 2 (Granular Permissions):** Users choose exact per-relay Buzz Me In permissions across their accessible gates, optional access to their own recent gate activity, and (for Admins and Editors only when server-enabled) working-copy staging edits (`doorking:stage`) and Tier 2 physical gate control (`doorking:physical`).
   - **Multi-Origin & Per-Gate Custom Domain Support:** Polls `doorking-api` (`GET /internal/allowed-hosts`) every 30 seconds (plus on-miss refresh with a 2-second cooldown) so any verified per-gate custom domain (`community.example.org`) is automatically accepted by `Host` validation, served dynamic per-origin OAuth 2.1 metadata (`/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource` with bounded LRU caching), rendered with that gate's custom branding on `/oauth/consent/:id` (`GET /api/session?domain=<host>`), and recorded as `mcpGrant.origin` on `POST /api/session/mint-bearer`.
-  - **Consent Hardening:** Displays the client's `redirect_uri` host, binds the consent session with an `HttpOnly; SameSite=Lax` CSRF token (`dk_mcp_consent`), enforces `Origin` validation on `POST /oauth/approve` against the active request origin, sets `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`frame-ancestors 'none'`), and rate-limits `/oauth/consent/:id` (60/15m) and `/oauth/approve` (30/15m).
+  - **Fail-Closed Origin Binding:** Both authorization code exchange (`/token`, RFC 9207 mix-up protection) and every `/mcp` bearer request verify that `mcpGrant.origin === reqOrigin`—failing closed whenever `mcpGrant.origin` is missing or does not match the active request origin.
+  - **Consent Hardening:** Displays the client's `redirect_uri` host, binds the consent session with an `HttpOnly; SameSite=Lax` CSRF cookie (`dk_mcp_consent`), enforces `Origin` validation on `POST /oauth/approve` against the active request origin, sets `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`frame-ancestors 'none'`), and rate-limits `/oauth/consent/:id` (60/15m) and `/oauth/approve` (30/15m).
 - **Persistent Grants & Instant Revocation:** Per-relay and scope grants are stored in PostgreSQL (`sessions.mcp_grant`), survive server restarts, and are verified live against `GET /api/session` on every MCP request (zero verify cache) so revoking a client in **User Settings → Connected AI Clients** (`GET/DELETE /api/me/ai-clients`) or `/revoke` takes effect immediately.
-- **Role-Isolated Toolsets:** Resident-only accounts only ever receive their authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`, and optional `get_my_recent_activity`) — never staff tools or keypad entry codes.
-- **Read-only by default:** Working-copy mutations (`doorking:stage`) and physical gate operations (`doorking:physical`) are disabled unless explicitly opted in via environment variables, granted during OAuth consent, and enforced server-side on both the MCP server and `doorking-api`.
-- **Working-copy staging:** Directory and board-setting edits modify the server's local working copy only and never contact physical gate hardware.
-- **Explicit diff verification before send:** `send_to_gate` requires the exact `diffHash` returned by `preview_pending_changes` and explicit confirmation.
-- **Masked PII by default:** Entry codes and phone numbers are masked in directory search results unless explicitly requested on a single entry.
+- **Role-Isolated Toolsets:** Resident-only accounts only ever receive their authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`, and optional `get_my_recent_activity`)—never staff tools or keypad entry codes.
+- **Read-Only by Default:** Working-copy mutations (`doorking:stage`) and physical gate operations (`doorking:physical`) are disabled unless explicitly opted in via environment variables, granted during OAuth consent, and enforced server-side on both the MCP server and `doorking-api`.
+- **Working-Copy Staging:** Directory and board-setting edits modify the server's local working copy only and never contact physical gate hardware directly.
+- **Explicit Diff Verification Before Send:** `send_to_gate` requires the exact `diffHash` returned by `preview_pending_changes` and explicit confirmation.
+- **Masked PII by Default:** Entry codes and phone numbers are masked in directory search results unless explicitly requested on a single entry.
 
 ## Available Tools
 
 ### Resident & Authorized Entrance Tools (`doorking:portal`)
+
 Available to resident accounts and any user who grants specific gate relays during OAuth consent (never exposes keypad entry codes):
-- `list_my_gate_entrances` — lists the gate entrances (relays) authorized for this AI client with live availability and cooldown status
-- `open_my_gate` — momentarily pulses an authorized gate entrance relay (Buzz Me In) by `relayName`, `relay` index, or `gateName` with fail-safe auto-release and 30-second cooldown
-- `get_my_recent_activity` — lists recent gate activity strictly for the user's own linked unit *(registered only when the user opts in to activity access during OAuth consent)*
+
+| Tool | Description |
+| --- | --- |
+| `list_my_gate_entrances` | Lists the gate entrances (relays) authorized for this AI client with live availability and cooldown status |
+| `open_my_gate` | Momentarily pulses an authorized gate entrance relay (Buzz Me In) by `relayName`, `relay` index, or `gateName` with fail-safe auto-release and 30-second cooldown |
+| `get_my_recent_activity` | Lists recent gate activity strictly for the user's own linked unit *(registered only when the user opts in to activity access during OAuth consent)* |
 
 ### Staff Read-Only (`doorking:read`)
-- `list_gates`, `get_job_status`
-- `search_directory`, `get_resident_details`, `generate_safe_entry_code`
-- `query_transactions` *(supports cursor `before` plus in-batch `offset` and `limit` pagination)*, `get_access_insights`, `get_transaction_media_info`
-- `preview_pending_changes`, `get_board_settings`
-- `list_schedules`, `get_change_history`, `list_past_pulls`, `get_relay_status`
-- `list_portal_requests` *(requires user session token, not API key)*
+
+| Tool | Description |
+| --- | --- |
+| `list_gates` | Lists accessible DoorKing gates with metadata and working-copy status |
+| `get_job_status` | Returns active or most recent DKS Cloud job status and progress |
+| `search_directory` | Searches resident/vendor directory entries (PII masked by default) |
+| `get_resident_details` | Fetches full details for a single directory entry |
+| `generate_safe_entry_code` | Generates a non-colliding keypad entry code that passes complexity rules |
+| `query_transactions` | Queries gate access logs with cursor `before` plus in-batch `offset` and `limit` pagination |
+| `get_access_insights` | Computes traffic summaries, dormant credentials, unknown cards, and anomalies |
+| `get_transaction_media_info` | Returns camera snapshot/clip metadata associated with a transaction |
+| `preview_pending_changes` | Computes a field-by-field diff and `diffHash` between the working copy and last gate pull |
+| `get_board_settings` | Reads controller board settings, facility codes, holidays, and relay configuration |
+| `list_schedules` | Lists scheduled gate pulls/transfers |
+| `get_change_history` | Returns audit events for working-copy and gate changes |
+| `list_past_pulls` | Lists archived pull snapshots available for comparison or restore |
+| `get_relay_status` | Reads live relay state and active timed hold-open status |
+| `list_portal_requests` | Lists pending resident portal change requests *(requires user session token, not API key)* |
 
 ### Staff Working-Copy Writes (`DOORKING_ALLOW_WRITES=true` + `doorking:stage`)
-- `upsert_directory_entry`, `delete_directory_entry`
-- `update_board_setting_draft`, `discard_working_copy_changes`
-- `start_gate_pull` *(read-only DKS Cloud pull of residents or transactions)*
-- `review_portal_request` *(requires user session token)*
+
+| Tool | Description |
+| --- | --- |
+| `upsert_directory_entry` | Creates or updates a resident or vendor entry in the local working copy |
+| `delete_directory_entry` | Removes a directory entry from the local working copy |
+| `update_board_setting_draft` | Updates controller board settings in the local working copy |
+| `discard_working_copy_changes` | Resets unsent working-copy edits back to the latest pull snapshot |
+| `start_gate_pull` | Starts a read-only DKS Cloud pull of residents or transactions |
+| `review_portal_request` | Approves or rejects a resident portal request *(requires user session token)* |
 
 ### Staff Physical Hardware Actions (`DOORKING_ALLOW_PHYSICAL=true` + `doorking:physical`)
-- `send_to_gate` *(requires matching `diffHash` from `preview_pending_changes`)*
-- `pulse_gate_relay`
+
+| Tool | Description |
+| --- | --- |
+| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `diffHash` from `preview_pending_changes`)* |
+| `pulse_gate_relay` | Pulses, holds open, or releases a physical gate relay |
 
 ## Requirements
 
-- **Node.js:** `>= 24` (runs TypeScript natively with `--experimental-strip-types` / Node 24 built-in TS)
-- **Backend:** Running [`doorking-api`](https://github.com/rouing/doorking-api) instance and either a scoped per-gate API key (`dkg_...`) or OAuth sign-in
+- **Node.js:** `>= 24` (runs TypeScript natively with Node 24's built-in type stripping)
+- **Backend:** Running [`doorking-api`](https://github.com/rouing/doorking-api) instance and either a scoped per-gate API key (`dkg_...`) or OAuth 2.1 sign-in
 
 ## Installation
 
 ### From GitHub Packages
 
-Configure npm for the `@rouing` scope (`.npmrc`):
+Configure npm for the `@rouing` scope in `.npmrc`:
 
 ```ini
 @rouing:registry=https://npm.pkg.github.com
@@ -61,6 +106,14 @@ Then install globally or run with `npx`:
 
 ```bash
 npm install -g @rouing/doorking-mcp
+```
+
+### From GitHub Container Registry (Docker)
+
+Multi-arch (`linux/amd64` and `linux/arm64`) container images are published on every push to `main` and version tag:
+
+```bash
+docker pull ghcr.io/rouing/doorking-mcp:latest
 ```
 
 ### From Source
@@ -73,7 +126,9 @@ npm install
 
 ## Usage
 
-### 1. Local stdio (Claude Desktop, Auggie, Cursor, etc.)
+### 1. Local stdio (Claude Desktop, Auggie, Cursor)
+
+Add `@rouing/doorking-mcp` to your MCP client configuration:
 
 ```json
 {
@@ -82,7 +137,7 @@ npm install
       "command": "doorking-mcp",
       "env": {
         "DOORKING_API_URL": "https://gate.example.com",
-        "DOORKING_API_KEY": "<scoped-gate-api-key>",
+        "DOORKING_API_KEY": "dkg_your_scoped_api_key",
         "DOORKING_DEFAULT_GATE": "5550100100",
         "DOORKING_ALLOW_WRITES": "true",
         "DOORKING_ALLOW_PHYSICAL": "false"
@@ -106,30 +161,39 @@ DOORKING_ALLOW_WRITES=true \
 npm run start:http
 ```
 
-Reverse-proxy `/mcp`, `/authorize`, `/oauth/*`, `/token`, `/register`, `/revoke`, and `/.well-known/oauth-*` on the same domain as `doorking-api`. Remote MCP clients authenticate interactively via the 2-step OAuth 2.1 + PKCE consent flow (never storing raw admin API keys on client devices), and issued grants persist in PostgreSQL until revoked from **User Settings → Connected AI Clients**.
+Reverse-proxy `/mcp`, `/authorize`, `/oauth/*`, `/token`, `/register`, `/revoke`, and `/.well-known/oauth-*` on the same domain as `doorking-api`. Remote MCP clients authenticate interactively via the 2-step OAuth 2.1 + PKCE consent flow without storing raw admin API keys on client devices, and issued grants persist in PostgreSQL until revoked from **User Settings → Connected AI Clients**.
 
-### Docker
+### 3. Running with Docker
+
+```bash
+docker run -d --name doorking-mcp \
+  -p 8081:8081 \
+  -e DOORKING_API_URL=http://api:8080 \
+  -e MCP_PUBLIC_URL=https://gate.example.com \
+  -e MCP_ALLOWED_HOSTS=gate.example.com,127.0.0.1,localhost \
+  -e MCP_HOST=0.0.0.0 \
+  ghcr.io/rouing/doorking-mcp:latest
+```
+
+Or build the image locally from source:
 
 ```bash
 docker build -t doorking-mcp .
-docker run -p 8081:8081 \
-  -e DOORKING_API_URL=http://api:8080 \
-  -e MCP_PUBLIC_URL=https://gate.example.com \
-  -e MCP_HOST=0.0.0.0 \
-  doorking-mcp
 ```
 
 ## Environment Variables
 
+Verified against [`src/config.ts`](src/config.ts):
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DOORKING_API_URL` | `http://127.0.0.1:8080` | Base URL of `doorking-api` |
-| `DOORKING_API_KEY` | *(empty)* | Scoped gate API key (`dkg_...`) for stdio mode (alias: `DOORKING_BEARER_TOKEN`) |
+| `DOORKING_API_KEY` | *(empty)* | Scoped gate API key (`dkg_...`) for `stdio` mode (fallback alias: `DOORKING_BEARER_TOKEN`) |
 | `DOORKING_DEFAULT_GATE` | *(empty)* | Default gate phone digits when callers omit `phone` |
-| `DOORKING_ALLOW_WRITES` | `false` | Enable working-copy write & pull tools |
-| `DOORKING_ALLOW_PHYSICAL` | `false` | Enable physical gate tools (`send_to_gate`, `pulse_gate_relay`) |
+| `DOORKING_ALLOW_WRITES` | `false` | Enable working-copy write & pull tools (`doorking:stage`) |
+| `DOORKING_ALLOW_PHYSICAL` | `false` | Enable physical gate hardware tools (`send_to_gate`, `pulse_gate_relay`) |
 | `MCP_HOST` | `127.0.0.1` | Bind host for Streamable HTTP mode |
-| `MCP_PORT` | `8081` | Bind port for Streamable HTTP mode |
+| `MCP_PORT` | `8081` | Bind port (`1`–`65535`) for Streamable HTTP mode |
 | `MCP_PUBLIC_URL` | `http://127.0.0.1:<port>` | Primary external HTTPS issuer URL for OAuth 2.1 metadata |
 | `MCP_ALLOWED_HOSTS` | `[<MCP_PUBLIC_URL host>, 127.0.0.1, localhost]` | Comma-separated static allowed `Host` headers (for example `hub.example.com,app.example.com,127.0.0.1,localhost`), merged automatically at runtime with verified per-gate custom domains polled from `GET /internal/allowed-hosts` on `doorking-api` |
 | `MCP_TRUST_PROXY` | `true` on loopback (`127.0.0.1`/`::1`), `false` on `0.0.0.0` | Trust 1 reverse-proxy hop (`X-Forwarded-For`) for rate limiting and request logging |
@@ -138,16 +202,28 @@ docker run -p 8081:8081 \
 
 ## Development & Tests
 
+Run TypeScript typechecking and the Node test suite:
+
 ```bash
 npm run typecheck
-node --test
+npm test
 ```
 
 ## Related Repositories
 
-- [`rouing/doorking-api`](https://github.com/rouing/doorking-api) — Headless Fastify REST API, DKS Cloud worker & PostgreSQL backend
-- [`rouing/doorking-webui`](https://github.com/rouing/doorking-webui) — Standalone React + MUI Progressive Web App
-- [`rouing/doorking-android`](https://github.com/rouing/doorking-android) — Native Android app
+| Repository | Description |
+| --- | --- |
+| [`rouing/doorking-api`](https://github.com/rouing/doorking-api) | Headless Fastify REST API, DKS Cloud sync worker, Dahua P2P camera integration, and PostgreSQL backend |
+| [`rouing/doorking-webui`](https://github.com/rouing/doorking-webui) | Standalone React 19 + MUI 9 + Vite 8 Progressive Web App for staff administration and the Resident Self-Service Portal |
+| [`rouing/doorking-mcp`](https://github.com/rouing/doorking-mcp) | Model Context Protocol (MCP) server for AI assistants (`stdio` and Streamable HTTP with OAuth 2.1 + PKCE) |
+| [`rouing/doorking-android`](https://github.com/rouing/doorking-android) | Native Android & Wear OS companion app (Jetpack Compose, Glance widgets, Quick Settings tiles, Android Auto, FCM) |
+| [`rouing/doorking-win`](https://github.com/rouing/doorking-win) | Native Windows 11 desktop client (WinUI 3, Windows App SDK, .NET 10 for ARM64 & x64) |
+| [`rouing/doorking-docker`](https://github.com/rouing/doorking-docker) | Production multi-arch Docker Compose stack with Caddy 2.10+ automatic HTTPS and PostgreSQL 18 |
+| [`rouing/doorking-docker-dev`](https://github.com/rouing/doorking-docker-dev) | Source-build Docker Compose stack with Git submodules and customizable `web-ui` build arguments |
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a pull request, verify that typechecking (`npm run typecheck`) and all tests (`npm test`) pass and that no site-specific hostnames, phone numbers, or credentials are included.
 
 ## Disclaimer
 
@@ -155,4 +231,4 @@ DoorKing Gate Manager is an independent open-source project and is not affiliate
 
 ## License
 
-MIT
+Licensed under the [MIT License](LICENSE).
