@@ -1861,7 +1861,7 @@ test('Dynamic host registry: single-flight on-miss refresh, cooldown rate-limit,
   }
 });
 
-test('OAuth bearer tokens are origin-bound on /mcp and remain backward-compatible when mcpGrant.origin is absent', async () => {
+test('OAuth bearer tokens are origin-bound on /mcp and fail closed when mcpGrant.origin is absent', async () => {
   const gateHost = 'gate.example.com';
   const gateOrigin = `https://${gateHost}`;
   const hubHost = 'hub.example.com';
@@ -2003,17 +2003,19 @@ test('OAuth bearer tokens are origin-bound on /mcp and remain backward-compatibl
     assert.strictEqual(otherReject.status, 401);
     assert.match(otherReject.text, /different host/i);
 
-    // 4. Backward compatibility: legacy grant without origin field works on any allowed host
+    // 4. Fail-closed: grant without origin field is rejected (401) on any host when request origin is set
     api.state.grantedByToken.set(accessToken, {
-      clientName: 'Legacy MCP Client',
+      clientName: 'Originless MCP Client',
       scopes: ['doorking:read'],
       relays: {},
       allowActivity: false,
     });
-    const legacyGate = await callMcpInitialize(gateHost);
-    assert.strictEqual(legacyGate.status, 200);
-    const legacyHub = await callMcpInitialize(hubHost);
-    assert.strictEqual(legacyHub.status, 200);
+    const missingOriginGate = await callMcpInitialize(gateHost);
+    assert.strictEqual(missingOriginGate.status, 401);
+    assert.match(missingOriginGate.text, /different host/i);
+    const missingOriginHub = await callMcpInitialize(hubHost);
+    assert.strictEqual(missingOriginHub.status, 401);
+    assert.match(missingOriginHub.text, /different host/i);
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));

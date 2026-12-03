@@ -641,7 +641,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         throw new InvalidTokenError('Session token does not carry an MCP OAuth grant');
       }
       const reqOrigin = this.requestOriginContext.getStore();
-      if (data.mcpGrant.origin && reqOrigin && data.mcpGrant.origin !== reqOrigin) {
+      if (reqOrigin && data.mcpGrant.origin !== reqOrigin) {
         throw new InvalidTokenError('Access token was issued for a different host');
       }
       return {
