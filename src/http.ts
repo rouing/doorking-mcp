@@ -3,7 +3,8 @@
  * @module http
  *
  * Remote Streamable HTTP MCP server + OAuth 2.1 Authorization Server powered by `@modelcontextprotocol/sdk`
- * (`createMcpExpressApp`, `mcpAuthRouter`, `requireBearerAuth`, `StreamableHTTPServerTransport`).
+ * (`mcpAuthRouter`, `requireBearerAuth`, `StreamableHTTPServerTransport`) with dynamic custom-domain Host
+ * validation and per-origin OAuth 2.1 metadata/router dispatch.
  *
  * Every request is authenticated with the caller's own Bearer token (OAuth-issued `dks_` user session or scoped
  * `dkg_` gate API key) and forwarded directly to `api/` over REST — zero shared credentials.
@@ -13,12 +14,12 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { DoorkingApiClient } from './client.ts';
 import { loadHttpConfig } from './config.ts';
+import { HostRegistry, normalizeHostHeader } from './hosts.ts';
 import { createRequestLogger, logError, logInfo } from './logger.ts';
 import { DoorkingOAuthProvider, type McpGrantData } from './oauth.ts';
 import { createRateLimiter } from './rate-limit.ts';
@@ -36,6 +37,16 @@ export interface HttpMcpServerOptions {
   policy: McpPolicy;
   consentRateLimit?: { windowMs: number; max: number };
   approveRateLimit?: { windowMs: number; max: number };
+  dynamicHostsPollMs?: number;
+  dynamicHostsMissCooldownMs?: number;
+  disableDynamicHostsPoll?: boolean;
+}
+
+const MAX_ORIGIN_ROUTERS = 200;
+
+interface OriginHandlers {
+  authRouter: express.RequestHandler;
+  bearerAuth: express.RequestHandler;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -45,7 +56,6 @@ function isLoopbackHost(host: string): boolean {
 export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   const host = opts.host || '127.0.0.1';
   const issuerUrl = new URL(opts.publicIssuerUrl.replace(/\/+$/, ''));
-  const mcpResourceUrl = new URL('/mcp', issuerUrl);
   const scopesSupported = [
     'doorking:read',
     'doorking:portal',
@@ -54,11 +64,20 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   ];
 
   // Always enable Host header validation even when binding 0.0.0.0 (e.g. Docker).
-  const allowedHosts = opts.allowedHosts?.length
+  const staticAllowedHosts = opts.allowedHosts?.length
     ? [...opts.allowedHosts]
     : Array.from(new Set([issuerUrl.hostname, '127.0.0.1', 'localhost']));
 
-  const app = createMcpExpressApp({ host, allowedHosts });
+  const hostRegistry = new HostRegistry({
+    apiBaseUrl: opts.apiBaseUrl,
+    issuerUrl,
+    staticAllowedHosts,
+    pollIntervalMs: opts.dynamicHostsPollMs,
+    onMissCooldownMs: opts.dynamicHostsMissCooldownMs,
+    disablePoll: opts.disableDynamicHostsPoll,
+  });
+
+  const app = express();
 
   // Loopback deployments (e.g. systemd behind local Caddy) safely trust 1 proxy hop by default;
   // public bindings (0.0.0.0) require explicit MCP_TRUST_PROXY=1.
@@ -67,6 +86,35 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     app.set('trust proxy', 1);
   }
 
+  // Dynamic Host header validation: parses req.headers.host directly (never req.hostname / X-Forwarded-Host)
+  // against static allowedHosts union verified custom domains polled from api/ /internal/allowed-hosts.
+  app.use(async (req: Request, res: Response, next: NextFunction) => {
+    const rawHost = req.headers.host;
+    if (!rawHost) {
+      res.status(403).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Missing Host header' },
+        id: null,
+      });
+      return;
+    }
+    const resolved = await hostRegistry.resolve(rawHost);
+    if (!resolved) {
+      const parsed = normalizeHostHeader(rawHost);
+      res.status(403).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: parsed ? `Invalid Host: ${parsed.hostname}` : 'Invalid Host header' },
+        id: null,
+      });
+      return;
+    }
+    res.locals.requestHost = resolved.hostname;
+    res.locals.requestOrigin = resolved.origin;
+    res.locals.isGateDomain = resolved.isGateDomain;
+    next();
+  });
+
+  app.use(express.json());
   app.use(createRequestLogger());
 
   const provider = new DoorkingOAuthProvider({
@@ -80,15 +128,53 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   const consentLimiter = createRateLimiter(opts.consentRateLimit ?? { windowMs: 15 * 60_000, max: 60 });
   const approveLimiter = createRateLimiter(opts.approveRateLimit ?? { windowMs: 15 * 60_000, max: 30 });
 
-  // Official MCP OAuth 2.1 router: /.well-known/oauth-authorization-server,
-  // /.well-known/oauth-protected-resource/mcp, /authorize, /token, /register, /revoke.
-  app.use(mcpAuthRouter({
-    provider,
-    issuerUrl,
-    resourceServerUrl: mcpResourceUrl,
-    scopesSupported,
-    resourceName: 'DoorKing Gate Manager MCP',
-  }));
+  // Bounded LRU cache of per-origin OAuth 2.1 routers + Bearer auth middlewares sharing the single provider.
+  const originHandlersCache = new Map<string, OriginHandlers>();
+  const lazyRateLimit = { validate: { creationStack: false } };
+
+  const getOriginHandlers = (origin: string): OriginHandlers => {
+    const cached = originHandlersCache.get(origin);
+    if (cached) {
+      originHandlersCache.delete(origin);
+      originHandlersCache.set(origin, cached);
+      return cached;
+    }
+    while (originHandlersCache.size >= MAX_ORIGIN_ROUTERS) {
+      const oldest = originHandlersCache.keys().next().value;
+      if (oldest === undefined) break;
+      originHandlersCache.delete(oldest);
+    }
+    const originUrl = new URL(origin);
+    const resourceUrl = new URL('/mcp', originUrl);
+    const handlers: OriginHandlers = {
+      authRouter: mcpAuthRouter({
+        provider,
+        issuerUrl: originUrl,
+        resourceServerUrl: resourceUrl,
+        scopesSupported,
+        resourceName: 'DoorKing Gate Manager MCP',
+        authorizationOptions: { rateLimit: lazyRateLimit },
+        tokenOptions: { rateLimit: lazyRateLimit },
+        clientRegistrationOptions: { rateLimit: lazyRateLimit },
+        revocationOptions: { rateLimit: lazyRateLimit },
+      }),
+      bearerAuth: requireBearerAuth({
+        verifier: provider,
+        resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceUrl),
+      }),
+    };
+    originHandlersCache.set(origin, handlers);
+    return handlers;
+  };
+
+  // Official MCP OAuth 2.1 router dispatched per validated origin:
+  // /.well-known/oauth-authorization-server, /.well-known/oauth-protected-resource/mcp,
+  // /authorize, /token, /register, /revoke.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqOrigin = String(res.locals.requestOrigin || issuerUrl.origin);
+    const { authRouter } = getOriginHandlers(reqOrigin);
+    provider.runWithRequestOrigin(reqOrigin, () => authRouter(req, res, next));
+  });
 
   // Consent page (checks existing same-origin DoorKing session cookie + offers Passkey & SSO) and form submission.
   app.get('/oauth/consent/:id', consentLimiter.middleware, (req, res) => provider.renderConsentRequest(req, res));
@@ -100,18 +186,20 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   );
 
   app.get('/mcp/health', (_req, res) => {
+    const reqOrigin = String(res.locals.requestOrigin || issuerUrl.origin);
     res.json({
       ok: true,
       service: 'doorking-mcp',
       transport: 'streamable-http',
-      oauthIssuer: issuerUrl.toString(),
+      oauthIssuer: reqOrigin,
     });
   });
 
-  const bearerAuth = requireBearerAuth({
-    verifier: provider,
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpResourceUrl),
-  });
+  const bearerAuth: express.RequestHandler = (req, res, next) => {
+    const reqOrigin = String(res.locals.requestOrigin || issuerUrl.origin);
+    const { bearerAuth: perOriginBearer } = getOriginHandlers(reqOrigin);
+    provider.runWithRequestOrigin(reqOrigin, () => perOriginBearer(req, res, next));
+  };
 
   const handleMcp = async (req: Request, res: Response): Promise<void> => {
     const auth = req.auth;
@@ -136,8 +224,9 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       token: auth.token,
       defaultGate,
     });
+    const reqOrigin = String(res.locals.requestOrigin || issuerUrl.origin);
     const mcpServer = createDoorkingMcpServer(client, effectivePolicy, {
-      websiteUrl: issuerUrl.origin,
+      websiteUrl: reqOrigin,
       iconUrl: opts.iconUrl,
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -165,12 +254,14 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   });
 
   const stop = (): void => {
+    hostRegistry.stop();
     provider.stop();
     consentLimiter.stop();
     approveLimiter.stop();
+    originHandlersCache.clear();
   };
 
-  return { app, provider, stop };
+  return { app, provider, hostRegistry, stop };
 }
 
 export interface HttpMcpServerHandle {

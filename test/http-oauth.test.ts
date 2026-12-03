@@ -10,6 +10,7 @@ import vm from 'node:vm';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createDoorkingHttpApp, createDoorkingHttpServer } from '../src/http.ts';
+import { normalizeHostHeader, type GateDomainEntry } from '../src/hosts.ts';
 import { InMemoryClientsStore, type McpGrantData } from '../src/oauth.ts';
 
 function extractCookiePair(setCookie: string | null, name: string): string | null {
@@ -25,6 +26,9 @@ interface MockApiOptions {
   omitMcpGrant?: boolean;
   ssoProviders?: Array<{ id: string; name: string }>;
   onMintBearer?: (body: Record<string, unknown>) => McpGrantData;
+  allowedHosts?: string[];
+  gateDomains?: GateDomainEntry[];
+  domainBranding?: Record<string, { siteName: string; sso?: Array<{ id: string; name: string }> }>;
 }
 
 async function createMockApi(opts: MockApiOptions = {}) {
@@ -41,6 +45,11 @@ async function createMockApi(opts: MockApiOptions = {}) {
     lastMintBody: null as Record<string, unknown> | null,
     passwordPostCalls: 0,
     grantedByToken: new Map<string, McpGrantData>(),
+    allowedHosts: [...(opts.allowedHosts ?? [])],
+    gateDomains: [...(opts.gateDomains ?? [])] as GateDomainEntry[],
+    allowedHostsStatus: 200,
+    allowedHostsCalls: 0,
+    sessionUrls: [] as string[],
   };
 
   const server = http.createServer((req, res) => {
@@ -76,6 +85,7 @@ async function createMockApi(opts: MockApiOptions = {}) {
               scopes: Array.isArray(body.scopes) ? (body.scopes as string[]) : ['doorking:read'],
               relays: (body.relays as Record<string, number[]>) || {},
               allowActivity: Boolean(body.allowActivity),
+              ...(typeof body.origin === 'string' && body.origin ? { origin: body.origin } : {}),
             };
         state.grantedByToken.set(state.validToken, grant);
         return send(200, {
@@ -85,7 +95,16 @@ async function createMockApi(opts: MockApiOptions = {}) {
           mcpGrant: grant,
         });
       }
-      if (req.method === 'GET' && req.url === '/api/session') {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && reqUrl.pathname === '/internal/allowed-hosts') {
+        state.allowedHostsCalls += 1;
+        if (state.allowedHostsStatus !== 200) {
+          return send(state.allowedHostsStatus, { error: 'Service temporarily unavailable' });
+        }
+        return send(200, { hosts: state.allowedHosts, gateDomains: state.gateDomains });
+      }
+      if (req.method === 'GET' && reqUrl.pathname === '/api/session') {
+        state.sessionUrls.push(req.url || '/api/session');
         const auth = String(req.headers.authorization || '');
         if (auth && state.sessionGetStatus !== 200) {
           return send(state.sessionGetStatus, { error: 'Service temporarily unavailable' });
@@ -98,11 +117,14 @@ async function createMockApi(opts: MockApiOptions = {}) {
         if (auth === `Bearer ${state.ungrantedToken}`) {
           return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, mcpGrant: null });
         }
-        const sso = opts.ssoProviders ?? [];
+        const domainParam = reqUrl.searchParams.get('domain');
+        const domainBrand = domainParam ? opts.domainBranding?.[domainParam] : undefined;
+        const sso = domainBrand?.sso ?? opts.ssoProviders ?? [];
+        const branding = domainBrand ? { siteName: domainBrand.siteName } : null;
         if (String(req.headers.cookie || '').includes('sid=browser-session')) {
-          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, sso });
+          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, sso, branding });
         }
-        return send(200, { loggedIn: false, sso });
+        return send(200, { loggedIn: false, sso, branding });
       }
       if (req.method === 'GET' && req.url === '/api/me') {
         return send(200, {
@@ -1278,6 +1300,720 @@ test('OAuth consent Step 1 supports email-first /api/auth/lookup dynamic SSO rev
     assert.strictEqual(noStaticCtx.elements.pwNextBtn!.style.display, '');
     assert.strictEqual(noStaticCtx.elements.p!.required, true);
     assert.strictEqual(noStaticCtx.elements.ssoReqNote!.style.display, 'none');
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+interface RawHttpResult {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  text: string;
+  json: <T = unknown>() => T;
+}
+
+function rawHttpRequest(
+  port: number,
+  opts: {
+    method?: string;
+    path: string;
+    headers?: Record<string, string>;
+    body?: string;
+  },
+): Promise<RawHttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: opts.path,
+        method: opts.method ?? 'GET',
+        headers: opts.headers ?? {},
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            text,
+            json: <T = unknown>() => JSON.parse(text) as T,
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (opts.body !== undefined) req.write(opts.body);
+    req.end();
+  });
+}
+
+function firstSetCookie(headers: http.IncomingHttpHeaders): string | null {
+  const raw = headers['set-cookie'];
+  if (!raw) return null;
+  return Array.isArray(raw) ? raw.join(', ') : raw;
+}
+
+test('normalizeHostHeader parses domains, ports, and IPv6 while rejecting malformed hosts', () => {
+  assert.deepStrictEqual(normalizeHostHeader('Gate.Community.Example.'), {
+    host: 'gate.community.example',
+    hostname: 'gate.community.example',
+    port: '',
+  });
+  assert.deepStrictEqual(normalizeHostHeader('127.0.0.1:8081'), {
+    host: '127.0.0.1:8081',
+    hostname: '127.0.0.1',
+    port: '8081',
+  });
+  assert.deepStrictEqual(normalizeHostHeader('[::1]:8081'), {
+    host: '[::1]:8081',
+    hostname: '[::1]',
+    port: '8081',
+  });
+  assert.deepStrictEqual(normalizeHostHeader('[::1]'), {
+    host: '[::1]',
+    hostname: '[::1]',
+    port: '',
+  });
+  assert.strictEqual(normalizeHostHeader(undefined), null);
+  assert.strictEqual(normalizeHostHeader(''), null);
+  assert.strictEqual(normalizeHostHeader('::1'), null);
+  assert.strictEqual(normalizeHostHeader('evil.example/path'), null);
+  assert.strictEqual(normalizeHostHeader('user@evil.example'), null);
+  assert.strictEqual(normalizeHostHeader('evil.example:99999'), null);
+  assert.strictEqual(normalizeHostHeader('evil.example:abc'), null);
+  assert.strictEqual(normalizeHostHeader('a.example, b.example'), null);
+});
+
+test('Dynamic custom domain: per-origin OAuth metadata, ?domain= branding/SSO, full flow, and RFC 9207 mix-up protection', async () => {
+  const customHost = 'gate.community.example';
+  const customOrigin = `https://${customHost}`;
+  const api = await createMockApi({
+    ssoProviders: [{ id: 'google', name: 'Google' }],
+    allowedHosts: [customHost],
+    gateDomains: [
+      { phone: '5550100', domain: customHost, slug: 'oak-ridge' },
+    ],
+    domainBranding: {
+      [customHost]: {
+        siteName: 'Oak Ridge HOA',
+        sso: [{ id: 'g_oak', name: 'Oak Ridge SSO' }],
+      },
+    },
+  });
+
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const hubOrigin = `http://127.0.0.1:${mcpPort}`;
+
+  const { app, hostRegistry, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: hubOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: true, allowPhysical: false },
+    dynamicHostsPollMs: 60_000,
+    dynamicHostsMissCooldownMs: 5_000,
+  });
+  mcpServer.on('request', app);
+
+  try {
+    await hostRegistry.refresh();
+
+    // 1. Per-origin health, AS metadata, PRM metadata, and 401 WWW-Authenticate on custom domain
+    const healthRes = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: customHost },
+    });
+    assert.strictEqual(healthRes.status, 200);
+    assert.strictEqual(healthRes.json<{ oauthIssuer: string }>().oauthIssuer, customOrigin);
+
+    const asRes = await rawHttpRequest(mcpPort, {
+      path: '/.well-known/oauth-authorization-server',
+      headers: { Host: customHost },
+    });
+    assert.strictEqual(asRes.status, 200);
+    const asMeta = asRes.json<{
+      issuer: string;
+      authorization_endpoint: string;
+      token_endpoint: string;
+      registration_endpoint: string;
+    }>();
+    assert.strictEqual(new URL(asMeta.issuer).origin, customOrigin);
+    assert.strictEqual(asMeta.authorization_endpoint, `${customOrigin}/authorize`);
+    assert.strictEqual(asMeta.token_endpoint, `${customOrigin}/token`);
+    assert.strictEqual(asMeta.registration_endpoint, `${customOrigin}/register`);
+
+    const prmRes = await rawHttpRequest(mcpPort, {
+      path: '/.well-known/oauth-protected-resource/mcp',
+      headers: { Host: customHost },
+    });
+    assert.strictEqual(prmRes.status, 200);
+    const prm = prmRes.json<{ resource: string; authorization_servers: string[] }>();
+    assert.strictEqual(prm.resource, `${customOrigin}/mcp`);
+    assert.strictEqual(new URL(prm.authorization_servers[0]!).origin, customOrigin);
+
+    const unauthCustom = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/mcp',
+      headers: { Host: customHost, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.strictEqual(unauthCustom.status, 401);
+    assert.match(
+      String(unauthCustom.headers['www-authenticate'] || ''),
+      /resource_metadata="https:\/\/gate\.community\.example\/\.well-known\/oauth-protected-resource\/mcp"/,
+    );
+
+    // 2. Register client and run full OAuth consent + approve + token exchange on custom domain
+    const regRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/register',
+      headers: { Host: customHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Custom Domain MCP Client',
+        redirect_uris: ['http://127.0.0.1:9999/cb'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    assert.strictEqual(regRes.status, 201);
+    const { client_id: clientId } = regRes.json<{ client_id: string }>();
+
+    const startOnHost = async (targetHost: string) => {
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+      const qs = new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'cd-state',
+        scope: 'doorking:read',
+      });
+      const authRes = await rawHttpRequest(mcpPort, {
+        path: `/authorize?${qs.toString()}`,
+        headers: { Host: targetHost },
+      });
+      assert.strictEqual(authRes.status, 302);
+      const consentPath = String(authRes.headers.location || '');
+      const setCookie = firstSetCookie(authRes.headers);
+      const consentCookie = extractCookiePair(setCookie, 'dk_mcp_consent');
+      assert.ok(consentCookie);
+      const consentId = consentPath.split('/').pop()!;
+      return { verifier, consentPath, consentId, consentCookie, setCookie };
+    };
+
+    const customFlow = await startOnHost(customHost);
+    assert.match(customFlow.setCookie || '', /;\s*Secure/i, 'custom https domain sets Secure on consent cookie');
+
+    // Step 1 on custom domain calls GET /api/session?domain=gate.community.example and renders gate branding & SSO
+    const step1Res = await rawHttpRequest(mcpPort, {
+      path: customFlow.consentPath,
+      headers: { Host: customHost, Cookie: customFlow.consentCookie },
+    });
+    assert.strictEqual(step1Res.status, 200);
+    assert.ok(
+      api.state.sessionUrls.includes(`/api/session?domain=${encodeURIComponent(customHost)}`),
+      'passes ?domain=<customHost> to GET /api/session',
+    );
+    assert.match(step1Res.text, /Oak Ridge HOA/, 'renders gate branding siteName');
+    assert.match(step1Res.text, /Sign in with Oak Ridge SSO/, 'renders gate-scoped SSO providers');
+    assert.doesNotMatch(step1Res.text, /Sign in with Google/, 'does not leak unrelated hub SSO');
+
+    // Cross-origin rejection: GET /oauth/consent/:id for custom-domain consent via hub Host -> 403
+    const crossHostConsent = await rawHttpRequest(mcpPort, {
+      path: customFlow.consentPath,
+      headers: { Host: `127.0.0.1:${mcpPort}`, Cookie: customFlow.consentCookie },
+    });
+    assert.strictEqual(crossHostConsent.status, 403);
+
+    // Cross-origin rejection: POST /oauth/approve with hub Origin on custom Host -> 403
+    const crossOriginApprove1 = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: customHost,
+        Origin: hubOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${customFlow.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: customFlow.consentId,
+        use_session: '1',
+        decision: 'approve',
+      }).toString(),
+    });
+    assert.strictEqual(crossOriginApprove1.status, 403);
+
+    // Cross-origin rejection: POST /oauth/approve with hub Host + hub Origin for custom consent -> 403
+    const crossOriginApprove2 = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: `127.0.0.1:${mcpPort}`,
+        Origin: hubOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${customFlow.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: customFlow.consentId,
+        use_session: '1',
+        decision: 'approve',
+      }).toString(),
+    });
+    assert.strictEqual(crossOriginApprove2.status, 403);
+
+    // Legitimate approve on custom domain succeeds
+    const approveRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: customHost,
+        Origin: customOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${customFlow.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: customFlow.consentId,
+        use_session: '1',
+        decision: 'approve',
+      }).toString(),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    const customCode = new URL(String(approveRes.headers.location)).searchParams.get('code')!;
+    assert.ok(customCode);
+
+    // Legitimate token exchange on custom domain succeeds
+    const tokenRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/token',
+      headers: {
+        Host: customHost,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code: customCode,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: customFlow.verifier,
+      }).toString(),
+    });
+    assert.strictEqual(tokenRes.status, 200);
+    const tokens = tokenRes.json<{ access_token: string; scope: string }>();
+    assert.strictEqual(tokens.access_token, api.state.validToken);
+    assert.strictEqual(tokens.scope, 'doorking:read');
+
+    // Authenticated MCP initialize on custom domain returns websiteUrl === customOrigin
+    const initRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Host: customHost,
+        Authorization: `Bearer ${tokens.access_token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'custom-domain-test', version: '1.0.0' },
+        },
+      }),
+    });
+    assert.strictEqual(initRes.status, 200);
+    const sseDataLine = initRes.text.split('\n').find((l) => l.startsWith('data: '));
+    const initPayload = JSON.parse(sseDataLine ? sseDataLine.slice(6) : initRes.text) as {
+      result?: { serverInfo?: { websiteUrl?: string } };
+    };
+    assert.strictEqual(initPayload.result?.serverInfo?.websiteUrl, customOrigin);
+
+    // 3. RFC 9207 mix-up protection: custom-domain auth code exchanged at hub /token -> 400 invalid_grant
+    const mixupFlow1 = await startOnHost(customHost);
+    const mixupApprove1 = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: customHost,
+        Origin: customOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${mixupFlow1.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: mixupFlow1.consentId,
+        use_session: '1',
+        decision: 'approve',
+      }).toString(),
+    });
+    assert.strictEqual(mixupApprove1.status, 302);
+    const mixupCode1 = new URL(String(mixupApprove1.headers.location)).searchParams.get('code')!;
+    const revokeBefore = api.state.revokeCalls.length;
+
+    const mixupToken1 = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/token',
+      headers: {
+        Host: `127.0.0.1:${mcpPort}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code: mixupCode1,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: mixupFlow1.verifier,
+      }).toString(),
+    });
+    assert.strictEqual(mixupToken1.status, 400);
+    const mixupBody1 = mixupToken1.json<{ error: string; error_description?: string }>();
+    assert.strictEqual(mixupBody1.error, 'invalid_grant');
+    assert.match(mixupBody1.error_description || '', /different host/i);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(api.state.revokeCalls.length > revokeBefore, 'mix-up rejection revokes orphaned upstream session');
+
+    // Reset mock revoked flag and test reverse direction: hub code exchanged at custom domain /token -> 400 invalid_grant
+    api.state.sessionRevoked = false;
+    const mixupFlow2 = await startOnHost(`127.0.0.1:${mcpPort}`);
+    assert.doesNotMatch(mixupFlow2.setCookie || '', /;\s*Secure/i, 'http hub origin omits Secure on consent cookie');
+    const mixupApprove2 = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: `127.0.0.1:${mcpPort}`,
+        Origin: hubOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${mixupFlow2.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: mixupFlow2.consentId,
+        use_session: '1',
+        decision: 'approve',
+      }).toString(),
+    });
+    assert.strictEqual(mixupApprove2.status, 302);
+    const mixupCode2 = new URL(String(mixupApprove2.headers.location)).searchParams.get('code')!;
+
+    const mixupToken2 = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/token',
+      headers: {
+        Host: customHost,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code: mixupCode2,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: mixupFlow2.verifier,
+      }).toString(),
+    });
+    assert.strictEqual(mixupToken2.status, 400);
+    assert.strictEqual(mixupToken2.json<{ error: string }>().error, 'invalid_grant');
+    await new Promise((r) => setTimeout(r, 30));
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Dynamic host registry: single-flight on-miss refresh, cooldown rate-limit, X-Forwarded-Host hardening, keep-last-good on 503, and disableDynamicHostsPoll', async () => {
+  const api = await createMockApi({
+    allowedHosts: ['gate1.community.example'],
+    gateDomains: [
+      { phone: '5550100', domain: 'gate1.community.example', slug: 'gate1' },
+    ],
+  });
+
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const hubOrigin = `http://127.0.0.1:${mcpPort}`;
+
+  const { app, hostRegistry, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: hubOrigin,
+    host: '127.0.0.1',
+    trustProxy: true,
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+    dynamicHostsPollMs: 60_000,
+    dynamicHostsMissCooldownMs: 5_000,
+  });
+  mcpServer.on('request', app);
+
+  try {
+    await hostRegistry.refresh();
+
+    // 1. Known dynamic host works
+    assert.strictEqual(hostRegistry.isGateDomain('gate1.community.example'), true);
+    const ok1 = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: 'gate1.community.example' },
+    });
+    assert.strictEqual(ok1.status, 200);
+    assert.strictEqual(ok1.json<{ oauthIssuer: string }>().oauthIssuer, 'https://gate1.community.example');
+
+    // 2. Newly verified domain activates immediately via single-flight on-miss refresh
+    api.state.allowedHosts = ['gate1.community.example', 'gate2.community.example'];
+    api.state.gateDomains.push({ phone: '5550200', domain: 'gate2.community.example', slug: 'gate2' });
+    const callsBeforeMiss = api.state.allowedHostsCalls;
+    const [ok2a, ok2b] = await Promise.all([
+      rawHttpRequest(mcpPort, { path: '/mcp/health', headers: { Host: 'gate2.community.example' } }),
+      rawHttpRequest(mcpPort, { path: '/mcp/health', headers: { Host: 'gate2.community.example' } }),
+    ]);
+    assert.strictEqual(ok2a.status, 200);
+    assert.strictEqual(ok2b.status, 200);
+    assert.strictEqual(ok2a.json<{ oauthIssuer: string }>().oauthIssuer, 'https://gate2.community.example');
+    assert.strictEqual(hostRegistry.isGateDomain('gate2.community.example'), true);
+    assert.strictEqual(api.state.allowedHostsCalls, callsBeforeMiss + 1, 'concurrent misses deduplicate to one refresh');
+
+    // 3. Repeated unknown Hosts within on-miss cooldown return 403 and do NOT amplify calls to /internal/allowed-hosts
+    const callsAfterMiss = api.state.allowedHostsCalls;
+    for (let i = 0; i < 5; i++) {
+      const r = await rawHttpRequest(mcpPort, {
+        path: '/mcp/health',
+        headers: { Host: `bogus-${i}.attacker.example` },
+      });
+      assert.strictEqual(r.status, 403);
+    }
+    assert.strictEqual(api.state.allowedHostsCalls, callsAfterMiss, 'cooldown suppresses repeated on-miss refreshes');
+
+    // 4. X-Forwarded-Host cannot bypass Host validation or spoof origin when trustProxy=true
+    const spoofedBypass = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: 'evil.attacker.example', 'X-Forwarded-Host': 'gate1.community.example' },
+    });
+    assert.strictEqual(spoofedBypass.status, 403);
+
+    const spoofedOrigin = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: `127.0.0.1:${mcpPort}`, 'X-Forwarded-Host': 'gate1.community.example' },
+    });
+    assert.strictEqual(spoofedOrigin.status, 200);
+    assert.strictEqual(spoofedOrigin.json<{ oauthIssuer: string }>().oauthIssuer, hubOrigin);
+
+    // 5. Transient /internal/allowed-hosts 503 retains last-good dynamic hosts (never clears!)
+    api.state.allowedHostsStatus = 503;
+    const refreshFailed = await hostRegistry.refresh();
+    assert.strictEqual(refreshFailed, false);
+    const stillOk1 = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: 'gate1.community.example' },
+    });
+    const stillOk2 = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: 'gate2.community.example' },
+    });
+    assert.strictEqual(stillOk1.status, 200, 'last-good dynamic host gate1 survives transient API outage');
+    assert.strictEqual(stillOk2.status, 200, 'last-good dynamic host gate2 survives transient API outage');
+
+    // 6. Defense-in-depth: gateDomains entries are normalized and allowed even if omitted from hosts[]
+    api.state.allowedHostsStatus = 200;
+    api.state.gateDomains.push({ phone: '5550300', domain: 'Gate3.Community.Example.', slug: null });
+    assert.strictEqual(await hostRegistry.refresh(), true);
+    assert.strictEqual(hostRegistry.isGateDomain('gate3.community.example'), true);
+    const ok3 = await rawHttpRequest(mcpPort, {
+      path: '/mcp/health',
+      headers: { Host: 'gate3.community.example' },
+    });
+    assert.strictEqual(ok3.status, 200);
+    assert.strictEqual(ok3.json<{ oauthIssuer: string }>().oauthIssuer, 'https://gate3.community.example');
+
+    // 7. disableDynamicHostsPoll prevents any startup or on-miss polling
+    const callsBeforeDisabled = api.state.allowedHostsCalls;
+    const disabledApp = createDoorkingHttpApp({
+      apiBaseUrl: `http://127.0.0.1:${api.port}`,
+      publicIssuerUrl: hubOrigin,
+      host: '127.0.0.1',
+      policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+      disableDynamicHostsPoll: true,
+    });
+    const disabledServer = http.createServer(disabledApp.app);
+    await new Promise<void>((resolve) => disabledServer.listen(0, '127.0.0.1', resolve));
+    const disabledPort = (disabledServer.address() as AddressInfo).port;
+    try {
+      const denied = await rawHttpRequest(disabledPort, {
+        path: '/mcp/health',
+        headers: { Host: 'gate1.community.example' },
+      });
+      assert.strictEqual(denied.status, 403);
+      assert.strictEqual(api.state.allowedHostsCalls, callsBeforeDisabled, 'disableDynamicHostsPoll performs zero polls');
+    } finally {
+      disabledApp.stop();
+      await new Promise<void>((resolve) => disabledServer.close(() => resolve()));
+    }
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('OAuth bearer tokens are origin-bound on /mcp and remain backward-compatible when mcpGrant.origin is absent', async () => {
+  const gateHost = 'gate.example.com';
+  const gateOrigin = `https://${gateHost}`;
+  const hubHost = 'hub.example.com';
+  const otherHost = 'other.example.com';
+  const api = await createMockApi({
+    allowedHosts: [gateHost, otherHost],
+    gateDomains: [
+      { phone: '5550100', domain: gateHost, slug: 'gate-one' },
+      { phone: '5550200', domain: otherHost, slug: 'gate-two' },
+    ],
+  });
+
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+
+  const { app, hostRegistry, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: `https://${hubHost}`,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+    dynamicHostsPollMs: 60_000,
+    dynamicHostsMissCooldownMs: 5_000,
+  });
+  mcpServer.on('request', app);
+
+  try {
+    await hostRegistry.refresh();
+
+    // Register client and mint an access token via OAuth flow on https://gate.example.com
+    const regRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/register',
+      headers: { Host: gateHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Origin Binding Test Client',
+        redirect_uris: ['http://127.0.0.1:9999/cb'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    assert.strictEqual(regRes.status, 201);
+    const { client_id: clientId } = regRes.json<{ client_id: string }>();
+
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const qs = new URLSearchParams({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: 'http://127.0.0.1:9999/cb',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'ob-state',
+      scope: 'doorking:read',
+    });
+    const authRes = await rawHttpRequest(mcpPort, {
+      path: `/authorize?${qs.toString()}`,
+      headers: { Host: gateHost },
+    });
+    assert.strictEqual(authRes.status, 302);
+    const consentPath = String(authRes.headers.location || '');
+    const consentId = consentPath.split('/').pop()!;
+    const consentCookie = extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent');
+    assert.ok(consentCookie);
+
+    const approveRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: gateHost,
+        Origin: gateOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({
+        consent_id: consentId,
+        use_session: '1',
+        decision: 'approve',
+      }).toString(),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    assert.strictEqual(api.state.lastMintBody?.origin, gateOrigin, 'mint-bearer sends normalized consent origin');
+    const code = new URL(String(approveRes.headers.location)).searchParams.get('code')!;
+    assert.ok(code);
+
+    const tokenRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/token',
+      headers: {
+        Host: gateHost,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.strictEqual(tokenRes.status, 200);
+    const { access_token: accessToken } = tokenRes.json<{ access_token: string }>();
+    assert.strictEqual(accessToken, api.state.validToken);
+
+    const callMcpInitialize = (targetHost: string) =>
+      rawHttpRequest(mcpPort, {
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Host: targetHost,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'origin-binding-client', version: '1.0.0' },
+          },
+        }),
+      });
+
+    // 1. Token works on the origin it was minted on (https://gate.example.com)
+    const okRes = await callMcpInitialize(gateHost);
+    assert.strictEqual(okRes.status, 200);
+
+    // 2. Same token is rejected (401) when calling /mcp with Host: hub.example.com
+    const hubReject = await callMcpInitialize(hubHost);
+    assert.strictEqual(hubReject.status, 401);
+    assert.match(hubReject.text, /different host/i);
+
+    // 3. Same token is rejected (401) when calling /mcp with Host: other.example.com
+    const otherReject = await callMcpInitialize(otherHost);
+    assert.strictEqual(otherReject.status, 401);
+    assert.match(otherReject.text, /different host/i);
+
+    // 4. Backward compatibility: legacy grant without origin field works on any allowed host
+    api.state.grantedByToken.set(accessToken, {
+      clientName: 'Legacy MCP Client',
+      scopes: ['doorking:read'],
+      relays: {},
+      allowActivity: false,
+    });
+    const legacyGate = await callMcpInitialize(gateHost);
+    assert.strictEqual(legacyGate.status, 200);
+    const legacyHub = await callMcpInitialize(hubHost);
+    assert.strictEqual(legacyHub.status, 200);
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));

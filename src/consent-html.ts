@@ -21,6 +21,7 @@ export interface ConsentPageParams {
   isResidentOnly?: boolean;
   portalRelays?: PortalGateRelays[];
   ssoProviders?: Array<{ id: string; name: string }>;
+  siteName?: string;
   error?: string;
 }
 
@@ -61,8 +62,10 @@ export function renderConsentPage(params: ConsentPageParams): string {
     isResidentOnly = false,
     portalRelays = [],
     ssoProviders = [],
+    siteName = '',
     error = '',
   } = params;
+  const heading = siteName.trim() || 'DoorKing Gate Manager';
 
   const redirectHost = formatRedirectHost(redirectUri);
   const stageChecked = !isResidentOnly && allowWorkingCopyWrites && requestedScopes.includes('doorking:stage');
@@ -144,7 +147,7 @@ export function renderConsentPage(params: ConsentPageParams): string {
   button:disabled{opacity:.6;cursor:wait}
 </style></head>
 <body><form id="consentForm" class="card" method="POST" action="/oauth/approve">
-  <h1>DoorKing Gate Manager</h1>
+  <h1>${escapeHtml(heading)}</h1>
   <p>${signedInUser ? `Choose which permissions <strong>${escapeHtml(clientName)}</strong> should receive:` : `Sign in to choose permissions for <strong>${escapeHtml(clientName)}</strong>.`}</p>
   <div class="redir">Redirects back to <code>${escapeHtml(redirectHost)}</code></div>
   <div id="errBox" class="err" style="display:${error ? 'block' : 'none'}">${escapeHtml(error)}</div>

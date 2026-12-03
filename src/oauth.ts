@@ -5,6 +5,7 @@
  * `@modelcontextprotocol/sdk` `OAuthServerProvider` interface and delegating user authentication and session
  * issuance/revocation strictly to `api/` over REST.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,6 +31,9 @@ interface PendingConsent {
   state?: string;
   requestedScopes: string[];
   binding: string;
+  origin: string;
+  host: string;
+  isGateDomain: boolean;
   expiresAt: number;
 }
 
@@ -40,6 +44,8 @@ interface IssuedCode {
   dksToken: string;
   user: string;
   scopes: string[];
+  origin: string;
+  host: string;
   expiresAt: number;
 }
 
@@ -48,6 +54,7 @@ export interface McpGrantData {
   scopes: string[];
   relays: Record<string, number[]>;
   allowActivity: boolean;
+  origin?: string;
 }
 
 interface BrowserSessionInfo {
@@ -56,6 +63,7 @@ interface BrowserSessionInfo {
   isResidentOnly: boolean;
   sso: Array<{ id: string; name: string }>;
   portalRelays: PortalGateRelays[];
+  siteName?: string;
 }
 
 const MAX_CLIENTS = 200;
@@ -196,6 +204,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
   private readonly allowPhysical: boolean;
   private readonly pending = new Map<string, PendingConsent>();
   private readonly codes = new Map<string, IssuedCode>();
+  private readonly requestOriginContext = new AsyncLocalStorage<string>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
 
   constructor(opts: DoorkingOAuthOptions) {
@@ -212,6 +221,23 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     clearInterval(this.sweepTimer);
     this.pending.clear();
     this.codes.clear();
+  }
+
+  /** Runs a request handler inside the validated origin context (for RFC 9207 mix-up checks on `/token` and origin-bound bearer verification on `/mcp`). */
+  runWithRequestOrigin<T>(origin: string, fn: () => T): T {
+    return this.requestOriginContext.run(origin, fn);
+  }
+
+  private requestOriginOf(res: Response): string {
+    return typeof res.locals.requestOrigin === 'string' && res.locals.requestOrigin
+      ? res.locals.requestOrigin
+      : this.issuerUrl.origin;
+  }
+
+  private requestHostOf(res: Response): string {
+    return typeof res.locals.requestHost === 'string' && res.locals.requestHost
+      ? res.locals.requestHost
+      : this.issuerUrl.hostname;
   }
 
   private revokeDksTokenBestEffort(dksToken: string): void {
@@ -235,8 +261,8 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  private consentCookieHeader(value: string, maxAgeSeconds: number): string {
-    const secure = this.issuerUrl.protocol === 'https:' ? '; Secure' : '';
+  private consentCookieHeader(value: string, maxAgeSeconds: number, origin: string): string {
+    const secure = origin.startsWith('https://') ? '; Secure' : '';
     // SameSite=Lax blocks cross-site POST CSRF (alongside Origin check) while allowing
     // top-level GET redirects back from Google/OIDC SSO to /oauth/consent/:id.
     return `${CONSENT_COOKIE_NAME}=${value}; HttpOnly; SameSite=Lax; Path=/oauth; Max-Age=${maxAgeSeconds}${secure}`;
@@ -254,6 +280,9 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     const consentId = crypto.randomBytes(16).toString('hex');
     const binding = crypto.randomBytes(24).toString('base64url');
     const requestedScopes = params.scopes?.length ? params.scopes : ['doorking:read'];
+    const origin = this.requestOriginOf(res);
+    const host = this.requestHostOf(res);
+    const isGateDomain = res.locals.isGateDomain === true;
     this.pending.set(consentId, {
       clientId: client.client_id,
       clientName: client.client_name || client.client_id,
@@ -262,25 +291,35 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       state: params.state,
       requestedScopes,
       binding,
+      origin,
+      host,
+      isGateDomain,
       expiresAt: Date.now() + CONSENT_TTL_MS,
     });
     applyConsentSecurityHeaders(res);
-    res.setHeader('Set-Cookie', this.consentCookieHeader(binding, Math.floor(CONSENT_TTL_MS / 1000)));
+    res.setHeader('Set-Cookie', this.consentCookieHeader(binding, Math.floor(CONSENT_TTL_MS / 1000), origin));
     res.redirect(302, `/oauth/consent/${consentId}`);
   }
 
-  private async fetchBrowserSession(cookieHeader: string | undefined): Promise<BrowserSessionInfo> {
+  private async fetchBrowserSession(cookieHeader: string | undefined, gateDomainHost?: string): Promise<BrowserSessionInfo> {
     try {
       const headers = {
         Accept: 'application/json',
         ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       };
-      const res = await fetch(`${this.apiBaseUrl}/api/session`, {
+      const sessionUrl = gateDomainHost
+        ? `${this.apiBaseUrl}/api/session?domain=${encodeURIComponent(gateDomainHost)}`
+        : `${this.apiBaseUrl}/api/session`;
+      const res = await fetch(sessionUrl, {
         headers,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       const data = await res.json().catch(() => ({})) as {
-        loggedIn?: boolean; user?: string; isResidentOnly?: boolean; sso?: Array<{ id: string; name: string }>;
+        loggedIn?: boolean;
+        user?: string;
+        isResidentOnly?: boolean;
+        sso?: Array<{ id: string; name: string }>;
+        branding?: { siteName?: string } | null;
       };
       const loggedIn = Boolean(res.ok && data.loggedIn && data.user);
       let portalRelays: PortalGateRelays[] = [];
@@ -294,12 +333,16 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           : {};
         if (Array.isArray(meData.portalRelays)) portalRelays = meData.portalRelays;
       }
+      const siteName = typeof data.branding?.siteName === 'string' && data.branding.siteName.trim()
+        ? data.branding.siteName.trim()
+        : undefined;
       return {
         loggedIn,
         user: data.user,
         isResidentOnly: Boolean(data.isResidentOnly),
         sso: Array.isArray(data.sso) ? data.sso : [],
         portalRelays,
+        siteName,
       };
     } catch {
       return { loggedIn: false, isResidentOnly: false, sso: [], portalRelays: [] };
@@ -318,6 +361,13 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       );
       return;
     }
+    const reqOrigin = this.requestOriginOf(res);
+    if (reqOrigin !== consent.origin) {
+      res.status(403).type('text/html; charset=utf-8').send(
+        renderConsentErrorPage('Invalid request origin.'),
+      );
+      return;
+    }
     if (!this.hasValidConsentBinding(req, consent.binding)) {
       res.status(403).type('text/html; charset=utf-8').send(
         renderConsentErrorPage('Invalid or missing authorization session cookie. Restart sign-in from your MCP client.'),
@@ -325,7 +375,8 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       return;
     }
     const forceSwitch = req.query.switch === '1';
-    const session = await this.fetchBrowserSession(forceSwitch ? undefined : req.headers.cookie);
+    const gateDomainHost = consent.isGateDomain ? consent.host : undefined;
+    const session = await this.fetchBrowserSession(forceSwitch ? undefined : req.headers.cookie, gateDomainHost);
     res.type('text/html; charset=utf-8').send(
       renderConsentPage({
         consentId,
@@ -338,6 +389,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         isResidentOnly: session.isResidentOnly,
         portalRelays: session.portalRelays,
         ssoProviders: session.sso,
+        siteName: session.siteName,
       }),
     );
   }
@@ -361,7 +413,8 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     this.sweep();
     applyConsentSecurityHeaders(res);
 
-    if (req.headers.origin !== this.issuerUrl.origin) {
+    const reqOrigin = this.requestOriginOf(res);
+    if (req.headers.origin !== reqOrigin) {
       res.status(403).type('text/html; charset=utf-8').send(
         renderConsentErrorPage('Invalid request origin.'),
       );
@@ -377,6 +430,12 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       );
       return;
     }
+    if (reqOrigin !== consent.origin || req.headers.origin !== consent.origin) {
+      res.status(403).type('text/html; charset=utf-8').send(
+        renderConsentErrorPage('Invalid request origin.'),
+      );
+      return;
+    }
     if (!this.hasValidConsentBinding(req, consent.binding)) {
       res.status(403).type('text/html; charset=utf-8').send(
         renderConsentErrorPage('Invalid or missing authorization session cookie. Restart sign-in from your MCP client.'),
@@ -386,7 +445,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
     if (body.decision === 'deny') {
       this.pending.delete(consentId);
-      res.setHeader('Set-Cookie', this.consentCookieHeader('', 0));
+      res.setHeader('Set-Cookie', this.consentCookieHeader('', 0, consent.origin));
       const url = new URL(consent.redirectUri);
       url.searchParams.set('error', 'access_denied');
       if (consent.state) url.searchParams.set('state', consent.state);
@@ -394,8 +453,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    const gateDomainHost = consent.isGateDomain ? consent.host : undefined;
+
     if (body.use_session !== '1') {
-      const session = await this.fetchBrowserSession(undefined);
+      const session = await this.fetchBrowserSession(undefined, gateDomainHost);
       res.status(400).type('text/html; charset=utf-8').send(
         renderConsentPage({
           consentId,
@@ -405,6 +466,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
           ssoProviders: session.sso,
+          siteName: session.siteName,
           error: 'Sign in first before approving permissions.',
         }),
       );
@@ -437,6 +499,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           scopes: requestedScopes,
           relays: grantedRelays,
           allowActivity,
+          origin: consent.origin,
         }),
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
@@ -451,7 +514,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       error?: string; stepUp?: boolean; token?: string; user?: string; mcpGrant?: McpGrantData;
     };
     if (mintRes.status === 403 && data.stepUp) {
-      const session = await this.fetchBrowserSession(undefined);
+      const session = await this.fetchBrowserSession(undefined, gateDomainHost);
       res.status(403).type('text/html; charset=utf-8').send(
         renderConsentPage({
           consentId,
@@ -461,13 +524,14 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
           ssoProviders: session.sso,
+          siteName: session.siteName,
           error: data.error || 'Confirm with your passkey (or sign in again) to grant working-copy or physical gate permissions.',
         }),
       );
       return;
     }
     if (!mintRes.ok || !data.token || !data.user) {
-      const session = await this.fetchBrowserSession(undefined);
+      const session = await this.fetchBrowserSession(undefined, gateDomainHost);
       res.status(401).type('text/html; charset=utf-8').send(
         renderConsentPage({
           consentId,
@@ -477,6 +541,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
           ssoProviders: session.sso,
+          siteName: session.siteName,
           error: data.error || 'Your DoorKing session expired. Sign in below to continue.',
         }),
       );
@@ -495,10 +560,12 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       dksToken: data.token,
       user: data.user,
       scopes: effectiveScopes,
+      origin: consent.origin,
+      host: consent.host,
       expiresAt: Date.now() + CODE_TTL_MS,
     });
 
-    res.setHeader('Set-Cookie', this.consentCookieHeader('', 0));
+    res.setHeader('Set-Cookie', this.consentCookieHeader('', 0, consent.origin));
     const redirect = new URL(consent.redirectUri);
     redirect.searchParams.set('code', code);
     if (consent.state) redirect.searchParams.set('state', consent.state);
@@ -526,6 +593,11 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError('Invalid or expired authorization code');
     }
     this.codes.delete(authorizationCode);
+    const currentTokenOrigin = this.requestOriginContext.getStore() ?? this.issuerUrl.origin;
+    if (currentTokenOrigin !== entry.origin) {
+      this.revokeDksTokenBestEffort(entry.dksToken);
+      throw new InvalidGrantError('Authorization code was issued for a different host');
+    }
     const singleRegisteredMatches =
       redirectUri === undefined
       && Array.isArray(client.redirect_uris)
@@ -567,6 +639,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       // Fail closed: OAuth session tokens MUST carry a persisted mcpGrant from /api/session/mint-bearer.
       if (!data.mcpGrant || !Array.isArray(data.mcpGrant.scopes) || data.mcpGrant.scopes.length === 0) {
         throw new InvalidTokenError('Session token does not carry an MCP OAuth grant');
+      }
+      const reqOrigin = this.requestOriginContext.getStore();
+      if (data.mcpGrant.origin && reqOrigin && data.mcpGrant.origin !== reqOrigin) {
+        throw new InvalidTokenError('Access token was issued for a different host');
       }
       return {
         token,
