@@ -6,13 +6,13 @@
     <a href="https://github.com/rouing/doorking-mcp/actions/workflows/docker.yml"><img src="https://img.shields.io/github/actions/workflow/status/rouing/doorking-mcp/docker.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=GHCR%20build" alt="GHCR Build" /></a>
     <a href="https://github.com/rouing/doorking-mcp/actions/workflows/publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/rouing/doorking-mcp/publish.yml?style=flat-square&logo=npm&logoColor=white&label=npm%20publish" alt="npm Publish" /></a>
     <a href="https://github.com/rouing/doorking-mcp/tags"><img src="https://img.shields.io/github/v/tag/rouing/doorking-mcp?style=flat-square&label=version&color=0078D4" alt="Version" /></a>
-    <a href="https://github.com/rouing/doorking-mcp"><img src="https://img.shields.io/github/languages/top/rouing/doorking-mcp?style=flat-square" alt="Top Language" /></a>
+    <a href="https://github.com/rouing/doorking-mcp"><img src="https://img.shields.io/github/languages/top/rouing/doorking-mcp?style=flat-square&logo=typescript&logoColor=white&color=3178C6" alt="Top Language" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/rouing/doorking-mcp?style=flat-square&color=blue" alt="License" /></a>
   </p>
   <p>
     <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 24" /></a>
     <a href="#2-remote-streamable-http-oauth-21--pkce"><img src="https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE-0078D4?style=flat-square" alt="Auth: OAuth 2.1 + PKCE" /></a>
-    <a href="#usage"><img src="https://img.shields.io/badge/Transports-stdio%20%C2%B7%20Streamable%20HTTP-5A0FC8?style=flat-square" alt="Transports: stdio · Streamable HTTP" /></a>
+    <a href="#usage"><img src="https://img.shields.io/badge/Transports-stdio%20%C2%B7%20Streamable%20HTTP-5A0FC8?style=flat-square&logo=modelcontextprotocol&logoColor=white" alt="Transports: stdio · Streamable HTTP" /></a>
   </p>
 </div>
 
