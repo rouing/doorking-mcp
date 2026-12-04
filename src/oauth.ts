@@ -20,7 +20,7 @@ import {
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
-import { renderConsentErrorPage, renderConsentPage, type PortalGateRelays } from './consent-html.ts';
+import { renderConsentErrorPage, renderConsentPage, type PortalGateRelays, type SocialProviderInfo } from './consent-html.ts';
 import { logError } from './logger.ts';
 
 interface PendingConsent {
@@ -61,9 +61,14 @@ interface BrowserSessionInfo {
   loggedIn: boolean;
   user?: string;
   isResidentOnly: boolean;
+  authClass: 'full' | 'social_resident';
+  hasHiddenStaffGates: boolean;
   sso: Array<{ id: string; name: string }>;
+  social: SocialProviderInfo[];
   portalRelays: PortalGateRelays[];
+  eligibleResidentPhones?: string[];
   siteName?: string;
+  unreachable?: boolean;
 }
 
 const MAX_CLIENTS = 200;
@@ -318,34 +323,91 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         loggedIn?: boolean;
         user?: string;
         isResidentOnly?: boolean;
+        authClass?: string;
+        hasHiddenStaffGates?: boolean;
         sso?: Array<{ id: string; name: string }>;
+        social?: SocialProviderInfo[];
         branding?: { siteName?: string } | null;
       };
       const loggedIn = Boolean(res.ok && data.loggedIn && data.user);
+      const authClass: 'full' | 'social_resident' =
+        loggedIn && data.authClass === 'social_resident' ? 'social_resident' : 'full';
+      const isSocialResident = authClass === 'social_resident';
       let portalRelays: PortalGateRelays[] = [];
+      let eligibleResidentPhones: string[] | undefined;
       if (loggedIn) {
-        const meRes = await fetch(`${this.apiBaseUrl}/api/me`, {
-          headers,
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        }).catch(() => null);
+        const [meRes, gatesRes] = await Promise.all([
+          fetch(`${this.apiBaseUrl}/api/me`, {
+            headers,
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          }).catch(() => null),
+          isSocialResident
+            ? fetch(`${this.apiBaseUrl}/api/gates`, {
+                headers,
+                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         const meData = meRes && meRes.ok
           ? (await meRes.json().catch(() => ({})) as { portalRelays?: PortalGateRelays[] })
           : {};
         if (Array.isArray(meData.portalRelays)) portalRelays = meData.portalRelays;
+        if (isSocialResident) {
+          const gatesData = gatesRes && gatesRes.ok
+            ? (await gatesRes.json().catch(() => ({})) as { gates?: Array<{ phoneNumber?: string; role?: string }> })
+            : null;
+          if (gatesData && Array.isArray(gatesData.gates)) {
+            const allowed = new Set(
+              gatesData.gates
+                .filter((g) => g && g.role === 'resident' && typeof g.phoneNumber === 'string' && g.phoneNumber.trim())
+                .map((g) => g.phoneNumber!.replace(/\D/g, '')),
+            );
+            eligibleResidentPhones = [...allowed];
+            portalRelays = portalRelays.filter((g) => allowed.has(String(g.phone || '').replace(/\D/g, '')));
+          } else {
+            // Fail closed if eligible resident gates could not be verified.
+            eligibleResidentPhones = [];
+            portalRelays = [];
+          }
+        }
       }
+      const social: SocialProviderInfo[] = Array.isArray(data.social)
+        ? data.social.filter(
+            (p): p is SocialProviderInfo =>
+              Boolean(
+                p
+                && typeof p.id === 'string' && p.id
+                && typeof p.name === 'string' && p.name
+                && typeof p.kind === 'string' && p.kind,
+              ),
+          )
+        : [];
       const siteName = typeof data.branding?.siteName === 'string' && data.branding.siteName.trim()
         ? data.branding.siteName.trim()
         : undefined;
       return {
         loggedIn,
         user: data.user,
-        isResidentOnly: Boolean(data.isResidentOnly),
+        isResidentOnly: Boolean(data.isResidentOnly) || isSocialResident,
+        authClass,
+        hasHiddenStaffGates: isSocialResident && Boolean(data.hasHiddenStaffGates),
         sso: Array.isArray(data.sso) ? data.sso : [],
+        social,
         portalRelays,
+        eligibleResidentPhones,
         siteName,
       };
     } catch {
-      return { loggedIn: false, isResidentOnly: false, sso: [], portalRelays: [] };
+      return {
+        loggedIn: false,
+        isResidentOnly: false,
+        authClass: 'full',
+        hasHiddenStaffGates: false,
+        sso: [],
+        social: [],
+        portalRelays: [],
+        unreachable: true,
+      };
     }
   }
 
@@ -387,8 +449,14 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         allowPhysical: this.allowPhysical,
         signedInUser: session.loggedIn ? session.user : undefined,
         isResidentOnly: session.isResidentOnly,
+        authClass: session.authClass,
+        hasHiddenStaffGates: session.hasHiddenStaffGates,
+        hasEligibleResidentGates: session.authClass === 'social_resident'
+          ? (session.eligibleResidentPhones?.length ?? 0) > 0
+          : true,
         portalRelays: session.portalRelays,
         ssoProviders: session.sso,
+        socialProviders: session.social,
         siteName: session.siteName,
       }),
     );
@@ -466,6 +534,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
           ssoProviders: session.sso,
+          socialProviders: session.social,
           siteName: session.siteName,
           error: 'Sign in first before approving permissions.',
         }),
@@ -473,17 +542,78 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    const grantStage = this.allowWorkingCopyWrites && body.allow_stage === '1';
-    const grantPhysical = this.allowPhysical && body.allow_physical === '1';
+    const browserSession = await this.fetchBrowserSession(req.headers.cookie, gateDomainHost);
+    if (browserSession.unreachable) {
+      res.status(502).type('text/html; charset=utf-8').send(
+        renderConsentErrorPage('Could not reach DoorKing API. Please try again.'),
+      );
+      return;
+    }
+    if (!browserSession.loggedIn) {
+      res.status(401).type('text/html; charset=utf-8').send(
+        renderConsentPage({
+          consentId,
+          clientName: consent.clientName,
+          redirectUri: consent.redirectUri,
+          requestedScopes: consent.requestedScopes,
+          allowWorkingCopyWrites: this.allowWorkingCopyWrites,
+          allowPhysical: this.allowPhysical,
+          ssoProviders: browserSession.sso,
+          socialProviders: browserSession.social,
+          siteName: browserSession.siteName,
+          error: 'Your DoorKing session expired. Sign in below to continue.',
+        }),
+      );
+      return;
+    }
+
+    const isSocialResident = browserSession.authClass === 'social_resident';
     const allowActivity = body.allow_activity === '1';
-    const grantedRelays = this.parseGrantedRelays(body.relay);
-    const hasRelayGrant = Object.keys(grantedRelays).length > 0;
-    const requestedScopes = [
-      'doorking:read',
-      ...(grantStage ? ['doorking:stage'] : []),
-      ...(grantPhysical ? ['doorking:physical'] : []),
-      ...(hasRelayGrant || allowActivity ? ['doorking:portal'] : []),
-    ];
+    const rawGrantedRelays = this.parseGrantedRelays(body.relay);
+    let grantedRelays = rawGrantedRelays;
+    let requestedScopes: string[];
+
+    if (isSocialResident) {
+      const eligiblePhones = new Set(browserSession.eligibleResidentPhones ?? []);
+      if (eligiblePhones.size === 0) {
+        res.status(403).type('text/html; charset=utf-8').send(
+          renderConsentPage({
+            consentId,
+            clientName: consent.clientName,
+            redirectUri: consent.redirectUri,
+            requestedScopes: consent.requestedScopes,
+            allowWorkingCopyWrites: this.allowWorkingCopyWrites,
+            allowPhysical: this.allowPhysical,
+            signedInUser: browserSession.user,
+            isResidentOnly: true,
+            authClass: 'social_resident',
+            hasHiddenStaffGates: browserSession.hasHiddenStaffGates,
+            hasEligibleResidentGates: false,
+            portalRelays: [],
+            ssoProviders: browserSession.sso,
+            socialProviders: browserSession.social,
+            siteName: browserSession.siteName,
+            error: 'No eligible Resident Portal gates are available for social sign-in. Switch account to sign in with password, passkey, or staff SSO.',
+          }),
+        );
+        return;
+      }
+      grantedRelays = {};
+      for (const [phone, relays] of Object.entries(rawGrantedRelays)) {
+        if (eligiblePhones.has(phone)) grantedRelays[phone] = relays;
+      }
+      requestedScopes = ['doorking:portal'];
+    } else {
+      const grantStage = !browserSession.isResidentOnly && this.allowWorkingCopyWrites && body.allow_stage === '1';
+      const grantPhysical = !browserSession.isResidentOnly && this.allowPhysical && body.allow_physical === '1';
+      const hasRelayGrant = Object.keys(grantedRelays).length > 0;
+      requestedScopes = [
+        'doorking:read',
+        ...(grantStage ? ['doorking:stage'] : []),
+        ...(grantPhysical ? ['doorking:physical'] : []),
+        ...(hasRelayGrant || allowActivity ? ['doorking:portal'] : []),
+      ];
+    }
 
     let mintRes: globalThis.Response;
     try {
@@ -524,6 +654,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
           ssoProviders: session.sso,
+          socialProviders: session.social,
           siteName: session.siteName,
           error: data.error || 'Confirm with your passkey (or sign in again) to grant working-copy or physical gate permissions.',
         }),
@@ -532,7 +663,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     }
     if (!mintRes.ok || !data.token || !data.user) {
       const session = await this.fetchBrowserSession(undefined, gateDomainHost);
-      res.status(401).type('text/html; charset=utf-8').send(
+      res.status(mintRes.status === 403 ? 403 : 401).type('text/html; charset=utf-8').send(
         renderConsentPage({
           consentId,
           clientName: consent.clientName,
@@ -541,6 +672,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           allowWorkingCopyWrites: this.allowWorkingCopyWrites,
           allowPhysical: this.allowPhysical,
           ssoProviders: session.sso,
+          socialProviders: session.social,
           siteName: session.siteName,
           error: data.error || 'Your DoorKing session expired. Sign in below to continue.',
         }),
@@ -548,7 +680,17 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    const effectiveScopes = data.mcpGrant?.scopes?.length ? data.mcpGrant.scopes : requestedScopes;
+    const rawEffectiveScopes = data.mcpGrant?.scopes?.length ? data.mcpGrant.scopes : requestedScopes;
+    const effectiveScopes = isSocialResident
+      ? rawEffectiveScopes.filter((s) => s === 'doorking:portal')
+      : rawEffectiveScopes;
+    if (effectiveScopes.length === 0) {
+      this.revokeDksTokenBestEffort(data.token);
+      res.status(403).type('text/html; charset=utf-8').send(
+        renderConsentErrorPage('Social sign-in sessions are restricted to Resident Portal (doorking:portal) access.'),
+      );
+      return;
+    }
 
     this.pending.delete(consentId);
     evictOldestIfFull(this.codes, MAX_CODES, (evicted) => this.revokeDksTokenBestEffort(evicted.dksToken));
@@ -631,7 +773,11 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         throw new ServerError('Upstream DoorKing API unavailable');
       }
       const data = await res.json().catch(() => ({})) as {
-        loggedIn?: boolean; user?: string; isResidentOnly?: boolean; mcpGrant?: McpGrantData | null;
+        loggedIn?: boolean;
+        user?: string;
+        isResidentOnly?: boolean;
+        authClass?: string;
+        mcpGrant?: McpGrantData | null;
       };
       if (!res.ok || !data.loggedIn || !data.user) {
         throw new InvalidTokenError('Session token is invalid or expired');
@@ -644,14 +790,22 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (reqOrigin && data.mcpGrant.origin !== reqOrigin) {
         throw new InvalidTokenError('Access token was issued for a different host');
       }
+      const isSocialResident = data.authClass === 'social_resident';
+      const scopes = isSocialResident
+        ? data.mcpGrant.scopes.filter((s) => s === 'doorking:portal')
+        : data.mcpGrant.scopes;
+      if (scopes.length === 0) {
+        throw new InvalidTokenError('Session token does not carry an allowed MCP scope');
+      }
       return {
         token,
         clientId: data.mcpGrant.clientName ? `mcp:${data.mcpGrant.clientName}` : `user:${data.user}`,
-        scopes: data.mcpGrant.scopes,
+        scopes,
         expiresAt: Math.floor(Date.now() / 1000) + 1800,
         extra: {
           user: data.user,
-          isResidentOnly: Boolean(data.isResidentOnly),
+          isResidentOnly: Boolean(data.isResidentOnly) || isSocialResident,
+          authClass: isSocialResident ? 'social_resident' : 'full',
           mcpGrant: data.mcpGrant,
         },
       };

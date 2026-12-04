@@ -25,10 +25,21 @@ interface MockApiOptions {
   sessionRevoked?: boolean;
   omitMcpGrant?: boolean;
   ssoProviders?: Array<{ id: string; name: string }>;
+  socialProviders?: Array<{ id: string; kind: string; name: string; googleClientId?: string }>;
+  browserAuthClass?: 'full' | 'social_resident';
+  browserHasHiddenStaffGates?: boolean;
+  browserIsResidentOnly?: boolean;
+  browserPortalRelays?: Array<{ phone: string; siteName: string; relays: Array<{ relay: number; name: string; hidden: boolean }> }>;
+  browserGates?: Array<{ phoneNumber: string; siteName: string; addedAt: string; role: string }>;
+  strictSocialMint?: boolean;
   onMintBearer?: (body: Record<string, unknown>) => McpGrantData;
   allowedHosts?: string[];
   gateDomains?: GateDomainEntry[];
-  domainBranding?: Record<string, { siteName: string; sso?: Array<{ id: string; name: string }> }>;
+  domainBranding?: Record<string, {
+    siteName: string;
+    sso?: Array<{ id: string; name: string }>;
+    social?: Array<{ id: string; kind: string; name: string; googleClientId?: string }>;
+  }>;
 }
 
 async function createMockApi(opts: MockApiOptions = {}) {
@@ -67,6 +78,19 @@ async function createMockApi(opts: MockApiOptions = {}) {
         state.passwordPostCalls += 1;
         return send(200, { ok: true, token: state.validToken });
       }
+      if (req.method === 'POST' && req.url === '/api/social/start') {
+        const provider = String(body.provider || '');
+        const available = opts.socialProviders ?? [];
+        if (!available.some((p) => p.id === provider)) {
+          return send(404, { error: 'That social sign-in provider is not available.' });
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': 'dk_social_init=mock-init-binding; Path=/api/social/finish; Max-Age=600; HttpOnly; SameSite=Lax',
+        });
+        res.end(JSON.stringify({ url: `https://hub.example.com/api/social/begin?t=mock-${provider}` }));
+        return;
+      }
       if (req.method === 'POST' && req.url === '/api/session/mint-bearer') {
         if (!String(req.headers.cookie || '').includes('sid=browser-session')) {
           return send(401, { error: 'Not signed in' });
@@ -76,6 +100,12 @@ async function createMockApi(opts: MockApiOptions = {}) {
             stepUp: true,
             error: 'Confirm with your passkey to grant privileged permissions.',
           });
+        }
+        if (opts.strictSocialMint && opts.browserAuthClass === 'social_resident') {
+          const rawScopes = Array.isArray(body.scopes) ? body.scopes.map(String) : [];
+          if (!rawScopes.length || rawScopes.some((s) => s !== 'doorking:portal')) {
+            return send(403, { error: 'Social sign-in sessions can only mint Resident Portal (doorking:portal) tokens.' });
+          }
         }
         state.lastMintBody = body;
         const grant: McpGrantData = opts.onMintBearer
@@ -112,7 +142,14 @@ async function createMockApi(opts: MockApiOptions = {}) {
         if (auth === `Bearer ${state.validToken}`) {
           if (state.sessionRevoked) return send(200, { loggedIn: false });
           const grant = state.omitMcpGrant ? null : state.grantedByToken.get(state.validToken) ?? null;
-          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, mcpGrant: grant });
+          return send(200, {
+            loggedIn: true,
+            user: 'alice',
+            isResidentOnly: opts.browserIsResidentOnly ?? (opts.browserAuthClass === 'social_resident'),
+            authClass: opts.browserAuthClass ?? 'full',
+            hasHiddenStaffGates: opts.browserHasHiddenStaffGates ?? false,
+            mcpGrant: grant,
+          });
         }
         if (auth === `Bearer ${state.ungrantedToken}`) {
           return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, mcpGrant: null });
@@ -120,15 +157,25 @@ async function createMockApi(opts: MockApiOptions = {}) {
         const domainParam = reqUrl.searchParams.get('domain');
         const domainBrand = domainParam ? opts.domainBranding?.[domainParam] : undefined;
         const sso = domainBrand?.sso ?? opts.ssoProviders ?? [];
+        const social = domainBrand?.social ?? opts.socialProviders ?? [];
         const branding = domainBrand ? { siteName: domainBrand.siteName } : null;
         if (String(req.headers.cookie || '').includes('sid=browser-session')) {
-          return send(200, { loggedIn: true, user: 'alice', isResidentOnly: false, sso, branding });
+          return send(200, {
+            loggedIn: true,
+            user: 'alice',
+            isResidentOnly: opts.browserIsResidentOnly ?? (opts.browserAuthClass === 'social_resident'),
+            authClass: opts.browserAuthClass ?? 'full',
+            hasHiddenStaffGates: opts.browserHasHiddenStaffGates ?? false,
+            sso,
+            social,
+            branding,
+          });
         }
-        return send(200, { loggedIn: false, sso, branding });
+        return send(200, { loggedIn: false, sso, social, branding });
       }
       if (req.method === 'GET' && req.url === '/api/me') {
         return send(200, {
-          portalRelays: [
+          portalRelays: opts.browserPortalRelays ?? [
             { phone: '5550100', siteName: 'Main Gate', relays: [{ relay: 0, name: 'Entry', hidden: false }] },
           ],
         });
@@ -142,9 +189,13 @@ async function createMockApi(opts: MockApiOptions = {}) {
         return send(state.revokeStatus, { error: `Revoke failed (${state.revokeStatus})` });
       }
       if (req.method === 'GET' && req.url === '/api/gates') {
-        if (req.headers.authorization !== `Bearer ${state.validToken}`) return send(401, { error: 'Not logged in' });
+        const isBearer = req.headers.authorization === `Bearer ${state.validToken}`;
+        const isCookie = String(req.headers.cookie || '').includes('sid=browser-session');
+        if (!isBearer && !isCookie) return send(401, { error: 'Not logged in' });
         return send(200, {
-          gates: [{ phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' }],
+          gates: opts.browserGates ?? [
+            { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' },
+          ],
         });
       }
       if (req.method === 'GET' && req.url === '/api/key-info') {
@@ -1057,7 +1108,12 @@ function runConsentScript(
   html: string,
   opts: {
     staticSsoIds?: string[];
-    fetchImpl: (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{
+    staticSocialIds?: string[];
+    locationSearch?: string;
+    locationHash?: string;
+    locationProtocol?: string;
+    locationPathname?: string;
+    fetchImpl: (url: string, init?: { method?: string; credentials?: string; headers?: Record<string, string>; body?: string }) => Promise<{
       ok: boolean;
       json: () => Promise<unknown>;
     }>;
@@ -1081,17 +1137,37 @@ function runConsentScript(
   const staticSsoBtns = (opts.staticSsoIds ?? []).map((id) =>
     makeFakeElement('button', { type: 'button', className: 'alt', dataset: { sso: id } }),
   );
+  const staticSocialBtns = (opts.staticSocialIds ?? []).map((id) =>
+    makeFakeElement('button', { type: 'button', className: 'social-btn', dataset: { social: id } }),
+  );
 
   let nextTimerId = 1;
   const timers = new Map<number, { fn: () => unknown; ms: number }>();
+  const replaceStateCalls: string[] = [];
   const windowObj = {
-    location: { search: '?switch=1', href: '', replace: () => {} },
+    location: {
+      search: opts.locationSearch ?? '?switch=1',
+      hash: opts.locationHash ?? '',
+      protocol: opts.locationProtocol ?? 'https:',
+      pathname: opts.locationPathname ?? '/oauth/consent/test',
+      href: '',
+      replace: () => {},
+    },
+    history: {
+      replaceState: (_s: unknown, _t: string, url: string) => {
+        replaceStateCalls.push(url);
+      },
+    },
     PublicKeyCredential: undefined,
   };
   const documentObj = {
     cookie: '',
     getElementById: (id: string) => elements[id] ?? null,
-    querySelectorAll: (sel: string) => (sel === '[data-sso]' ? [...staticSsoBtns, ...elements.dynSso!.children] : []),
+    querySelectorAll: (sel: string) => {
+      if (sel === '[data-sso]') return [...staticSsoBtns, ...elements.dynSso!.children];
+      if (sel === '[data-social]') return [...staticSocialBtns];
+      return [];
+    },
     createElement: (tag: string) => makeFakeElement(tag),
   };
 
@@ -1100,6 +1176,7 @@ function runConsentScript(
     document: documentObj,
     fetch: opts.fetchImpl,
     encodeURIComponent,
+    decodeURIComponent,
     setTimeout: (fn: () => unknown, ms: number) => {
       const id = nextTimerId++;
       timers.set(id, { fn, ms });
@@ -1119,7 +1196,7 @@ function runConsentScript(
     await new Promise((r) => setImmediate(r));
   };
 
-  return { elements, staticSsoBtns, timers, windowObj, documentObj, flushTimers };
+  return { elements, staticSsoBtns, staticSocialBtns, replaceStateCalls, timers, windowObj, documentObj, flushTimers };
 }
 
 test('OAuth consent Step 1 supports email-first /api/auth/lookup dynamic SSO reveal without breaking CSP', async () => {
@@ -2016,6 +2093,421 @@ test('OAuth bearer tokens are origin-bound on /mcp and fail closed when mcpGrant
     const missingOriginHub = await callMcpInitialize(hubHost);
     assert.strictEqual(missingOriginHub.status, 401);
     assert.match(missingOriginHub.text, /different host/i);
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('OAuth consent Step 1 renders Resident Social Sign-In providers (with custom-domain scoping), wires dk_return_to + /api/social/start, and surfaces #social-error=', async () => {
+  const socialOnHost = 'social-on.example';
+  const socialOffHost = 'social-off.example';
+  const api = await createMockApi({
+    ssoProviders: [{ id: 'okta_staff', name: 'Staff Okta' }],
+    socialProviders: [
+      { id: 'google', kind: 'google', name: 'Google' },
+      { id: 'apple', kind: 'apple', name: 'Apple' },
+    ],
+    allowedHosts: [socialOnHost, socialOffHost],
+    gateDomains: [
+      { phone: '5550100', domain: socialOnHost, slug: 'social-on' },
+      { phone: '5550200', domain: socialOffHost, slug: 'social-off' },
+    ],
+    domainBranding: {
+      [socialOnHost]: {
+        siteName: 'Sunset Villas',
+        sso: [],
+        social: [{ id: 'google', kind: 'google', name: 'Google' }],
+      },
+      [socialOffHost]: {
+        siteName: 'Strict Manor',
+        sso: [],
+        social: [],
+      },
+    },
+  });
+
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const hubOrigin = `http://127.0.0.1:${mcpPort}`;
+
+  const { app, hostRegistry, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: hubOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: true, allowPhysical: false },
+    dynamicHostsPollMs: 60_000,
+    dynamicHostsMissCooldownMs: 5_000,
+  });
+  mcpServer.on('request', app);
+
+  try {
+    await hostRegistry.refresh();
+
+    const startConsentOnHost = async (targetHost: string) => {
+      const regRes = await rawHttpRequest(mcpPort, {
+        method: 'POST',
+        path: '/register',
+        headers: { Host: targetHost, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Social Consent Test Client',
+          redirect_uris: ['http://127.0.0.1:9999/cb'],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        }),
+      });
+      assert.strictEqual(regRes.status, 201);
+      const { client_id: clientId } = regRes.json<{ client_id: string }>();
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+      const qs = new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'soc-1',
+        scope: 'doorking:portal',
+      });
+      const authRes = await rawHttpRequest(mcpPort, {
+        path: `/authorize?${qs.toString()}`,
+        headers: { Host: targetHost },
+      });
+      assert.strictEqual(authRes.status, 302);
+      const consentPath = String(authRes.headers.location || '');
+      const consentCookie = extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent')!;
+      return { consentPath, consentId: consentPath.split('/').pop()!, consentCookie };
+    };
+
+    // 1. Hub renders both enabled social providers separately from Staff SSO
+    const hubFlow = await startConsentOnHost(`127.0.0.1:${mcpPort}`);
+    const hubHtmlRes = await rawHttpRequest(mcpPort, {
+      path: hubFlow.consentPath,
+      headers: { Host: `127.0.0.1:${mcpPort}`, Cookie: hubFlow.consentCookie },
+    });
+    assert.strictEqual(hubHtmlRes.status, 200);
+    assert.match(hubHtmlRes.text, /Sign in with Staff Okta/, 'renders Staff SSO button');
+    assert.match(hubHtmlRes.text, /Resident Portal sign-in/, 'renders Resident Social section heading');
+    assert.match(hubHtmlRes.text, /data-social="google"/, 'renders Google social button');
+    assert.match(hubHtmlRes.text, /data-social="apple"/, 'renders Apple social button');
+
+    // 2. Custom domain with social enabled forwards ?domain= and renders only that gate's social list
+    const onFlow = await startConsentOnHost(socialOnHost);
+    const onHtmlRes = await rawHttpRequest(mcpPort, {
+      path: onFlow.consentPath,
+      headers: { Host: socialOnHost, Cookie: onFlow.consentCookie },
+    });
+    assert.strictEqual(onHtmlRes.status, 200);
+    assert.ok(api.state.sessionUrls.includes(`/api/session?domain=${encodeURIComponent(socialOnHost)}`));
+    assert.match(onHtmlRes.text, /Sunset Villas/);
+    assert.match(onHtmlRes.text, /data-social="google"/);
+    assert.doesNotMatch(onHtmlRes.text, /data-social="apple"/);
+
+    // 3. Custom domain with social disabled omits Resident Social section completely
+    const offFlow = await startConsentOnHost(socialOffHost);
+    const offHtmlRes = await rawHttpRequest(mcpPort, {
+      path: offFlow.consentPath,
+      headers: { Host: socialOffHost, Cookie: offFlow.consentCookie },
+    });
+    assert.strictEqual(offHtmlRes.status, 200);
+    assert.match(offHtmlRes.text, /Strict Manor/);
+    assert.doesNotMatch(offHtmlRes.text, /data-social=/);
+    assert.doesNotMatch(offHtmlRes.text, /Resident Portal sign-in/);
+
+    // 4. Inline click handler sets dk_return_to=/oauth/consent/<id>, calls same-origin POST /api/social/start,
+    //    stores dk_social_init Set-Cookie on the same origin, and redirects to returned hub URL.
+    const socialCalls: Array<{ url: string; init?: { method?: string; credentials?: string; headers?: Record<string, string>; body?: string } }> = [];
+    let observedInitCookie = '';
+    const harness = runConsentScript(hubHtmlRes.text, {
+      staticSocialIds: ['google', 'apple'],
+      locationSearch: '',
+      locationProtocol: 'https:',
+      locationPathname: hubFlow.consentPath,
+      fetchImpl: async (url, init) => {
+        socialCalls.push({ url, init });
+        if (url === '/api/social/start') {
+          const upstream = await fetch(`http://127.0.0.1:${api.port}/api/social/start`, {
+            method: init?.method,
+            headers: init?.headers,
+            body: init?.body,
+          });
+          observedInitCookie = upstream.headers.get('set-cookie') || '';
+          const payload = await upstream.json();
+          return { ok: upstream.ok, json: async () => payload };
+        }
+        return { ok: true, json: async () => ({ loggedIn: false }) };
+      },
+    });
+    await harness.staticSocialBtns[0]!.trigger('click');
+    const startCall = socialCalls.find((c) => c.url === '/api/social/start');
+    assert.ok(startCall, 'clicking social button calls POST /api/social/start');
+    assert.strictEqual(startCall.init?.method, 'POST');
+    assert.strictEqual(startCall.init?.credentials, 'same-origin');
+    assert.deepStrictEqual(JSON.parse(startCall.init?.body || '{}'), { provider: 'google' });
+    assert.match(
+      harness.documentObj.cookie,
+      new RegExp(`^dk_return_to=${encodeURIComponent(hubFlow.consentPath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; Path=/; Max-Age=600; SameSite=Lax; Secure$`),
+      'sets dk_return_to cookie pointing back to consent page',
+    );
+    assert.match(observedInitCookie, /dk_social_init=mock-init-binding/, 'same-origin /api/social/start delivers dk_social_init Set-Cookie');
+    assert.strictEqual(harness.windowObj.location.href, 'https://hub.example.com/api/social/begin?t=mock-google');
+
+    // 5. #social-error= fragment displays decoded error message, cleans hash, and skips /api/session auto-probe
+    const errFetches: string[] = [];
+    const errHarness = runConsentScript(hubHtmlRes.text, {
+      staticSocialIds: ['google'],
+      locationSearch: '',
+      locationHash: '#social-error=Social%20sign-in%20is%20disabled%20for%20this%20gate.',
+      locationPathname: hubFlow.consentPath,
+      fetchImpl: async (url) => {
+        errFetches.push(url);
+        return { ok: true, json: async () => ({ loggedIn: false }) };
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(errHarness.elements.errBox!.style.display, 'block');
+    assert.strictEqual(errHarness.elements.errBox!.textContent, 'Social sign-in is disabled for this gate.');
+    assert.deepStrictEqual(errHarness.replaceStateCalls, [hubFlow.consentPath]);
+    assert.strictEqual(errFetches.includes('/api/session'), false, 'auto-probe skipped when #social-error= is present');
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Authenticated social_resident session caps consent & mint-bearer to doorking:portal on resident-only gates, shows hasHiddenStaffGates banner, and keeps mcpGrant.origin fail-closed', async () => {
+  const gateHost = 'resident-gate.example';
+  const gateOrigin = `https://${gateHost}`;
+  const otherHost = 'other-gate.example';
+  const api = await createMockApi({
+    browserAuthClass: 'social_resident',
+    browserHasHiddenStaffGates: true,
+    browserIsResidentOnly: true,
+    strictSocialMint: true,
+    browserPortalRelays: [
+      { phone: '5550100', siteName: 'Oak Resident Gate', relays: [{ relay: 0, name: 'Main Entry', hidden: false }] },
+      { phone: '5550999', siteName: 'Hidden Staff Gate', relays: [{ relay: 1, name: 'Admin Gate', hidden: false }] },
+    ],
+    browserGates: [
+      { phoneNumber: '5550100', siteName: 'Oak Resident Gate', addedAt: '2026-11-01T00:00:00Z', role: 'resident' },
+      { phoneNumber: '5550999', siteName: 'Hidden Staff Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' },
+    ],
+    allowedHosts: [gateHost, otherHost],
+    gateDomains: [
+      { phone: '5550100', domain: gateHost, slug: 'oak-res' },
+      { phone: '5550999', domain: otherHost, slug: 'other-res' },
+    ],
+  });
+
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+
+  const { app, hostRegistry, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: `https://hub.example.com`,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: true, allowPhysical: true },
+    dynamicHostsPollMs: 60_000,
+    dynamicHostsMissCooldownMs: 5_000,
+  });
+  mcpServer.on('request', app);
+
+  try {
+    await hostRegistry.refresh();
+
+    // Register client and request ALL scopes including staff scopes (doorking:read, doorking:stage, doorking:physical)
+    const regRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/register',
+      headers: { Host: gateHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Social Resident Client',
+        redirect_uris: ['http://127.0.0.1:9999/cb'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    assert.strictEqual(regRes.status, 201);
+    const { client_id: clientId } = regRes.json<{ client_id: string }>();
+
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const qs = new URLSearchParams({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: 'http://127.0.0.1:9999/cb',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'sr-state',
+      scope: 'doorking:read doorking:stage doorking:physical',
+    });
+    const authRes = await rawHttpRequest(mcpPort, {
+      path: `/authorize?${qs.toString()}`,
+      headers: { Host: gateHost },
+    });
+    assert.strictEqual(authRes.status, 302);
+    const consentPath = String(authRes.headers.location || '');
+    const consentId = consentPath.split('/').pop()!;
+    const consentCookie = extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent')!;
+
+    // 1. Step 2 consent page hides staff scopes & non-resident gates and shows hasHiddenStaffGates notice
+    const step2Res = await rawHttpRequest(mcpPort, {
+      path: consentPath,
+      headers: { Host: gateHost, Cookie: `${consentCookie}; sid=browser-session` },
+    });
+    assert.strictEqual(step2Res.status, 200);
+    assert.match(step2Res.text, /Resident &middot; Social/, 'shows Resident Social badge');
+    assert.match(step2Res.text, /Staff or admin gates on your account are hidden/, 'shows hasHiddenStaffGates banner');
+    assert.match(step2Res.text, new RegExp(`/oauth/consent/${consentId}\\?switch=1`), 'banner links to Switch account');
+    assert.doesNotMatch(step2Res.text, /name="allow_stage"/, 'never offers allow_stage checkbox');
+    assert.doesNotMatch(step2Res.text, /name="allow_physical"/, 'never offers allow_physical checkbox');
+    assert.match(step2Res.text, /value="5550100:0"/, 'shows eligible resident gate relay');
+    assert.doesNotMatch(step2Res.text, /value="5550999:1"/, 'filters out non-resident staff gate relay');
+
+    // 2. Tampered POST /oauth/approve attempting staff scopes + staff gate relay is strictly capped to doorking:portal + resident gate
+    const approveBody = new URLSearchParams();
+    approveBody.append('consent_id', consentId);
+    approveBody.append('use_session', '1');
+    approveBody.append('decision', 'approve');
+    approveBody.append('allow_stage', '1');
+    approveBody.append('allow_physical', '1');
+    approveBody.append('allow_activity', '1');
+    approveBody.append('relay', '5550100:0');
+    approveBody.append('relay', '5550999:1');
+
+    const approveRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/oauth/approve',
+      headers: {
+        Host: gateHost,
+        Origin: gateOrigin,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `${consentCookie}; sid=browser-session`,
+      },
+      body: approveBody.toString(),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    assert.deepStrictEqual(api.state.lastMintBody?.scopes, ['doorking:portal'], 'mint-bearer strictly requests only doorking:portal');
+    assert.deepStrictEqual(api.state.lastMintBody?.relays, { '5550100': [0] }, 'mint-bearer strips non-resident gate relays');
+    assert.strictEqual(api.state.lastMintBody?.allowActivity, true);
+    assert.strictEqual(api.state.lastMintBody?.origin, gateOrigin);
+
+    const code = new URL(String(approveRes.headers.location)).searchParams.get('code')!;
+    const tokenRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/token',
+      headers: { Host: gateHost, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.strictEqual(tokenRes.status, 200);
+    const tokenData = tokenRes.json<{ access_token: string; scope?: string }>();
+    assert.strictEqual(tokenData.access_token, api.state.validToken);
+    assert.strictEqual(tokenData.scope, 'doorking:portal');
+
+    // 3. /mcp exposes ONLY resident portal tools (zero staff tools) on the matching origin
+    const listRes = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Host: gateHost,
+        Authorization: `Bearer ${tokenData.access_token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    assert.strictEqual(listRes.status, 200);
+    const dataLine = listRes.text.split('\n').find((l) => l.startsWith('data: '));
+    const listPayload = JSON.parse(dataLine ? dataLine.slice(6) : listRes.text) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    const toolNames = listPayload.result.tools.map((t) => t.name).sort();
+    assert.deepStrictEqual(toolNames, ['get_my_recent_activity', 'list_my_gate_entrances', 'open_my_gate']);
+
+    // 4. mcpGrant.origin remains fail-closed for social_resident tokens
+    const wrongHost = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Host: otherHost,
+        Authorization: `Bearer ${tokenData.access_token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'social-res-client', version: '1.0.0' } },
+      }),
+    });
+    assert.strictEqual(wrongHost.status, 401);
+    assert.match(wrongHost.text, /different host/i);
+
+    // 5. Missing mcpGrant.origin fails closed on matching host
+    api.state.grantedByToken.set(tokenData.access_token, {
+      clientName: 'Originless Social Client',
+      scopes: ['doorking:portal'],
+      relays: { '5550100': [0] },
+      allowActivity: false,
+    });
+    const noOrigin = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Host: gateHost,
+        Authorization: `Bearer ${tokenData.access_token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'social-res-client', version: '1.0.0' } },
+      }),
+    });
+    assert.strictEqual(noOrigin.status, 401);
+    assert.match(noOrigin.text, /different host/i);
+
+    // 6. Tampered social_resident token carrying only staff scope fails closed on verifyAccessToken
+    api.state.grantedByToken.set(tokenData.access_token, {
+      clientName: 'Tampered Social Client',
+      scopes: ['doorking:read', 'doorking:stage'],
+      relays: {},
+      allowActivity: false,
+      origin: gateOrigin,
+    });
+    const staffScopeOnly = await rawHttpRequest(mcpPort, {
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Host: gateHost,
+        Authorization: `Bearer ${tokenData.access_token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'social-res-client', version: '1.0.0' } },
+      }),
+    });
+    assert.strictEqual(staffScopeOnly.status, 401);
+    assert.match(staffScopeOnly.text, /allowed MCP scope/i);
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));

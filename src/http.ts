@@ -207,7 +207,7 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
-    const isResidentOnly = auth.extra?.isResidentOnly === true;
+    const isResidentOnly = auth.extra?.isResidentOnly === true || auth.extra?.authClass === 'social_resident';
     const mcpGrant = (auth.extra?.mcpGrant as McpGrantData | undefined) || undefined;
     const effectivePolicy: McpPolicy = {
       allowWorkingCopyWrites: !isResidentOnly && opts.policy.allowWorkingCopyWrites && auth.scopes.includes('doorking:stage'),
