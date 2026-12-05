@@ -5,7 +5,7 @@
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
-import { CONN_TYPE_LABELS, LIVE_RELAYS_UNSUPPORTED, type ConnType, type DoorkingApiClient, type GateCapabilities } from '../client.ts';
+import { CONN_TYPE_LABELS, liveRelaysUnsupportedMessage, type ConnType, type DoorkingApiClient, type GateCapabilities } from '../client.ts';
 import { rethrowLiveRelayError, runTool, type McpPolicy } from './common.ts';
 
 interface PortalMeLite {
@@ -76,7 +76,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
       const connType = me.gate.connType ?? g.connType ?? 'dks_cellular';
       const status = !liveRelaysSupported
-        ? 'Not supported on IM Server Modem'
+        ? (connType === 'local_serial' ? 'Not supported on Local RS-232 (Web Serial)' : 'Not supported on IM Server Modem')
         : st && !st.available
           ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
           : st && st.cooldownSeconds > 0
@@ -160,7 +160,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         throw new Error(`Multiple entrances match; please specify gateName and relayName. Matches: ${matched.map((c) => `${c.relay.name} at ${c.gate.gateName}`).join(', ')}`);
       }
       const target = matched[0]!;
-      if (!target.gate.liveRelaysSupported) throw new Error(LIVE_RELAYS_UNSUPPORTED);
+      if (!target.gate.liveRelaysSupported) throw new Error(liveRelaysUnsupportedMessage(target.gate.connType));
       const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(
         'POST',
         `/api/portal/gates/${encodeURIComponent(target.gate.phone)}/buzz`,

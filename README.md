@@ -36,6 +36,7 @@
 - **Role-Isolated Toolsets:** Resident-only accounts only ever receive their authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`, and optional `get_my_recent_activity`)—never staff tools or keypad entry codes.
 - **Read-Only by Default:** Working-copy mutations (`doorking:stage`) and physical gate operations (`doorking:physical`) are disabled unless explicitly opted in via environment variables, granted during OAuth consent, and enforced server-side on both the MCP server and `doorking-api`.
 - **Working-Copy Staging:** Directory and board-setting edits modify the server's local working copy only and never contact physical gate hardware directly.
+- **Connection Capability Guardrails (`local_serial` & `im_server_modem`):** Recognizes `local_serial` (`Local RS-232 (Web Serial)`, with `capabilities.serverInitiated: false`, `liveRelays: false`, `fullImageSync: true`, `incrementalTransactions: false`) alongside the 6 server-initiated connection types (`dks_cellular`, `dks_data_ip`, `dks_voip`, `im_server_modem`, `network_tcp`, `rs232`). On `local_serial` gates, all database-backed tools (directory search/details/edits, working-copy preview/discard, board settings drafts, transactions/insights/media, schedules/history/past pulls, and Resident Portal entry codes/activity) work normally, while server-initiated sync (`start_gate_pull`, `send_to_gate`) and live relay tools (`get_relay_status`, `pulse_gate_relay`, `open_my_gate`) fail fast with a clear message directing admins to connect on-site from a desktop Chromium browser via Web Serial. Browser-bridged `/api/gates/:phone/local-sync/*` endpoints are strictly `webOnly` and are never exposed to MCP sessions.
 - **Explicit Diff Verification Before Send:** `send_to_gate` requires the exact `diffHash` returned by `preview_pending_changes` and explicit confirmation.
 - **Masked PII by Default:** Entry codes and phone numbers are masked in directory search results unless explicitly requested on a single entry.
 
@@ -47,16 +48,16 @@ Available to resident accounts and any user who grants specific gate relays duri
 
 | Tool | Description |
 | --- | --- |
-| `list_my_gate_entrances` | Lists the gate entrances (relays) authorized for this AI client with live availability and cooldown status |
-| `open_my_gate` | Momentarily pulses an authorized gate entrance relay (Buzz Me In) by `relayName`, `relay` index, or `gateName` with fail-safe auto-release and 30-second cooldown |
+| `list_my_gate_entrances` | Lists the gate entrances (relays) authorized for this AI client with live availability, cooldown status, connection type, and `liveRelaysSupported` (`false` on `im_server_modem` and `local_serial`) |
+| `open_my_gate` | Momentarily pulses an authorized gate entrance relay (Buzz Me In) by `relayName`, `relay` index, or `gateName` with fail-safe auto-release and 30-second cooldown *(requires `capabilities.liveRelays: true`)* |
 | `get_my_recent_activity` | Lists recent gate activity strictly for the user's own linked unit *(registered only when the user opts in to activity access during OAuth consent)* |
 
 ### Staff Read-Only (`doorking:read`)
 
 | Tool | Description |
 | --- | --- |
-| `list_gates` | Lists accessible DoorKing gates with metadata, connection type (`connType` / `connTypeLabel` across all 6 types: `DKS Cellular`, `DKS Data over IP`, `DKS VoIP Voice + Data`, `IM Server Modem`, `Network (TCP)`, and `RS-232 Direct`), capabilities (`liveRelays`, `fullImageSync`, `incrementalTransactions`), and working-copy status |
-| `get_job_status` | Returns active or most recent gate connection job (DKS Cloud or direct Network (TCP) / RS-232 link) status and progress |
+| `list_gates` | Lists accessible DoorKing gates with metadata, connection type (`connType` / `connTypeLabel` across all 7 types: `DKS Cellular`, `DKS Data over IP`, `DKS VoIP Voice + Data`, `IM Server Modem`, `Network (TCP)`, `RS-232 Direct`, and `Local RS-232 (Web Serial)`), capabilities (`liveRelays`, `fullImageSync`, `incrementalTransactions`, `serverInitiated`), and working-copy status |
+| `get_job_status` | Returns active or most recent gate sync job status and progress (including archived snapshots imported via Local RS-232 Web Serial) |
 | `search_directory` | Searches resident/vendor directory entries (PII masked by default) |
 | `get_resident_details` | Fetches full details for a single directory entry |
 | `generate_safe_entry_code` | Generates a non-colliding keypad entry code that passes complexity rules |
@@ -68,7 +69,7 @@ Available to resident accounts and any user who grants specific gate relays duri
 | `list_schedules` | Lists scheduled gate pulls/transfers |
 | `get_change_history` | Returns audit events for working-copy and gate changes |
 | `list_past_pulls` | Lists archived pull snapshots available for comparison or restore |
-| `get_relay_status` | Reads live relay state and active timed hold-open status |
+| `get_relay_status` | Reads live relay state and active timed hold-open status *(not available on `im_server_modem` or `local_serial` gates where `capabilities.liveRelays` is `false`)* |
 | `list_portal_requests` | Lists pending resident portal change requests *(requires user session token, not API key)* |
 
 ### Staff Working-Copy Writes (`DOORKING_ALLOW_WRITES=true` + `doorking:stage`)
@@ -79,15 +80,15 @@ Available to resident accounts and any user who grants specific gate relays duri
 | `delete_directory_entry` | Removes a directory entry from the local working copy |
 | `update_board_setting_draft` | Updates controller board settings in the local working copy |
 | `discard_working_copy_changes` | Resets unsent working-copy edits back to the latest pull snapshot |
-| `start_gate_pull` | Starts a read-only pull of residents or transactions over the gate's configured connection |
+| `start_gate_pull` | Starts a read-only pull of residents or transactions over the gate's configured server connection *(requires `capabilities.serverInitiated: true`; on `local_serial` gates, returns instructions to sync via Web Serial in a desktop Chromium browser)* |
 | `review_portal_request` | Approves or rejects a resident portal request *(requires user session token)* |
 
 ### Staff Physical Hardware Actions (`DOORKING_ALLOW_PHYSICAL=true` + `doorking:physical`)
 
 | Tool | Description |
 | --- | --- |
-| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `diffHash` from `preview_pending_changes`)* |
-| `pulse_gate_relay` | Pulses, holds open, or releases a physical gate relay |
+| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `diffHash` from `preview_pending_changes` and `capabilities.serverInitiated: true`; on `local_serial` gates, returns instructions to push via Web Serial in a desktop Chromium browser)* |
+| `pulse_gate_relay` | Pulses, holds open, or releases a physical gate relay *(requires `capabilities.liveRelays: true`)* |
 
 ## Requirements
 

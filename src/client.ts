@@ -8,22 +8,31 @@ import crypto from 'node:crypto';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
-export type ConnType = 'dks_cellular' | 'dks_data_ip' | 'dks_voip' | 'im_server_modem' | 'network_tcp' | 'rs232';
+export type ConnType =
+  | 'dks_cellular'
+  | 'dks_data_ip'
+  | 'dks_voip'
+  | 'im_server_modem'
+  | 'network_tcp'
+  | 'rs232'
+  | 'local_serial';
 
 export interface GateCapabilities {
   liveRelays: boolean;
   fullImageSync: boolean;
   incrementalTransactions: boolean;
+  serverInitiated: boolean;
 }
 
 /** Mirrors `api/src/gate-pull.ts` connection metadata; used when an older API omits `capabilities`. */
 export const CONN_TYPE_CAPABILITIES: Record<ConnType, GateCapabilities> = {
-  dks_cellular: { liveRelays: true, fullImageSync: false, incrementalTransactions: false },
-  dks_data_ip: { liveRelays: true, fullImageSync: true, incrementalTransactions: false },
-  dks_voip: { liveRelays: true, fullImageSync: true, incrementalTransactions: false },
-  im_server_modem: { liveRelays: false, fullImageSync: false, incrementalTransactions: true },
-  network_tcp: { liveRelays: true, fullImageSync: true, incrementalTransactions: false },
-  rs232: { liveRelays: true, fullImageSync: true, incrementalTransactions: false },
+  dks_cellular: { liveRelays: true, fullImageSync: false, incrementalTransactions: false, serverInitiated: true },
+  dks_data_ip: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
+  dks_voip: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
+  im_server_modem: { liveRelays: false, fullImageSync: false, incrementalTransactions: true, serverInitiated: true },
+  network_tcp: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
+  rs232: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
+  local_serial: { liveRelays: false, fullImageSync: true, incrementalTransactions: false, serverInitiated: false },
 };
 
 /** Display labels, mirroring `api/src/gate-pull.ts`. */
@@ -34,6 +43,7 @@ export const CONN_TYPE_LABELS: Record<ConnType, string> = {
   im_server_modem: 'IM Server Modem',
   network_tcp: 'Network (TCP)',
   rs232: 'RS-232 Direct',
+  local_serial: 'Local RS-232 (Web Serial)',
 };
 
 /** Admin-only link details that must never reach an MCP client, even if an API reply includes them. */
@@ -41,13 +51,23 @@ const LINK_TARGET_FIELDS = ['netHost', 'netPort', 'serialDevice', 'serialBaud', 
 
 export const LIVE_RELAYS_UNSUPPORTED = 'Live relay control is not supported for IM Server Modem connections.';
 
+export const LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED =
+  'Server-side live relays are not available for Local RS-232 gates. Plug in via Web Serial from a desktop browser to test relays on-site.';
+
+export const LOCAL_SERIAL_SYNC_UNSUPPORTED =
+  'This gate uses Local RS-232 (Web Serial) and cannot be synced from the server. Connect via Web Serial in a desktop Chromium browser (Chrome, Edge, or Opera) to pull or send changes.';
+
+export function liveRelaysUnsupportedMessage(connType?: ConnType): string {
+  return connType === 'local_serial' ? LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED : LIVE_RELAYS_UNSUPPORTED;
+}
+
 export interface GateInfo {
   phoneNumber?: string;
   siteName?: string;
   addedAt?: string;
   role?: string;
   connType?: ConnType;
-  capabilities?: GateCapabilities;
+  capabilities?: Partial<GateCapabilities>;
 }
 
 export type NormalizedGateInfo = GateInfo & { connType: ConnType; connTypeLabel: string; capabilities: GateCapabilities };
@@ -57,11 +77,19 @@ export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
   const connType: ConnType = gate.connType && gate.connType in CONN_TYPE_CAPABILITIES ? gate.connType : 'dks_cellular';
   const safe: Record<string, unknown> = { ...gate };
   for (const field of LINK_TARGET_FIELDS) delete safe[field];
+  const defaults = CONN_TYPE_CAPABILITIES[connType];
   return {
     ...(safe as GateInfo),
     connType,
     connTypeLabel: CONN_TYPE_LABELS[connType],
-    capabilities: gate.capabilities ?? { ...CONN_TYPE_CAPABILITIES[connType] },
+    capabilities: gate.capabilities
+      ? {
+        liveRelays: gate.capabilities.liveRelays ?? defaults.liveRelays,
+        fullImageSync: gate.capabilities.fullImageSync ?? defaults.fullImageSync,
+        incrementalTransactions: gate.capabilities.incrementalTransactions ?? defaults.incrementalTransactions,
+        serverInitiated: gate.capabilities.serverInitiated ?? defaults.serverInitiated,
+      }
+      : { ...defaults },
   };
 }
 

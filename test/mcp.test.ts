@@ -4,11 +4,20 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { DoorkingApiClient, hashSendPreview, type ResidentRow, type SendPreview } from '../src/client.ts';
+import {
+  DoorkingApiClient,
+  LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
+  LOCAL_SERIAL_SYNC_UNSUPPORTED,
+  hashSendPreview,
+  normalizeGateInfo,
+  type ResidentRow,
+  type SendPreview,
+} from '../src/client.ts';
 import { parsePort } from '../src/config.ts';
 import { generateSafeEntryCode, isWeakEntryCode } from '../src/entry-codes.ts';
 import { formatSensitiveResident, maskEntryCode, maskPhone, maskResident } from '../src/masking.ts';
 import { createDoorkingMcpServer, type McpPolicy } from '../src/server.ts';
+import { assertServerInitiated } from '../src/tools/common.ts';
 
 interface MockApiState {
   lastAuth: string;
@@ -28,18 +37,32 @@ function getToolText(res: unknown): string {
 async function withMockApi(
   policy: McpPolicy,
   fn: (ctx: { mcp: Client; state: MockApiState }) => Promise<void>,
-  opts: { token?: string; portalBuzzEnabled?: boolean; modemGate?: boolean; directGate?: 'network_tcp' | 'rs232' } = {},
+  opts: {
+    token?: string;
+    portalBuzzEnabled?: boolean;
+    modemGate?: boolean;
+    localSerialGate?: boolean;
+    directGate?: 'network_tcp' | 'rs232';
+  } = {},
 ) {
   const modemGate = opts.modemGate ?? false;
+  const localSerialGate = opts.localSerialGate ?? false;
+  const noLiveRelays = modemGate || localSerialGate;
   const directLinkTarget = opts.directGate === 'network_tcp'
     ? { netHost: '10.0.0.9', netPort: 1040, dksPhone: '5559999' }
     : { serialDevice: '/dev/ttyUSB0', serialBaud: 19200, dksPhone: '5559999' };
-  const gateConn = modemGate
-    ? { connType: 'im_server_modem', capabilities: { liveRelays: false, fullImageSync: false, incrementalTransactions: true } }
-    : opts.directGate
-      // Link-target fields are included to prove the MCP strips them even if an API reply leaks them.
-      ? { connType: opts.directGate, capabilities: { liveRelays: true, fullImageSync: true, incrementalTransactions: false }, ...directLinkTarget }
-      : {};
+  const gateConn = localSerialGate
+    ? {
+      connType: 'local_serial',
+      capabilities: { liveRelays: false, fullImageSync: true, incrementalTransactions: false, serverInitiated: false },
+      serialBaud: 19200,
+    }
+    : modemGate
+      ? { connType: 'im_server_modem', capabilities: { liveRelays: false, fullImageSync: false, incrementalTransactions: true } }
+      : opts.directGate
+        // Link-target fields are included to prove the MCP strips them even if an API reply leaks them.
+        ? { connType: opts.directGate, capabilities: { liveRelays: true, fullImageSync: true, incrementalTransactions: false }, ...directLinkTarget }
+        : {};
   const state: MockApiState = {
     lastAuth: '',
     calls: [],
@@ -98,7 +121,7 @@ async function withMockApi(
           gate: { phoneNumber: '5550100', siteName: 'Main Gate', ...gateConn },
           unit: { directoryCode: '101', name: 'Smith, J' },
           portal: {
-            buzzEnabled: state.portalBuzzEnabled && !modemGate,
+            buzzEnabled: state.portalBuzzEnabled && !noLiveRelays,
             requirePasskeyForBuzz: false,
             buzzRelayLabels: [{ relay: 0, name: 'Main Entry' }],
             allBuzzRelayLabels: [
@@ -109,9 +132,10 @@ async function withMockApi(
         });
       }
       if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/status') {
-        return send(200, { available: true, percent: null, cooldownSeconds: 0, liveRelaysSupported: !modemGate });
+        return send(200, { available: true, percent: null, cooldownSeconds: 0, liveRelaysSupported: !noLiveRelays });
       }
       if (req.method === 'POST' && req.url === '/api/portal/gates/5550100/buzz') {
+        if (localSerialGate) return send(409, { error: LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED });
         if (modemGate) return send(409, { error: 'Live relay control is not supported for IM Server Modem connections.' });
         return send(200, { ok: true, alreadyOpen: false });
       }
@@ -205,6 +229,9 @@ async function withMockApi(
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/prefs') {
         return send(200, { relayLabels: { '0': 'Main Entry' } });
+      }
+      if (req.url === '/api/gates/5550100/relays' && localSerialGate) {
+        return send(409, { error: LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED });
       }
       if (req.url === '/api/gates/5550100/relays' && modemGate) {
         return send(409, { error: 'Live relay control is not supported for IM Server Modem connections.' });
@@ -438,7 +465,12 @@ test('list_gates defaults connType/capabilities for legacy gate replies', async 
     const json = JSON.parse(getToolText(res)) as { gates: Array<{ connType: string; capabilities: Record<string, boolean> }> };
     assert.strictEqual(json.gates[0]?.connType, 'dks_cellular');
     assert.strictEqual((json.gates[0] as { connTypeLabel?: string } | undefined)?.connTypeLabel, 'DKS Cellular');
-    assert.deepStrictEqual(json.gates[0]?.capabilities, { liveRelays: true, fullImageSync: false, incrementalTransactions: false });
+    assert.deepStrictEqual(json.gates[0]?.capabilities, {
+      liveRelays: true,
+      fullImageSync: false,
+      incrementalTransactions: false,
+      serverInitiated: true,
+    });
   });
 });
 
@@ -448,7 +480,12 @@ test('IM Server Modem gate: list_gates surfaces connType/capabilities and relay 
     const listRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
     const listJson = JSON.parse(getToolText(listRes)) as { gates: Array<{ connType: string; capabilities: Record<string, boolean> }> };
     assert.strictEqual(listJson.gates[0]?.connType, 'im_server_modem');
-    assert.deepStrictEqual(listJson.gates[0]?.capabilities, { liveRelays: false, fullImageSync: false, incrementalTransactions: true });
+    assert.deepStrictEqual(listJson.gates[0]?.capabilities, {
+      liveRelays: false,
+      fullImageSync: false,
+      incrementalTransactions: true,
+      serverInitiated: true,
+    });
 
     const statusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
     assert.strictEqual(statusRes.isError, true);
@@ -473,7 +510,12 @@ for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS
       };
       assert.strictEqual(listJson.gates[0]?.connType, connType);
       assert.strictEqual(listJson.gates[0]?.connTypeLabel, label);
-      assert.deepStrictEqual(listJson.gates[0]?.capabilities, { liveRelays: true, fullImageSync: true, incrementalTransactions: false });
+      assert.deepStrictEqual(listJson.gates[0]?.capabilities, {
+        liveRelays: true,
+        fullImageSync: true,
+        incrementalTransactions: false,
+        serverInitiated: true,
+      });
 
       const statusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
       assert.ok(!statusRes.isError, getToolText(statusRes));
@@ -697,4 +739,114 @@ test('masking, entry-codes, and config port validation unit tests', () => {
   assert.throws(() => parsePort('0'), /Invalid MCP_PORT/);
   assert.throws(() => parsePort('70000'), /Invalid MCP_PORT/);
   assert.throws(() => parsePort('abc'), /Invalid MCP_PORT/);
+});
+
+test('normalizeGateInfo and assertServerInitiated handle local_serial and legacy capabilities', () => {
+  const local = normalizeGateInfo({
+    phoneNumber: '9000001',
+    connType: 'local_serial',
+    serialBaud: 19200,
+  } as Parameters<typeof normalizeGateInfo>[0]);
+  assert.strictEqual(local.connType, 'local_serial');
+  assert.strictEqual(local.connTypeLabel, 'Local RS-232 (Web Serial)');
+  assert.deepStrictEqual(local.capabilities, {
+    liveRelays: false,
+    fullImageSync: true,
+    incrementalTransactions: false,
+    serverInitiated: false,
+  });
+  assert.strictEqual('serialBaud' in local, false);
+
+  // Older server omits `serverInitiated` on server-initiated connection types -> treated as true.
+  const legacy = normalizeGateInfo({
+    phoneNumber: '5550100',
+    connType: 'dks_data_ip',
+    capabilities: { liveRelays: true, fullImageSync: true, incrementalTransactions: false },
+  });
+  assert.strictEqual(legacy.capabilities.serverInitiated, true);
+  assert.doesNotThrow(() => assertServerInitiated(legacy));
+  assert.doesNotThrow(() => assertServerInitiated({ connType: 'dks_cellular' }));
+  assert.doesNotThrow(() => assertServerInitiated(null));
+
+  assert.throws(() => assertServerInitiated(local), (err: unknown) => err instanceof Error && err.message === LOCAL_SERIAL_SYNC_UNSUPPORTED);
+  assert.throws(
+    () => assertServerInitiated({ connType: 'local_serial' }),
+    (err: unknown) => err instanceof Error && err.message === LOCAL_SERIAL_SYNC_UNSUPPORTED,
+  );
+  assert.throws(
+    () => assertServerInitiated({ connType: 'dks_cellular', capabilities: { serverInitiated: false } }),
+    (err: unknown) => err instanceof Error && err.message === LOCAL_SERIAL_SYNC_UNSUPPORTED,
+  );
+});
+
+test('Local RS-232 (Web Serial) gate: list_gates preserves local_serial and start_gate_pull / send_to_gate / relays refuse', async () => {
+  await withMockApi({ allowWorkingCopyWrites: true, allowPhysical: true }, async ({ mcp, state }) => {
+    const listRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
+    assert.ok(!listRes.isError);
+    const listText = getToolText(listRes);
+    const listJson = JSON.parse(listText) as {
+      gates: Array<{ connType: string; connTypeLabel: string; capabilities: Record<string, boolean> }>;
+    };
+    assert.strictEqual(listJson.gates[0]?.connType, 'local_serial');
+    assert.strictEqual(listJson.gates[0]?.connTypeLabel, 'Local RS-232 (Web Serial)');
+    assert.deepStrictEqual(listJson.gates[0]?.capabilities, {
+      liveRelays: false,
+      fullImageSync: true,
+      incrementalTransactions: false,
+      serverInitiated: false,
+    });
+    assert.ok(!listText.includes('serialBaud'), 'list_gates must not leak serialBaud');
+
+    const pullRes = await mcp.callTool({ name: 'start_gate_pull', arguments: { what: 'residents' } });
+    assert.strictEqual(pullRes.isError, true);
+    assert.strictEqual(getToolText(pullRes), LOCAL_SERIAL_SYNC_UNSUPPORTED);
+
+    const preview = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
+    assert.ok(!preview.isError);
+    const { diffHash } = JSON.parse(getToolText(preview)) as { diffHash: string };
+    const sendRes = await mcp.callTool({ name: 'send_to_gate', arguments: { expectedDiffHash: diffHash } });
+    assert.strictEqual(sendRes.isError, true);
+    assert.strictEqual(getToolText(sendRes), LOCAL_SERIAL_SYNC_UNSUPPORTED);
+
+    const relayStatusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
+    assert.strictEqual(relayStatusRes.isError, true);
+    assert.strictEqual(getToolText(relayStatusRes), LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED);
+
+    const pulseRes = await mcp.callTool({ name: 'pulse_gate_relay', arguments: { relay: 0, reason: 'Delivery driver at main gate' } });
+    assert.strictEqual(pulseRes.isError, true);
+    assert.strictEqual(getToolText(pulseRes), LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED);
+
+    assert.ok(!state.calls.some((c) => c.method === 'POST' && c.url.endsWith('/pull')), 'no futile POST /pull call');
+    assert.ok(!state.calls.some((c) => c.method === 'POST' && c.url.endsWith('/send')), 'no futile POST /send call');
+    assert.ok(!state.calls.some((c) => c.url.endsWith('/relays')), 'no futile /relays call');
+  }, { localSerialGate: true });
+});
+
+test('Local RS-232 (Web Serial) gate: resident entrances report unsupported and open_my_gate refuses without buzzing', async () => {
+  await withMockApi(
+    {
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      residentOnly: true,
+      grantedRelays: { '5550100': [0] },
+    },
+    async ({ mcp, state }) => {
+      const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!entRes.isError);
+      const entJson = JSON.parse(getToolText(entRes)) as {
+        entrances: Array<{ connType: string; connTypeLabel: string; liveRelaysSupported: boolean; available: boolean; status: string }>;
+      };
+      assert.strictEqual(entJson.entrances[0]?.connType, 'local_serial');
+      assert.strictEqual(entJson.entrances[0]?.connTypeLabel, 'Local RS-232 (Web Serial)');
+      assert.strictEqual(entJson.entrances[0]?.liveRelaysSupported, false);
+      assert.strictEqual(entJson.entrances[0]?.available, false);
+      assert.strictEqual(entJson.entrances[0]?.status, 'Not supported on Local RS-232 (Web Serial)');
+
+      const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relayName: 'Main Entry' } });
+      assert.strictEqual(openRes.isError, true);
+      assert.strictEqual(getToolText(openRes), LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED);
+      assert.ok(!state.calls.some((c) => c.url.endsWith('/buzz')), 'no futile /buzz call');
+    },
+    { localSerialGate: true },
+  );
 });

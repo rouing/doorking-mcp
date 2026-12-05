@@ -8,7 +8,11 @@ import {
   DoorkingApiClient,
   DoorkingApiError,
   LIVE_RELAYS_UNSUPPORTED,
+  LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
+  LOCAL_SERIAL_SYNC_UNSUPPORTED,
   hashSendPreview,
+  liveRelaysUnsupportedMessage,
+  type GateInfo,
   type SendPreview,
 } from '../client.ts';
 
@@ -66,16 +70,32 @@ export async function runTool<T>(fn: () => Promise<T>) {
   }
 }
 
-/** Fails fast when the gate's connection type has no live relays (IM Server Modem). Unknown gate info does not block. */
+/** Fails fast when the gate's connection type has no server-side live relays. Unknown gate info does not block. */
 export async function assertLiveRelays(client: DoorkingApiClient, phone: string): Promise<void> {
   const gate = await client.getGate(phone).catch(() => null);
-  if (gate?.capabilities.liveRelays === false) throw new Error(LIVE_RELAYS_UNSUPPORTED);
+  if (gate?.capabilities.liveRelays === false) throw new Error(liveRelaysUnsupportedMessage(gate.connType));
+}
+
+/**
+ * Refuses server-initiated sync (`start_gate_pull`, `send_to_gate`) for client-bridged gates (`local_serial`).
+ * Missing `serverInitiated` is treated as `true` for backward compatibility with older servers.
+ */
+export function assertServerInitiated(gate: GateInfo | null | undefined): void {
+  if (!gate) return;
+  const serverInitiated = gate.capabilities?.serverInitiated ?? (gate.connType !== 'local_serial');
+  if (!serverInitiated) {
+    throw new Error(LOCAL_SERIAL_SYNC_UNSUPPORTED);
+  }
 }
 
 /** Maps the API's 409 "no live relays" refusal to the plain tool error message; rethrows anything else. */
 export function rethrowLiveRelayError(err: unknown): never {
-  if (err instanceof DoorkingApiError && err.status === 409 && err.message === LIVE_RELAYS_UNSUPPORTED) {
-    throw new Error(LIVE_RELAYS_UNSUPPORTED);
+  if (
+    err instanceof DoorkingApiError
+    && err.status === 409
+    && (err.message === LIVE_RELAYS_UNSUPPORTED || err.message === LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED)
+  ) {
+    throw new Error(err.message);
   }
   throw err;
 }

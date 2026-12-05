@@ -24,6 +24,7 @@ import {
   DEFAULT_LIMIT,
   MAX_LIMIT,
   assertLiveRelays,
+  assertServerInitiated,
   directoryCodeField,
   fetchPendingDiff,
   phoneField,
@@ -35,7 +36,7 @@ import {
 function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient, policy: McpPolicy): void {
   server.registerTool('list_gates', {
     title: 'List accessible gates',
-    description: 'Lists DoorKing gates accessible with the configured credential, including role, site name, connection type (connType, with display label connTypeLabel: DKS Cloud types, IM Server Modem, Network (TCP), or RS-232 Direct), and capabilities (liveRelays, fullImageSync, incrementalTransactions).',
+    description: 'Lists DoorKing gates accessible with the configured credential, including role, site name, connection type (connType, with display label connTypeLabel: DKS Cloud types, IM Server Modem, Network (TCP), RS-232 Direct, or Local RS-232 (Web Serial)), and capabilities (liveRelays, fullImageSync, incrementalTransactions, serverInitiated).',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, () => runTool(async () => ({
     gates: await client.listGates(),
@@ -390,7 +391,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('get_relay_status', {
     title: 'Get live relay states',
-    description: 'Reads live DoorKing relay states (with configured relay labels) and any active auto-release timers. Not available for IM Server Modem gates (capabilities.liveRelays=false).',
+    description: 'Reads live DoorKing relay states (with configured relay labels) and any active auto-release timers. Not available for IM Server Modem or Local RS-232 (Web Serial) gates (capabilities.liveRelays=false).',
     inputSchema: { phone: phoneField },
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, ({ phone }) => runTool(async () => {
@@ -529,7 +530,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
 
   server.registerTool('start_gate_pull', {
     title: 'Start async pull from the gate',
-    description: 'Starts a read-only pull of residents or transactions from the physical gate via its configured connection (DKS Cloud, IM Server Modem, or a direct Network (TCP) / RS-232 link). Returns immediately; poll `get_job_status` for completion.',
+    description: 'Starts a read-only pull of residents or transactions from the physical gate via its configured server connection (DKS Cloud, IM Server Modem, or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Returns immediately; poll `get_job_status` for completion.',
     inputSchema: {
       phone: phoneField,
       what: z.enum(['residents', 'transactions']).describe('What to pull from the gate: "residents" or "transactions".'),
@@ -537,6 +538,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, ({ phone, what }) => runTool(async () => {
     const p = await client.resolveGate(phone);
+    assertServerInitiated(await client.getGate(p).catch(() => null));
     const res = await client.request<Record<string, unknown>>('POST', client.gatePath(p, '/pull'), { what });
     return { phone: p, started: true, what, response: res };
   }));
@@ -572,7 +574,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
 function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): void {
   server.registerTool('send_to_gate', {
     title: 'Send working copy to physical gate',
-    description: 'PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured connection (DKS Cloud or a direct Network (TCP) / RS-232 link). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes.',
+    description: 'PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes.',
     inputSchema: {
       phone: phoneField,
       expectedDiffHash: z.string().min(8).describe('Exact `diffHash` returned by `preview_pending_changes`.'),
@@ -580,6 +582,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, ({ phone, expectedDiffHash }) => runTool(async () => {
     const p = await client.resolveGate(phone);
+    assertServerInitiated(await client.getGate(p).catch(() => null));
     const preview = await client.request<SendPreview>('GET', client.gatePath(p, '/send'));
     const actualHash = hashSendPreview(preview);
     if (actualHash !== expectedDiffHash.trim()) {
