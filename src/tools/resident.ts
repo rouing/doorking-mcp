@@ -5,11 +5,11 @@
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
-import type { DoorkingApiClient } from '../client.ts';
-import { runTool, type McpPolicy } from './common.ts';
+import { CONN_TYPE_LABELS, LIVE_RELAYS_UNSUPPORTED, type ConnType, type DoorkingApiClient, type GateCapabilities } from '../client.ts';
+import { rethrowLiveRelayError, runTool, type McpPolicy } from './common.ts';
 
 interface PortalMeLite {
-  gate: { phoneNumber: string; siteName: string };
+  gate: { phoneNumber: string; siteName: string; connType?: ConnType; capabilities?: GateCapabilities };
   unit: { directoryCode: string; name: string };
   portal: {
     buzzEnabled: boolean;
@@ -24,6 +24,7 @@ interface PortalStatusLite {
   busyReason?: string;
   percent: number | null;
   cooldownSeconds: number;
+  liveRelaysSupported?: boolean;
 }
 
 interface GrantedEntrance {
@@ -34,6 +35,9 @@ interface GrantedEntrance {
   status: string;
   cooldownSeconds: number;
   requirePasskey: boolean;
+  connType: ConnType;
+  connTypeLabel: string;
+  liveRelaysSupported: boolean;
   relays: Array<{ relay: number; name: string }>;
 }
 
@@ -58,28 +62,37 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       const granted = policy.grantedRelays?.[phone];
       if (policy.grantedRelays && (!granted || !granted.length)) return null;
       const me = await client.request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`).catch(() => null);
-      if (!me || !me.portal.buzzEnabled) return null;
+      if (!me) return null;
+      const capable = (me.gate.capabilities?.liveRelays ?? g.capabilities?.liveRelays) !== false;
+      if (capable && !me.portal.buzzEnabled) return null;
       const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
       const allowedRelays = granted
         ? allRelays.filter((r) => granted.includes(r.relay))
         : me.portal.buzzRelayLabels;
       if (!allowedRelays.length) return null;
-      const st = includeStatus
+      const st = includeStatus && capable
         ? await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null)
         : null;
-      const status = st && !st.available
-        ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
-        : st && st.cooldownSeconds > 0
-          ? `Wait ${st.cooldownSeconds}s`
-          : 'Ready';
+      const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
+      const connType = me.gate.connType ?? g.connType ?? 'dks_cellular';
+      const status = !liveRelaysSupported
+        ? 'Not supported on IM Server Modem'
+        : st && !st.available
+          ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
+          : st && st.cooldownSeconds > 0
+            ? `Wait ${st.cooldownSeconds}s`
+            : 'Ready';
       return {
         phone,
         gateName: me.gate.siteName || g.siteName || phone,
         unitCode: me.unit.directoryCode,
-        available: st ? (st.available && st.cooldownSeconds === 0) : true,
+        available: liveRelaysSupported && (st ? (st.available && st.cooldownSeconds === 0) : true),
         status,
         cooldownSeconds: st?.cooldownSeconds ?? 0,
         requirePasskey: me.portal.requirePasskeyForBuzz,
+        connType,
+        connTypeLabel: CONN_TYPE_LABELS[connType] ?? connType,
+        liveRelaysSupported,
         relays: allowedRelays,
       };
     }));
@@ -105,7 +118,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
   if (canUseEntrances) {
     server.registerTool('list_my_gate_entrances', {
       title: 'List authorized gate entrances',
-      description: 'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability and cooldown status. Never returns keypad entry codes.',
+      description: 'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability, cooldown status, connection type, and whether live relays are supported (false for IM Server Modem). Never returns keypad entry codes.',
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, () => runTool(async () => ({ entrances: await loadGrantedEntrances(true) })));
@@ -147,11 +160,12 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         throw new Error(`Multiple entrances match; please specify gateName and relayName. Matches: ${matched.map((c) => `${c.relay.name} at ${c.gate.gateName}`).join(', ')}`);
       }
       const target = matched[0]!;
+      if (!target.gate.liveRelaysSupported) throw new Error(LIVE_RELAYS_UNSUPPORTED);
       const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(
         'POST',
         `/api/portal/gates/${encodeURIComponent(target.gate.phone)}/buzz`,
         { relay: target.relay.relay, code: target.gate.unitCode },
-      );
+      ).catch(rethrowLiveRelayError);
       return {
         ok: true,
         gateName: target.gate.gateName,

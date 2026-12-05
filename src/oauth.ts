@@ -67,6 +67,8 @@ interface BrowserSessionInfo {
   social: SocialProviderInfo[];
   portalRelays: PortalGateRelays[];
   eligibleResidentPhones?: string[];
+  /** Gates whose connection type has no live relays (IM Server Modem); relay grants for them are dropped. */
+  noLiveRelayPhones?: string[];
   siteName?: string;
   unreachable?: boolean;
 }
@@ -335,30 +337,41 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       const isSocialResident = authClass === 'social_resident';
       let portalRelays: PortalGateRelays[] = [];
       let eligibleResidentPhones: string[] | undefined;
+      let noLiveRelayPhones: string[] = [];
       if (loggedIn) {
         const [meRes, gatesRes] = await Promise.all([
           fetch(`${this.apiBaseUrl}/api/me`, {
             headers,
             signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           }).catch(() => null),
-          isSocialResident
-            ? fetch(`${this.apiBaseUrl}/api/gates`, {
-                headers,
-                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-              }).catch(() => null)
-            : Promise.resolve(null),
+          fetch(`${this.apiBaseUrl}/api/gates`, {
+            headers,
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          }).catch(() => null),
         ]);
         const meData = meRes && meRes.ok
           ? (await meRes.json().catch(() => ({})) as { portalRelays?: PortalGateRelays[] })
           : {};
         if (Array.isArray(meData.portalRelays)) portalRelays = meData.portalRelays;
+        const gatesData = gatesRes && gatesRes.ok
+          ? (await gatesRes.json().catch(() => ({})) as {
+              gates?: Array<{ phoneNumber?: string; role?: string; capabilities?: { liveRelays?: boolean } }>;
+            })
+          : null;
+        const gateList = gatesData && Array.isArray(gatesData.gates) ? gatesData.gates : null;
+        noLiveRelayPhones = (gateList || [])
+          .filter((g) => g && g.capabilities?.liveRelays === false && typeof g.phoneNumber === 'string')
+          .map((g) => g.phoneNumber!.replace(/\D/g, ''));
+        if (noLiveRelayPhones.length) {
+          const unsupported = new Set(noLiveRelayPhones);
+          portalRelays = portalRelays.map((g) => (
+            unsupported.has(String(g.phone || '').replace(/\D/g, '')) ? { ...g, liveRelays: false } : g
+          ));
+        }
         if (isSocialResident) {
-          const gatesData = gatesRes && gatesRes.ok
-            ? (await gatesRes.json().catch(() => ({})) as { gates?: Array<{ phoneNumber?: string; role?: string }> })
-            : null;
-          if (gatesData && Array.isArray(gatesData.gates)) {
+          if (gateList) {
             const allowed = new Set(
-              gatesData.gates
+              gateList
                 .filter((g) => g && g.role === 'resident' && typeof g.phoneNumber === 'string' && g.phoneNumber.trim())
                 .map((g) => g.phoneNumber!.replace(/\D/g, '')),
             );
@@ -395,6 +408,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         social,
         portalRelays,
         eligibleResidentPhones,
+        noLiveRelayPhones,
         siteName,
       };
     } catch {
@@ -570,6 +584,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     const isSocialResident = browserSession.authClass === 'social_resident';
     const allowActivity = body.allow_activity === '1';
     const rawGrantedRelays = this.parseGrantedRelays(body.relay);
+    for (const phone of browserSession.noLiveRelayPhones ?? []) delete rawGrantedRelays[phone];
     let grantedRelays = rawGrantedRelays;
     let requestedScopes: string[];
 

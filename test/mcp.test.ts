@@ -28,8 +28,18 @@ function getToolText(res: unknown): string {
 async function withMockApi(
   policy: McpPolicy,
   fn: (ctx: { mcp: Client; state: MockApiState }) => Promise<void>,
-  opts: { token?: string; portalBuzzEnabled?: boolean } = {},
+  opts: { token?: string; portalBuzzEnabled?: boolean; modemGate?: boolean; directGate?: 'network_tcp' | 'rs232' } = {},
 ) {
+  const modemGate = opts.modemGate ?? false;
+  const directLinkTarget = opts.directGate === 'network_tcp'
+    ? { netHost: '10.0.0.9', netPort: 1040, dksPhone: '5559999' }
+    : { serialDevice: '/dev/ttyUSB0', serialBaud: 19200, dksPhone: '5559999' };
+  const gateConn = modemGate
+    ? { connType: 'im_server_modem', capabilities: { liveRelays: false, fullImageSync: false, incrementalTransactions: true } }
+    : opts.directGate
+      // Link-target fields are included to prove the MCP strips them even if an API reply leaks them.
+      ? { connType: opts.directGate, capabilities: { liveRelays: true, fullImageSync: true, incrementalTransactions: false }, ...directLinkTarget }
+      : {};
   const state: MockApiState = {
     lastAuth: '',
     calls: [],
@@ -77,18 +87,18 @@ async function withMockApi(
 
       if (req.method === 'GET' && req.url === '/api/gates') {
         return send(200, {
-          gates: [{ phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'resident' }],
+          gates: [{ phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'resident', ...gateConn }],
         });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100') {
-        return send(200, { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' });
+        return send(200, { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', ...gateConn });
       }
       if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/me') {
         return send(200, {
-          gate: { phoneNumber: '5550100', siteName: 'Main Gate' },
+          gate: { phoneNumber: '5550100', siteName: 'Main Gate', ...gateConn },
           unit: { directoryCode: '101', name: 'Smith, J' },
           portal: {
-            buzzEnabled: state.portalBuzzEnabled,
+            buzzEnabled: state.portalBuzzEnabled && !modemGate,
             requirePasskeyForBuzz: false,
             buzzRelayLabels: [{ relay: 0, name: 'Main Entry' }],
             allBuzzRelayLabels: [
@@ -99,9 +109,10 @@ async function withMockApi(
         });
       }
       if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/status') {
-        return send(200, { available: true, percent: null, cooldownSeconds: 0 });
+        return send(200, { available: true, percent: null, cooldownSeconds: 0, liveRelaysSupported: !modemGate });
       }
       if (req.method === 'POST' && req.url === '/api/portal/gates/5550100/buzz') {
+        if (modemGate) return send(409, { error: 'Live relay control is not supported for IM Server Modem connections.' });
         return send(200, { ok: true, alreadyOpen: false });
       }
       if (req.method === 'GET' && req.url?.startsWith('/api/portal/gates/5550100/activity')) {
@@ -195,8 +206,14 @@ async function withMockApi(
       if (req.method === 'GET' && req.url === '/api/gates/5550100/prefs') {
         return send(200, { relayLabels: { '0': 'Main Entry' } });
       }
+      if (req.url === '/api/gates/5550100/relays' && modemGate) {
+        return send(409, { error: 'Live relay control is not supported for IM Server Modem connections.' });
+      }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/relays') {
         return send(200, { checkedAt: '2026-11-23T00:00:00Z', relays: [{ relay: 0, code: '0', state: 'Off', name: '' }], timers: [] });
+      }
+      if (req.method === 'POST' && req.url === '/api/gates/5550100/pull') {
+        return send(202, { ok: true, state: 'running' });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/job') {
         return send(200, { state: 'idle', log: [] });
@@ -411,6 +428,134 @@ test('resident-only mode hides staff tools and exposes explicitly granted hidden
       assert.strictEqual(statusCallsAfterOpen, statusCallsAfterList, 'open_my_gate skips unused /status fetch');
     },
     { token: 'dks_resident_token' },
+  );
+});
+
+test('list_gates defaults connType/capabilities for legacy gate replies', async () => {
+  await withMockApi({ allowWorkingCopyWrites: false, allowPhysical: false }, async ({ mcp }) => {
+    const res = await mcp.callTool({ name: 'list_gates', arguments: {} });
+    assert.ok(!res.isError);
+    const json = JSON.parse(getToolText(res)) as { gates: Array<{ connType: string; capabilities: Record<string, boolean> }> };
+    assert.strictEqual(json.gates[0]?.connType, 'dks_cellular');
+    assert.strictEqual((json.gates[0] as { connTypeLabel?: string } | undefined)?.connTypeLabel, 'DKS Cellular');
+    assert.deepStrictEqual(json.gates[0]?.capabilities, { liveRelays: true, fullImageSync: false, incrementalTransactions: false });
+  });
+});
+
+test('IM Server Modem gate: list_gates surfaces connType/capabilities and relay tools refuse without calling /relays', async () => {
+  const unsupported = 'Live relay control is not supported for IM Server Modem connections.';
+  await withMockApi({ allowWorkingCopyWrites: false, allowPhysical: true }, async ({ mcp, state }) => {
+    const listRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
+    const listJson = JSON.parse(getToolText(listRes)) as { gates: Array<{ connType: string; capabilities: Record<string, boolean> }> };
+    assert.strictEqual(listJson.gates[0]?.connType, 'im_server_modem');
+    assert.deepStrictEqual(listJson.gates[0]?.capabilities, { liveRelays: false, fullImageSync: false, incrementalTransactions: true });
+
+    const statusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
+    assert.strictEqual(statusRes.isError, true);
+    assert.strictEqual(getToolText(statusRes), unsupported);
+
+    const pulseRes = await mcp.callTool({ name: 'pulse_gate_relay', arguments: { relay: 0, reason: 'Delivery driver at main gate' } });
+    assert.strictEqual(pulseRes.isError, true);
+    assert.strictEqual(getToolText(pulseRes), unsupported);
+
+    assert.ok(!state.calls.some((c) => c.url.endsWith('/relays')), 'no futile /relays call');
+  }, { modemGate: true });
+});
+
+for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS-232 Direct']] as const) {
+  test(`${label} gate: list_gates labels the direct link, live relays and pulls work, and no link target is exposed`, async () => {
+    await withMockApi({ allowWorkingCopyWrites: true, allowPhysical: true }, async ({ mcp, state }) => {
+      const listRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
+      assert.ok(!listRes.isError);
+      const listText = getToolText(listRes);
+      const listJson = JSON.parse(listText) as {
+        gates: Array<{ connType: string; connTypeLabel: string; capabilities: Record<string, boolean> }>;
+      };
+      assert.strictEqual(listJson.gates[0]?.connType, connType);
+      assert.strictEqual(listJson.gates[0]?.connTypeLabel, label);
+      assert.deepStrictEqual(listJson.gates[0]?.capabilities, { liveRelays: true, fullImageSync: true, incrementalTransactions: false });
+
+      const statusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
+      assert.ok(!statusRes.isError, getToolText(statusRes));
+
+      const pullRes = await mcp.callTool({ name: 'start_gate_pull', arguments: { what: 'residents' } });
+      assert.ok(!pullRes.isError);
+      assert.deepStrictEqual(state.calls.find((c) => c.method === 'POST' && c.url === '/api/gates/5550100/pull')?.body, { what: 'residents' });
+
+      const jobRes = await mcp.callTool({ name: 'get_job_status', arguments: {} });
+      assert.ok(!jobRes.isError);
+
+      const preview = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
+      const { diffHash } = JSON.parse(getToolText(preview)) as { diffHash: string };
+      const sendRes = await mcp.callTool({ name: 'send_to_gate', arguments: { expectedDiffHash: diffHash } });
+      assert.ok(!sendRes.isError);
+
+      const pulseRes = await mcp.callTool({ name: 'pulse_gate_relay', arguments: { relay: 0, reason: 'Delivery driver at main gate' } });
+      assert.ok(!pulseRes.isError);
+      assert.deepStrictEqual(state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'))?.body, { '0': true, holdMinutes: 1 });
+
+      const outputs = [listText, getToolText(statusRes), getToolText(pullRes), getToolText(jobRes), getToolText(sendRes), getToolText(pulseRes)];
+      for (const text of outputs) {
+        for (const leaked of ['netHost', 'netPort', 'serialDevice', 'serialBaud', 'dksPhone', '10.0.0.9', '/dev/ttyUSB0', '5559999']) {
+          assert.ok(!text.includes(leaked), `tool output must not expose ${leaked}`);
+        }
+      }
+      assert.ok(!state.calls.some((c) => c.url.includes('/login')), 'MCP never fetches gate login details');
+    }, { directGate: connType });
+  });
+
+  test(`${label} gate: resident entrances report live relays supported and open_my_gate buzzes`, async () => {
+    await withMockApi(
+      { allowWorkingCopyWrites: false, allowPhysical: false, residentOnly: true, grantedRelays: { '5550100': [0] } },
+      async ({ mcp, state }) => {
+        const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+        assert.ok(!entRes.isError);
+        const entText = getToolText(entRes);
+        const entJson = JSON.parse(entText) as {
+          entrances: Array<{ connType: string; connTypeLabel: string; liveRelaysSupported: boolean; available: boolean }>;
+        };
+        assert.strictEqual(entJson.entrances[0]?.connType, connType);
+        assert.strictEqual(entJson.entrances[0]?.connTypeLabel, label);
+        assert.strictEqual(entJson.entrances[0]?.liveRelaysSupported, true);
+        assert.strictEqual(entJson.entrances[0]?.available, true);
+        for (const leaked of ['netHost', 'serialDevice', 'dksPhone', '10.0.0.9', '/dev/ttyUSB0']) {
+          assert.ok(!entText.includes(leaked), `entrances must not expose ${leaked}`);
+        }
+
+        const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relayName: 'Main Entry' } });
+        assert.ok(!openRes.isError);
+        assert.ok(state.calls.some((c) => c.method === 'POST' && c.url === '/api/portal/gates/5550100/buzz'));
+      },
+      { token: 'dks_resident_test', directGate: connType },
+    );
+  });
+}
+
+test('IM Server Modem gate: list_my_gate_entrances marks entrances unsupported and open_my_gate refuses without buzzing', async () => {
+  await withMockApi(
+    {
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      residentOnly: true,
+      grantedRelays: { '5550100': [0] },
+    },
+    async ({ mcp, state }) => {
+      const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!entRes.isError);
+      const entJson = JSON.parse(getToolText(entRes)) as {
+        entrances: Array<{ connType: string; liveRelaysSupported: boolean; available: boolean; status: string }>;
+      };
+      assert.strictEqual(entJson.entrances[0]?.connType, 'im_server_modem');
+      assert.strictEqual(entJson.entrances[0]?.liveRelaysSupported, false);
+      assert.strictEqual(entJson.entrances[0]?.available, false);
+      assert.strictEqual(entJson.entrances[0]?.status, 'Not supported on IM Server Modem');
+
+      const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relayName: 'Main Entry' } });
+      assert.strictEqual(openRes.isError, true);
+      assert.strictEqual(getToolText(openRes), 'Live relay control is not supported for IM Server Modem connections.');
+      assert.ok(!state.calls.some((c) => c.url.endsWith('/buzz')), 'no futile /buzz call');
+    },
+    { token: 'dks_resident_token', modemGate: true },
   );
 });
 

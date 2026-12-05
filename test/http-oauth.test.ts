@@ -30,7 +30,7 @@ interface MockApiOptions {
   browserHasHiddenStaffGates?: boolean;
   browserIsResidentOnly?: boolean;
   browserPortalRelays?: Array<{ phone: string; siteName: string; relays: Array<{ relay: number; name: string; hidden: boolean }> }>;
-  browserGates?: Array<{ phoneNumber: string; siteName: string; addedAt: string; role: string }>;
+  browserGates?: Array<{ phoneNumber: string; siteName: string; addedAt: string; role: string; capabilities?: { liveRelays: boolean } }>;
   strictSocialMint?: boolean;
   onMintBearer?: (body: Record<string, unknown>) => McpGrantData;
   allowedHosts?: string[];
@@ -2508,6 +2508,59 @@ test('Authenticated social_resident session caps consent & mint-bearer to doorki
     });
     assert.strictEqual(staffScopeOnly.status, 401);
     assert.match(staffScopeOnly.text, /allowed MCP scope/i);
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Consent page shows IM Server Modem gates as unsupported for relays and drops their relay grants on approve', async () => {
+  const api = await createMockApi({
+    browserPortalRelays: [
+      { phone: '5550100', siteName: 'Main Gate', relays: [{ relay: 0, name: 'Entry', hidden: false }] },
+      { phone: '5550200', siteName: 'Modem Gate', relays: [{ relay: 0, name: 'Modem Entry', hidden: false }] },
+    ],
+    browserGates: [
+      { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' },
+      { phoneNumber: '5550200', siteName: 'Modem Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', capabilities: { liveRelays: false } },
+    ],
+  });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const cookie = `${flow.consentCookie}; sid=browser-session`;
+    const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+    assert.match(step2Html, /value="5550100:0"/, 'live-relay gate keeps its checkbox');
+    assert.doesNotMatch(step2Html, /value="5550200:0"/, 'IM Server Modem gate has no relay checkbox');
+    assert.match(step2Html, /Not supported on IM Server Modem/);
+
+    const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: mcpOrigin, Cookie: cookie },
+      body: new URLSearchParams([
+        ['consent_id', flow.consentId],
+        ['use_session', '1'],
+        ['decision', 'approve'],
+        ['relay', '5550100:0'],
+        ['relay', '5550200:0'],
+      ]),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    assert.deepStrictEqual(api.state.lastMintBody?.relays, { '5550100': [0] }, 'tampered modem relay grant is dropped');
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));

@@ -7,6 +7,7 @@ import * as z from 'zod';
 import {
   DoorkingApiClient,
   DoorkingApiError,
+  LIVE_RELAYS_UNSUPPORTED,
   hashSendPreview,
   type SendPreview,
 } from '../client.ts';
@@ -63,6 +64,20 @@ export async function runTool<T>(fn: () => Promise<T>) {
   } catch (err) {
     return errorResult(err);
   }
+}
+
+/** Fails fast when the gate's connection type has no live relays (IM Server Modem). Unknown gate info does not block. */
+export async function assertLiveRelays(client: DoorkingApiClient, phone: string): Promise<void> {
+  const gate = await client.getGate(phone).catch(() => null);
+  if (gate?.capabilities.liveRelays === false) throw new Error(LIVE_RELAYS_UNSUPPORTED);
+}
+
+/** Maps the API's 409 "no live relays" refusal to the plain tool error message; rethrows anything else. */
+export function rethrowLiveRelayError(err: unknown): never {
+  if (err instanceof DoorkingApiError && err.status === 409 && err.message === LIVE_RELAYS_UNSUPPORTED) {
+    throw new Error(LIVE_RELAYS_UNSUPPORTED);
+  }
+  throw err;
 }
 
 export interface PendingDiffResult {

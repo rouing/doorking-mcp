@@ -55,8 +55,8 @@ Available to resident accounts and any user who grants specific gate relays duri
 
 | Tool | Description |
 | --- | --- |
-| `list_gates` | Lists accessible DoorKing gates with metadata and working-copy status |
-| `get_job_status` | Returns active or most recent DKS Cloud job status and progress |
+| `list_gates` | Lists accessible DoorKing gates with metadata, connection type (`connType` / `connTypeLabel` across all 6 types: `DKS Cellular`, `DKS Data over IP`, `DKS VoIP Voice + Data`, `IM Server Modem`, `Network (TCP)`, and `RS-232 Direct`), capabilities (`liveRelays`, `fullImageSync`, `incrementalTransactions`), and working-copy status |
+| `get_job_status` | Returns active or most recent gate connection job (DKS Cloud or direct Network (TCP) / RS-232 link) status and progress |
 | `search_directory` | Searches resident/vendor directory entries (PII masked by default) |
 | `get_resident_details` | Fetches full details for a single directory entry |
 | `generate_safe_entry_code` | Generates a non-colliding keypad entry code that passes complexity rules |
@@ -79,7 +79,7 @@ Available to resident accounts and any user who grants specific gate relays duri
 | `delete_directory_entry` | Removes a directory entry from the local working copy |
 | `update_board_setting_draft` | Updates controller board settings in the local working copy |
 | `discard_working_copy_changes` | Resets unsent working-copy edits back to the latest pull snapshot |
-| `start_gate_pull` | Starts a read-only DKS Cloud pull of residents or transactions |
+| `start_gate_pull` | Starts a read-only pull of residents or transactions over the gate's configured connection |
 | `review_portal_request` | Approves or rejects a resident portal request *(requires user session token)* |
 
 ### Staff Physical Hardware Actions (`DOORKING_ALLOW_PHYSICAL=true` + `doorking:physical`)
