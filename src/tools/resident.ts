@@ -77,11 +77,13 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       const connType = me.gate.connType ?? g.connType ?? 'dks_cellular';
       const status = !liveRelaysSupported
         ? (connType === 'local_serial' ? 'Not supported on Local RS-232 (Web Serial)' : 'Not supported on IM Server Modem')
-        : st && !st.available
-          ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
-          : st && st.cooldownSeconds > 0
-            ? `Wait ${st.cooldownSeconds}s`
-            : 'Ready';
+        : st && st.busyReason === 'offline'
+          ? 'Offline'
+          : st && !st.available
+            ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
+            : st && st.cooldownSeconds > 0
+              ? `Wait ${st.cooldownSeconds}s`
+              : 'Ready';
       return {
         phone,
         gateName: me.gate.siteName || g.siteName || phone,
@@ -91,7 +93,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         cooldownSeconds: st?.cooldownSeconds ?? 0,
         requirePasskey: me.portal.requirePasskeyForBuzz,
         connType,
-        connTypeLabel: CONN_TYPE_LABELS[connType] ?? connType,
+        connTypeLabel: (CONN_TYPE_LABELS as Record<string, string>)[connType] ?? connType,
         liveRelaysSupported,
         relays: allowedRelays,
       };

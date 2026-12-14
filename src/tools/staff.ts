@@ -7,7 +7,9 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
 import {
   DoorkingApiClient,
+  DoorkingApiError,
   hashSendPreview,
+  type BridgeGateReply,
   type DataReply,
   type HistoryEvent,
   type Job,
@@ -36,7 +38,7 @@ import {
 function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient, policy: McpPolicy): void {
   server.registerTool('list_gates', {
     title: 'List accessible gates',
-    description: 'Lists DoorKing gates accessible with the configured credential, including role, site name, connection type (connType, with display label connTypeLabel: DKS Cloud types, IM Server Modem, Network (TCP), RS-232 Direct, or Local RS-232 (Web Serial)), and capabilities (liveRelays, fullImageSync, incrementalTransactions, serverInitiated).',
+    description: 'Lists DoorKing gates accessible with the configured credential, including role, site name, connection type (connType, with display label connTypeLabel: DKS Cloud types, IM Server Modem, Network (TCP), RS-232 Direct, Serial Bridge, or Local RS-232 (Web Serial)), and capabilities (liveRelays, fullImageSync, incrementalTransactions, serverInitiated).',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, () => runTool(async () => ({
     gates: await client.listGates(),
@@ -48,7 +50,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('get_job_status', {
     title: 'Get gate connection job status',
-    description: 'Returns the current or latest gate connection job (pull or send over DKS Cloud or a direct Network (TCP) / RS-232 link), state, timestamps, and log tail.',
+    description: 'Returns the current or latest gate connection job (pull or send over DKS Cloud, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, and log tail.',
     inputSchema: { phone: phoneField },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, ({ phone }) => runTool(async () => {
@@ -407,6 +409,47 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       checkedAt: data.checkedAt,
       relays: (data.relays || []).map((r) => ({ ...r, name: r.name || labels[String(r.relay)] || '' })),
       timers: data.timers || [],
+    };
+  }));
+
+  server.registerTool('get_bridge_status', {
+    title: 'Get gate bridge device status',
+    description: "Reads the gate's bridge device status (Serial Bridge gates only). Radio settings, network settings, restart, local provisioning and firmware updates are done in the web or native apps.",
+    inputSchema: { phone: phoneField },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  }, ({ phone }) => runTool(async () => {
+    const p = await client.resolveGate(phone);
+    const data = await client.request<BridgeGateReply>('GET', client.gatePath(p, '/bridge')).catch((err: unknown) => {
+      if (err instanceof DoorkingApiError && err.status === 403) {
+        throw new Error('Not available to this AI client');
+      }
+      throw err;
+    });
+    const b = data.bridge;
+    if (!b) {
+      return {
+        phone: p,
+        bridge: null,
+        ...(data.serialBaudWarning ? { serialBaudWarning: data.serialBaudWarning } : {}),
+      };
+    }
+    const features = Array.isArray(b.features) ? b.features : [];
+    const hasWifi = features.includes('wifi');
+    return {
+      phone: p,
+      deviceId: b.id,
+      name: b.name,
+      online: b.online,
+      serialReady: b.serialReady,
+      boardVariant: b.boardVariant,
+      chipRev: b.chipRev,
+      keySource: b.keySource,
+      radio: b.radio,
+      firmware: b.firmware,
+      serialBaud: b.serialBaud,
+      serialBaudWarning: data.serialBaudWarning ?? null,
+      features,
+      ...(hasWifi ? { wifiRssi: b.wifiRssi ?? null } : {}),
     };
   }));
 

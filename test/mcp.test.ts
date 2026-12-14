@@ -42,7 +42,10 @@ async function withMockApi(
     portalBuzzEnabled?: boolean;
     modemGate?: boolean;
     localSerialGate?: boolean;
-    directGate?: 'network_tcp' | 'rs232';
+    directGate?: 'network_tcp' | 'rs232' | 'serial_bridge';
+    portalStatus?: { available: boolean; busyReason?: string; percent: number | null; cooldownSeconds: number };
+    bridgeReply?: { status: number; body: unknown };
+    jobReply?: Record<string, unknown>;
   } = {},
 ) {
   const modemGate = opts.modemGate ?? false;
@@ -50,7 +53,9 @@ async function withMockApi(
   const noLiveRelays = modemGate || localSerialGate;
   const directLinkTarget = opts.directGate === 'network_tcp'
     ? { netHost: '10.0.0.9', netPort: 1040, dksPhone: '5559999' }
-    : { serialDevice: '/dev/ttyUSB0', serialBaud: 19200, dksPhone: '5559999' };
+    : opts.directGate === 'serial_bridge'
+      ? { bridgeDevice: '0123456789abcdef', dksPhone: '5559999' }
+      : { serialDevice: '/dev/ttyUSB0', serialBaud: 19200, dksPhone: '5559999' };
   const gateConn = localSerialGate
     ? {
       connType: 'local_serial',
@@ -132,7 +137,8 @@ async function withMockApi(
         });
       }
       if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/status') {
-        return send(200, { available: true, percent: null, cooldownSeconds: 0, liveRelaysSupported: !noLiveRelays });
+        const st = opts.portalStatus ?? { available: true, percent: null, cooldownSeconds: 0 };
+        return send(200, { ...st, liveRelaysSupported: !noLiveRelays });
       }
       if (req.method === 'POST' && req.url === '/api/portal/gates/5550100/buzz') {
         if (localSerialGate) return send(409, { error: LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED });
@@ -243,7 +249,11 @@ async function withMockApi(
         return send(202, { ok: true, state: 'running' });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/job') {
-        return send(200, { state: 'idle', log: [] });
+        return send(200, opts.jobReply ?? { state: 'idle', log: [] });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/bridge') {
+        if (opts.bridgeReply) return send(opts.bridgeReply.status, opts.bridgeReply.body);
+        return send(200, { bridge: null });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
         if (!state.preview.changes?.length) return send(409, { error: 'The working copy has no changes to send.' });
@@ -499,7 +509,7 @@ test('IM Server Modem gate: list_gates surfaces connType/capabilities and relay 
   }, { modemGate: true });
 });
 
-for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS-232 Direct']] as const) {
+for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS-232 Direct'], ['serial_bridge', 'Serial Bridge']] as const) {
   test(`${label} gate: list_gates labels the direct link, live relays and pulls work, and no link target is exposed`, async () => {
     await withMockApi({ allowWorkingCopyWrites: true, allowPhysical: true }, async ({ mcp, state }) => {
       const listRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
@@ -538,7 +548,7 @@ for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS
 
       const outputs = [listText, getToolText(statusRes), getToolText(pullRes), getToolText(jobRes), getToolText(sendRes), getToolText(pulseRes)];
       for (const text of outputs) {
-        for (const leaked of ['netHost', 'netPort', 'serialDevice', 'serialBaud', 'dksPhone', '10.0.0.9', '/dev/ttyUSB0', '5559999']) {
+        for (const leaked of ['netHost', 'netPort', 'serialDevice', 'serialBaud', 'dksPhone', 'bridgeDevice', '10.0.0.9', '/dev/ttyUSB0', '5559999', '0123456789abcdef']) {
           assert.ok(!text.includes(leaked), `tool output must not expose ${leaked}`);
         }
       }
@@ -560,7 +570,7 @@ for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS
         assert.strictEqual(entJson.entrances[0]?.connTypeLabel, label);
         assert.strictEqual(entJson.entrances[0]?.liveRelaysSupported, true);
         assert.strictEqual(entJson.entrances[0]?.available, true);
-        for (const leaked of ['netHost', 'serialDevice', 'dksPhone', '10.0.0.9', '/dev/ttyUSB0']) {
+        for (const leaked of ['netHost', 'serialDevice', 'dksPhone', 'bridgeDevice', '10.0.0.9', '/dev/ttyUSB0', '0123456789abcdef']) {
           assert.ok(!entText.includes(leaked), `entrances must not expose ${leaked}`);
         }
 
@@ -848,5 +858,159 @@ test('Local RS-232 (Web Serial) gate: resident entrances report unsupported and 
       assert.ok(!state.calls.some((c) => c.url.endsWith('/buzz')), 'no futile /buzz call');
     },
     { localSerialGate: true },
+  );
+});
+
+test('normalizeGateInfo keeps unknown connType as sent and strips bridgeDevice', () => {
+  const unknown = normalizeGateInfo({
+    phoneNumber: '5550100',
+    connType: 'future_bus',
+    bridgeDevice: '0123456789abcdef',
+  } as Parameters<typeof normalizeGateInfo>[0]);
+  assert.strictEqual(unknown.connType, 'future_bus');
+  assert.strictEqual(unknown.connTypeLabel, 'future_bus');
+  assert.strictEqual('bridgeDevice' in unknown, false);
+  assert.deepStrictEqual(unknown.capabilities, {
+    liveRelays: true,
+    fullImageSync: false,
+    incrementalTransactions: false,
+    serverInitiated: true,
+  });
+});
+
+test('resident list_my_gate_entrances reports Offline when busyReason === offline', async () => {
+  await withMockApi(
+    {
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      residentOnly: true,
+      grantedRelays: { '5550100': [0] },
+    },
+    async ({ mcp }) => {
+      const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!entRes.isError);
+      const entJson = JSON.parse(getToolText(entRes)) as {
+        entrances: Array<{ available: boolean; status: string }>;
+      };
+      assert.strictEqual(entJson.entrances[0]?.available, false);
+      assert.strictEqual(entJson.entrances[0]?.status, 'Offline');
+    },
+    {
+      directGate: 'serial_bridge',
+      portalStatus: { available: false, busyReason: 'offline', percent: null, cooldownSeconds: 0 },
+    },
+  );
+});
+
+test('get_job_status passes linkOffline through', async () => {
+  await withMockApi(
+    { allowWorkingCopyWrites: false, allowPhysical: false },
+    async ({ mcp }) => {
+      const jobRes = await mcp.callTool({ name: 'get_job_status', arguments: {} });
+      assert.ok(!jobRes.isError);
+      const jobJson = JSON.parse(getToolText(jobRes)) as { state: string; linkOffline?: boolean };
+      assert.strictEqual(jobJson.state, 'error');
+      assert.strictEqual(jobJson.linkOffline, true);
+    },
+    {
+      directGate: 'serial_bridge',
+      jobReply: { state: 'error', linkOffline: true, log: ['Bridge offline'] },
+    },
+  );
+});
+
+test('get_bridge_status returns p4-eth without wifiRssi, p4-wifi6 with wifiRssi, and maps 403', async () => {
+  await withMockApi(
+    { allowWorkingCopyWrites: false, allowPhysical: false },
+    async ({ mcp }) => {
+      const res = await mcp.callTool({ name: 'get_bridge_status', arguments: {} });
+      assert.ok(!res.isError, getToolText(res));
+      const json = JSON.parse(getToolText(res)) as Record<string, unknown>;
+      assert.strictEqual(json.online, true);
+      assert.strictEqual(json.serialReady, true);
+      assert.strictEqual(json.boardVariant, 'p4-eth');
+      assert.strictEqual(json.chipRev, '3.1');
+      assert.strictEqual(json.keySource, 'ecdsa_efuse');
+      assert.strictEqual(json.firmware, '1.7.0');
+      assert.strictEqual(json.serialBaud, 19200);
+      assert.strictEqual(json.serialBaudWarning, null);
+      assert.deepStrictEqual(json.radio, { state: 'ok' });
+      assert.deepStrictEqual(json.features, ['hw_ecdsa', 'admin', 'ota']);
+      assert.strictEqual('wifiRssi' in json, false);
+    },
+    {
+      directGate: 'serial_bridge',
+      bridgeReply: {
+        status: 200,
+        body: {
+          bridge: {
+            id: '0123456789abcdef',
+            name: 'Main Bridge',
+            online: true,
+            serialReady: true,
+            boardVariant: 'p4-eth',
+            chipRev: '3.1',
+            keySource: 'ecdsa_efuse',
+            firmware: '1.7.0',
+            link: 'ethernet',
+            wifiRssi: null,
+            serialBaud: 19200,
+            radio: { state: 'ok' },
+            features: ['hw_ecdsa', 'admin', 'ota'],
+          },
+        },
+      },
+    },
+  );
+
+  await withMockApi(
+    { allowWorkingCopyWrites: false, allowPhysical: false },
+    async ({ mcp }) => {
+      const res = await mcp.callTool({ name: 'get_bridge_status', arguments: {} });
+      assert.ok(!res.isError, getToolText(res));
+      const json = JSON.parse(getToolText(res)) as Record<string, unknown>;
+      assert.strictEqual(json.boardVariant, 'p4-wifi6');
+      assert.strictEqual(json.keySource, 'nvs_sw');
+      assert.strictEqual(json.wifiRssi, -58);
+      assert.strictEqual(json.serialBaudWarning, 'Check baud');
+      assert.deepStrictEqual(json.features, ['wifi', 'ble', 'admin']);
+    },
+    {
+      directGate: 'serial_bridge',
+      bridgeReply: {
+        status: 200,
+        body: {
+          bridge: {
+            id: 'fedcba9876543210',
+            name: 'North Bridge',
+            online: true,
+            serialReady: true,
+            boardVariant: 'p4-wifi6',
+            chipRev: '3.0',
+            keySource: 'nvs_sw',
+            firmware: '1.7.0',
+            link: 'wifi',
+            wifiRssi: -58,
+            serialBaud: 19200,
+            radio: { state: 'ok' },
+            features: ['wifi', 'ble', 'admin'],
+          },
+          serialBaudWarning: 'Check baud',
+        },
+      },
+    },
+  );
+
+  await withMockApi(
+    { allowWorkingCopyWrites: false, allowPhysical: false },
+    async ({ mcp }) => {
+      const res = await mcp.callTool({ name: 'get_bridge_status', arguments: {} });
+      assert.strictEqual(res.isError, true);
+      assert.strictEqual(getToolText(res), 'Not available to this AI client');
+    },
+    {
+      directGate: 'serial_bridge',
+      bridgeReply: { status: 403, body: { error: 'Forbidden' } },
+    },
   );
 });

@@ -8,14 +8,17 @@ import crypto from 'node:crypto';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
-export type ConnType =
+export type KnownConnType =
   | 'dks_cellular'
   | 'dks_data_ip'
   | 'dks_voip'
   | 'im_server_modem'
   | 'network_tcp'
   | 'rs232'
+  | 'serial_bridge'
   | 'local_serial';
+
+export type ConnType = KnownConnType | (string & {});
 
 export interface GateCapabilities {
   liveRelays: boolean;
@@ -25,29 +28,31 @@ export interface GateCapabilities {
 }
 
 /** Mirrors `api/src/gate-pull.ts` connection metadata; used when an older API omits `capabilities`. */
-export const CONN_TYPE_CAPABILITIES: Record<ConnType, GateCapabilities> = {
+export const CONN_TYPE_CAPABILITIES: Record<KnownConnType, GateCapabilities> = {
   dks_cellular: { liveRelays: true, fullImageSync: false, incrementalTransactions: false, serverInitiated: true },
   dks_data_ip: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
   dks_voip: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
   im_server_modem: { liveRelays: false, fullImageSync: false, incrementalTransactions: true, serverInitiated: true },
   network_tcp: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
   rs232: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
+  serial_bridge: { liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true },
   local_serial: { liveRelays: false, fullImageSync: true, incrementalTransactions: false, serverInitiated: false },
 };
 
 /** Display labels, mirroring `api/src/gate-pull.ts`. */
-export const CONN_TYPE_LABELS: Record<ConnType, string> = {
+export const CONN_TYPE_LABELS: Record<KnownConnType, string> = {
   dks_cellular: 'DKS Cellular',
   dks_data_ip: 'DKS Data over IP',
   dks_voip: 'DKS VoIP Voice + Data',
   im_server_modem: 'IM Server Modem',
   network_tcp: 'Network (TCP)',
   rs232: 'RS-232 Direct',
+  serial_bridge: 'Serial Bridge',
   local_serial: 'Local RS-232 (Web Serial)',
 };
 
 /** Admin-only link details that must never reach an MCP client, even if an API reply includes them. */
-const LINK_TARGET_FIELDS = ['netHost', 'netPort', 'serialDevice', 'serialBaud', 'dksPhone'] as const;
+const LINK_TARGET_FIELDS = ['netHost', 'netPort', 'serialDevice', 'serialBaud', 'dksPhone', 'bridgeDevice'] as const;
 
 export const LIVE_RELAYS_UNSUPPORTED = 'Live relay control is not supported for IM Server Modem connections.';
 
@@ -72,16 +77,17 @@ export interface GateInfo {
 
 export type NormalizedGateInfo = GateInfo & { connType: ConnType; connTypeLabel: string; capabilities: GateCapabilities };
 
-/** Fills `connType` (default `dks_cellular`), `connTypeLabel`, and `capabilities`, and drops direct-link target fields. */
+/** Fills `connType` (default `dks_cellular`), `connTypeLabel`, and `capabilities` (preserving unknown `connType` names), and drops direct-link target fields. */
 export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
-  const connType: ConnType = gate.connType && gate.connType in CONN_TYPE_CAPABILITIES ? gate.connType : 'dks_cellular';
+  const rawType = typeof gate.connType === 'string' && gate.connType.trim() ? gate.connType : 'dks_cellular';
+  const knownType = Object.hasOwn(CONN_TYPE_CAPABILITIES, rawType) ? (rawType as KnownConnType) : null;
   const safe: Record<string, unknown> = { ...gate };
   for (const field of LINK_TARGET_FIELDS) delete safe[field];
-  const defaults = CONN_TYPE_CAPABILITIES[connType];
+  const defaults = knownType ? CONN_TYPE_CAPABILITIES[knownType] : CONN_TYPE_CAPABILITIES.dks_cellular;
   return {
     ...(safe as GateInfo),
-    connType,
-    connTypeLabel: CONN_TYPE_LABELS[connType],
+    connType: rawType,
+    connTypeLabel: knownType ? CONN_TYPE_LABELS[knownType] : rawType,
     capabilities: gate.capabilities
       ? {
         liveRelays: gate.capabilities.liveRelays ?? defaults.liveRelays,
@@ -185,6 +191,41 @@ export interface Job {
   log: string[];
   error?: string;
   busyElsewhere?: boolean;
+  linkOffline?: true;
+}
+
+export interface BridgeDeviceInfo {
+  id: string;
+  displayId?: string;
+  name: string;
+  state?: string;
+  online: boolean;
+  serialReady: boolean | null;
+  boardVariant: 'p4-eth' | 'p4-wifi6' | (string & {}) | null;
+  chipRev: string | null;
+  keySource: 'ecdsa_efuse' | 'nvs_sw' | (string & {}) | null;
+  connectedSince?: string | null;
+  lastSeenAt?: string | null;
+  firmware: string | null;
+  link?: 'ethernet' | 'wifi' | (string & {}) | null;
+  wifiRssi?: number | null;
+  uptimeS?: number | null;
+  serialBaud: number | null;
+  counters?: { rxBytes: number; txBytes: number; dropped: number } | null;
+  registeredBy?: string;
+  registeredAt?: string;
+  gatePhone?: string;
+  active?: boolean;
+  revokedAt?: string | null;
+  radio: Record<string, unknown> | null;
+  features: string[] | null;
+  adminInFlight?: string | null;
+  stickUpdate?: Record<string, unknown> | null;
+}
+
+export interface BridgeGateReply {
+  bridge: BridgeDeviceInfo | null;
+  serialBaudWarning?: string;
 }
 
 export interface Relay {
