@@ -10,11 +10,36 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  publish:
+  typecheck:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  publish:
+    needs: [typecheck, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -25,8 +50,6 @@ jobs:
           scope: '@rouing'
 
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
 
       - name: Publish to GitHub Packages
         run: npm publish
