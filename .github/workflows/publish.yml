@@ -1,8 +1,6 @@
 name: Publish @rouing/doorking-mcp to GitHub Packages
 
 on:
-  release:
-    types: [published]
   push:
     tags:
       - 'v*'
@@ -10,6 +8,11 @@ on:
 
 permissions:
   contents: read
+
+# Publishing is never cancelled mid-run; a second run for the same ref waits its turn.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   typecheck:
