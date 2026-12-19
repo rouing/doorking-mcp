@@ -30,7 +30,15 @@ interface MockApiOptions {
   browserHasHiddenStaffGates?: boolean;
   browserIsResidentOnly?: boolean;
   browserPortalRelays?: Array<{ phone: string; siteName: string; relays: Array<{ relay: number; name: string; hidden: boolean }> }>;
-  browserGates?: Array<{ phoneNumber: string; siteName: string; addedAt: string; role: string; capabilities?: { liveRelays: boolean } }>;
+  browserGates?: Array<{
+    phoneNumber: string;
+    siteName: string;
+    addedAt: string;
+    role: string;
+    connType?: string;
+    systemFamily?: 'series30' | 'series1812';
+    capabilities?: { systemFamily?: 'series30' | 'series1812'; liveRelays?: boolean; maxRelays?: number };
+  }>;
   strictSocialMint?: boolean;
   onMintBearer?: (body: Record<string, unknown>) => McpGrantData;
   allowedHosts?: string[];
@@ -2561,6 +2569,170 @@ test('Consent page shows IM Server Modem gates as unsupported for relays and dro
     });
     assert.strictEqual(approveRes.status, 302);
     assert.deepStrictEqual(api.state.lastMintBody?.relays, { '5550100': [0] }, 'tampered modem relay grant is dropped');
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Consent page shows 1812 badge with 8-relay picker and clamps submitted relays per gate', async () => {
+  const relays1812 = Array.from({ length: 10 }, (_, relay) => ({ relay, name: `R${relay}`, hidden: false }));
+  const api = await createMockApi({
+    browserPortalRelays: [
+      { phone: '5550100', siteName: 'Series-30 Gate', relays: [{ relay: 0, name: 'Main', hidden: false }, { relay: 18, name: 'Relay 18', hidden: false }] },
+      { phone: '5551812', siteName: '1812 Entry', relays: relays1812 },
+    ],
+    browserGates: [
+      { phoneNumber: '5550100', siteName: 'Series-30 Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', systemFamily: 'series30', capabilities: { liveRelays: true, maxRelays: 19 } },
+      { phoneNumber: '5551812', siteName: '1812 Entry', addedAt: '2026-11-01T00:00:00Z', role: 'admin', systemFamily: 'series1812', capabilities: { liveRelays: true, maxRelays: 8 } },
+    ],
+  });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const cookie = `${flow.consentCookie}; sid=browser-session`;
+    const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+
+    assert.match(step2Html, /<span class="badge">1812<\/span>/, 'renders 1812 badge');
+    assert.match(step2Html, /\(8 relays\)/, 'renders 1812 relay count');
+    for (let r = 0; r < 8; r++) {
+      assert.match(step2Html, new RegExp(`value="5551812:${r}"`), `shows 1812 relay ${r}`);
+    }
+    assert.doesNotMatch(step2Html, /value="5551812:8"/, 'hides 1812 relay 8');
+    assert.doesNotMatch(step2Html, /value="5551812:9"/, 'hides 1812 relay 9');
+    assert.match(step2Html, /value="5550100:18"/, 'Series-30 still shows relay 18');
+
+    const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: mcpOrigin, Cookie: cookie },
+      body: new URLSearchParams([
+        ['consent_id', flow.consentId],
+        ['use_session', '1'],
+        ['decision', 'approve'],
+        ['relay', '5551812:0'],
+        ['relay', '5551812:7'],
+        ['relay', '5551812:8'],
+        ['relay', '5551812:9'],
+        ['relay', '5550100:18'],
+        ['relay', '5550100:19'],
+      ]),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    assert.deepStrictEqual(
+      api.state.lastMintBody?.relays,
+      { '5550100': [18], '5551812': [0, 7] },
+      'clamps 1812 relay grants to 0..7 while preserving Series-30 up to 18',
+    );
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Single 1812 gate consent page still renders 1812 badge and allows live relay grant', async () => {
+  const api = await createMockApi({
+    browserPortalRelays: [
+      { phone: '5551813', siteName: 'Solo 1812', relays: [{ relay: 0, name: 'Gate', hidden: false }, { relay: 7, name: 'Aux 7', hidden: false }, { relay: 8, name: 'Invalid 8', hidden: false }] },
+    ],
+    browserGates: [
+      { phoneNumber: '5551813', siteName: 'Solo 1812', addedAt: '2026-11-01T00:00:00Z', role: 'admin', systemFamily: 'series1812', capabilities: { liveRelays: true, maxRelays: 8 } },
+    ],
+  });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const cookie = `${flow.consentCookie}; sid=browser-session`;
+    const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+
+    assert.match(step2Html, /Solo 1812 <span class="badge">1812<\/span>/, 'renders header with 1812 badge even for a single gate');
+    assert.match(step2Html, /\(8 relays\)/, 'renders relay count for single 1812 gate');
+    assert.match(step2Html, /value="5551813:7"/, 'shows relay 7');
+    assert.doesNotMatch(step2Html, /value="5551813:8"/, 'hides relay 8');
+
+    const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: mcpOrigin, Cookie: cookie },
+      body: new URLSearchParams([
+        ['consent_id', flow.consentId],
+        ['use_session', '1'],
+        ['decision', 'approve'],
+        ['relay', '5551813:7'],
+        ['relay', '5551813:8'],
+      ]),
+    });
+    assert.strictEqual(approveRes.status, 302);
+    assert.deepStrictEqual(api.state.lastMintBody?.relays, { '5551813': [7] });
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Consent page renders accurate unavailable-relay reason per connType and reads capabilities.systemFamily', async () => {
+  const api = await createMockApi({
+    browserPortalRelays: [
+      { phone: '5550201', siteName: 'Modem Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      { phone: '5550202', siteName: 'Serial Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      { phone: '5550203', siteName: '1812 Direct', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+    ],
+    browserGates: [
+      { phoneNumber: '5550201', siteName: 'Modem Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', connType: 'im_server_modem', capabilities: { liveRelays: false } },
+      { phoneNumber: '5550202', siteName: 'Serial Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', connType: 'local_serial', capabilities: { liveRelays: false } },
+      // systemFamily intentionally only under capabilities to verify oauth.ts reads both places.
+      { phoneNumber: '5550203', siteName: '1812 Direct', addedAt: '2026-11-01T00:00:00Z', role: 'admin', connType: 'rs232', capabilities: { systemFamily: 'series1812', liveRelays: false, maxRelays: 8 } },
+    ],
+  });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const cookie = `${flow.consentCookie}; sid=browser-session`;
+    const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+
+    assert.match(step2Html, /Not supported on IM Server Modem/);
+    assert.match(step2Html, /Not supported on Local RS-232 \(Web Serial\)/);
+    assert.match(step2Html, /1812 Direct <span class="badge">1812<\/span>/);
+    assert.match(step2Html, /Not supported on RS-232 Direct \(1812\)/);
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));

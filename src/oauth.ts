@@ -20,6 +20,7 @@ import {
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
+import type { GateInfo } from './client.ts';
 import { renderConsentErrorPage, renderConsentPage, type PortalGateRelays, type SocialProviderInfo } from './consent-html.ts';
 import { logError } from './logger.ts';
 
@@ -69,6 +70,7 @@ interface BrowserSessionInfo {
   eligibleResidentPhones?: string[];
   /** Gates whose connection type has no live relays (IM Server Modem); relay grants for them are dropped. */
   noLiveRelayPhones?: string[];
+  maxRelaysByPhone?: Record<string, number>;
   siteName?: string;
   unreachable?: boolean;
 }
@@ -76,6 +78,8 @@ interface BrowserSessionInfo {
 const MAX_CLIENTS = 200;
 const MAX_PENDING = 500;
 const MAX_CODES = 500;
+const DEFAULT_MAX_RELAYS = 19;
+const SERIES1812_MAX_RELAYS = 8;
 const CONSENT_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 5 * 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
@@ -338,6 +342,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       let portalRelays: PortalGateRelays[] = [];
       let eligibleResidentPhones: string[] | undefined;
       let noLiveRelayPhones: string[] = [];
+      const maxRelaysByPhone: Record<string, number> = {};
       if (loggedIn) {
         const [meRes, gatesRes] = await Promise.all([
           fetch(`${this.apiBaseUrl}/api/me`, {
@@ -354,20 +359,50 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           : {};
         if (Array.isArray(meData.portalRelays)) portalRelays = meData.portalRelays;
         const gatesData = gatesRes && gatesRes.ok
-          ? (await gatesRes.json().catch(() => ({})) as {
-              gates?: Array<{ phoneNumber?: string; role?: string; capabilities?: { liveRelays?: boolean } }>;
-            })
+          ? (await gatesRes.json().catch(() => ({})) as { gates?: GateInfo[] })
           : null;
         const gateList = gatesData && Array.isArray(gatesData.gates) ? gatesData.gates : null;
-        noLiveRelayPhones = (gateList || [])
-          .filter((g) => g && g.capabilities?.liveRelays === false && typeof g.phoneNumber === 'string')
-          .map((g) => g.phoneNumber!.replace(/\D/g, ''));
-        if (noLiveRelayPhones.length) {
-          const unsupported = new Set(noLiveRelayPhones);
-          portalRelays = portalRelays.map((g) => (
-            unsupported.has(String(g.phone || '').replace(/\D/g, '')) ? { ...g, liveRelays: false } : g
-          ));
+        const familyByPhone: Record<string, 'series30' | 'series1812'> = {};
+        const connTypeByPhone: Record<string, GateInfo['connType']> = {};
+        const unsupported = new Set<string>();
+        for (const g of gateList || []) {
+          if (!g || typeof g.phoneNumber !== 'string') continue;
+          const phoneKey = g.phoneNumber.replace(/\D/g, '');
+          if (!phoneKey) continue;
+          if (g.capabilities?.liveRelays === false) unsupported.add(phoneKey);
+          const family: 'series30' | 'series1812' =
+            g.systemFamily === 'series1812' || g.capabilities?.systemFamily === 'series1812'
+              ? 'series1812'
+              : 'series30';
+          familyByPhone[phoneKey] = family;
+          if (g.connType) connTypeByPhone[phoneKey] = g.connType;
+          const rawMax = g.capabilities?.maxRelays;
+          maxRelaysByPhone[phoneKey] = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0
+            ? Math.floor(rawMax)
+            : (family === 'series1812' ? SERIES1812_MAX_RELAYS : DEFAULT_MAX_RELAYS);
         }
+        noLiveRelayPhones = [...unsupported];
+        portalRelays = portalRelays.map((g) => {
+          const phoneKey = String(g.phone || '').replace(/\D/g, '');
+          const family = familyByPhone[phoneKey] ?? (g.systemFamily === 'series1812' ? 'series1812' : 'series30');
+          const connType = connTypeByPhone[phoneKey] ?? g.connType;
+          const maxRelays = maxRelaysByPhone[phoneKey]
+            ?? (typeof g.maxRelays === 'number' && Number.isFinite(g.maxRelays) && g.maxRelays > 0
+              ? Math.floor(g.maxRelays)
+              : (family === 'series1812' ? SERIES1812_MAX_RELAYS : DEFAULT_MAX_RELAYS));
+          if (phoneKey && !(phoneKey in maxRelaysByPhone)) maxRelaysByPhone[phoneKey] = maxRelays;
+          const relays = Array.isArray(g.relays)
+            ? g.relays.filter((r) => r.relay >= 0 && r.relay < maxRelays)
+            : [];
+          return {
+            ...g,
+            relays,
+            systemFamily: family,
+            maxRelays,
+            ...(connType ? { connType } : {}),
+            ...(unsupported.has(phoneKey) ? { liveRelays: false } : {}),
+          };
+        });
         if (isSocialResident) {
           if (gateList) {
             const allowed = new Set(
@@ -409,6 +444,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         portalRelays,
         eligibleResidentPhones,
         noLiveRelayPhones,
+        maxRelaysByPhone,
         siteName,
       };
     } catch {
@@ -476,7 +512,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     );
   }
 
-  private parseGrantedRelays(raw: unknown): Record<string, number[]> {
+  private parseGrantedRelays(raw: unknown, maxRelaysByPhone?: Record<string, number>): Record<string, number[]> {
     const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
     const out: Record<string, number[]> = {};
     for (const item of items) {
@@ -484,7 +520,8 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (!m || !m[1] || !m[2]) continue;
       const phone = m[1];
       const relay = Number(m[2]);
-      if (relay < 0 || relay > 18) continue;
+      const maxRelays = maxRelaysByPhone?.[phone] ?? DEFAULT_MAX_RELAYS;
+      if (relay < 0 || relay >= maxRelays) continue;
       out[phone] = [...new Set([...(out[phone] || []), relay])].sort((a, b) => a - b);
     }
     return out;
@@ -583,7 +620,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
     const isSocialResident = browserSession.authClass === 'social_resident';
     const allowActivity = body.allow_activity === '1';
-    const rawGrantedRelays = this.parseGrantedRelays(body.relay);
+    const rawGrantedRelays = this.parseGrantedRelays(body.relay, browserSession.maxRelaysByPhone);
     for (const phone of browserSession.noLiveRelayPhones ?? []) delete rawGrantedRelays[phone];
     let grantedRelays = rawGrantedRelays;
     let requestedScopes: string[];

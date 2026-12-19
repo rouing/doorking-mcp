@@ -18,7 +18,7 @@ export function maskPhone(areaCode: string | undefined | null, phone: string | u
 }
 
 function baseResidentFields(row: ResidentRow): Record<string, unknown> {
-  return {
+  const out: Record<string, unknown> = {
     directoryCode: row.directoryCode,
     name: row.name,
     type: row.type,
@@ -30,19 +30,36 @@ function baseResidentFields(row: ResidentRow): Record<string, unknown> {
     note: row.note || '',
     portalEnabled: Boolean(row.portalEnabled),
   };
+  if (row.slotIndex !== undefined) out.slotIndex = row.slotIndex;
+  if (row.dirCodeByte !== undefined) out.dirCodeByte = row.dirCodeByte;
+  if (row.deviceOnly !== undefined) out.deviceOnly = row.deviceOnly;
+  if (row.devType !== undefined) out.devType = row.devType;
+  if (row.timeZones !== undefined) out.timeZones = row.timeZones;
+  if (row.relayMode !== undefined) out.relayMode = row.relayMode;
+  return out;
 }
 
-/** Returns a directory entry with phone number and keypad entry code masked and email omitted. */
+/** Returns a directory entry with phone number, keypad entry code, and 1812 access_code deviceNumber masked and email omitted. */
 export function maskResident(row: ResidentRow): Record<string, unknown> {
-  return {
+  const isAccessCode = row.devType === 'access_code';
+  const effectiveCode = row.entryCode || (isAccessCode ? row.deviceNumber : '');
+  const out: Record<string, unknown> = {
     ...baseResidentFields(row),
     phoneMasked: maskPhone(row.areaCode, row.phone),
-    hasEntryCode: Boolean(row.entryCode),
-    entryCodeMasked: maskEntryCode(row.entryCode),
+    hasEntryCode: Boolean(effectiveCode),
+    entryCodeMasked: maskEntryCode(effectiveCode),
   };
+  if (row.deviceNumber !== undefined) {
+    if (isAccessCode) {
+      out.deviceNumberMasked = maskEntryCode(row.deviceNumber);
+    } else {
+      out.deviceNumber = row.deviceNumber;
+    }
+  }
+  return out;
 }
 
-/** Returns a directory entry including unmasked phone number, keypad entry code, and email. */
+/** Returns a directory entry including unmasked phone number, keypad entry code, deviceNumber, and email. */
 export function formatSensitiveResident(row: ResidentRow): Record<string, unknown> {
   const out: Record<string, unknown> = {
     ...baseResidentFields(row),
@@ -50,6 +67,7 @@ export function formatSensitiveResident(row: ResidentRow): Record<string, unknow
     phone: row.phone,
     entryCode: row.entryCode,
   };
+  if (row.deviceNumber !== undefined) out.deviceNumber = row.deviceNumber;
   if (row.email) out.email = row.email;
   return out;
 }
@@ -60,11 +78,26 @@ export interface HistoryFieldDiff {
   to?: string;
 }
 
-/** Masks sensitive `Entry code` and `Phone` values inside history field diffs. */
-export function maskHistoryFields<T extends HistoryFieldDiff>(fields: T[] | undefined): T[] | undefined {
+export interface MaskHistoryOptions {
+  devType?: string;
+}
+
+function maskDeviceString(val: string | undefined): string | undefined {
+  if (val === undefined) return undefined;
+  return val.startsWith('access_code:') ? `access_code:${maskEntryCode(val.slice('access_code:'.length))}` : val;
+}
+
+/** Masks sensitive `Entry code`, `Access code`, `access_code` `Device number`, and `Phone` values inside history field diffs. */
+export function maskHistoryFields<T extends HistoryFieldDiff>(
+  fields: T[] | undefined,
+  opts?: MaskHistoryOptions,
+): T[] | undefined {
   if (!fields) return fields;
+  const isAccessCodeDiff = opts?.devType === 'access_code'
+    || fields.some((f) => f.field === 'Device type' && (f.from === 'access_code' || f.to === 'access_code'))
+    || fields.some((f) => (f.field === 'Entry code' || f.field === 'Access code') && (Boolean(f.from) || Boolean(f.to)));
   return fields.map((f) => {
-    if (f.field === 'Entry code') {
+    if (f.field === 'Entry code' || f.field === 'Access code' || (f.field === 'Device number' && isAccessCodeDiff)) {
       return {
         ...f,
         ...(f.from !== undefined ? { from: maskEntryCode(f.from) } : {}),
@@ -78,6 +111,15 @@ export function maskHistoryFields<T extends HistoryFieldDiff>(fields: T[] | unde
         ...(f.to !== undefined ? { to: maskPhone('', f.to) } : {}),
       };
     }
+    const from = maskDeviceString(f.from);
+    const to = maskDeviceString(f.to);
+    if (from !== f.from || to !== f.to) {
+      return {
+        ...f,
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+      };
+    }
     return f;
   });
 }
@@ -88,13 +130,13 @@ export function maskHistoryEvent<
     fields?: HistoryFieldDiff[];
     details?: Array<{ fields?: HistoryFieldDiff[] }>;
   },
->(event: T): T {
+>(event: T, opts?: MaskHistoryOptions): T {
   const out: T = { ...event };
   if (Array.isArray(out.fields)) {
-    out.fields = maskHistoryFields(out.fields);
+    out.fields = maskHistoryFields(out.fields, opts);
   }
   if (Array.isArray(out.details)) {
-    out.details = out.details.map((d) => (Array.isArray(d.fields) ? { ...d, fields: maskHistoryFields(d.fields) } : d));
+    out.details = out.details.map((d) => (Array.isArray(d.fields) ? { ...d, fields: maskHistoryFields(d.fields, opts) } : d));
   }
   return out;
 }

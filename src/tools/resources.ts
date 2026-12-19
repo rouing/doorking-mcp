@@ -100,7 +100,7 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
 
   server.registerPrompt('onboard-resident', {
     title: 'Onboard a new resident',
-    description: 'Guides collecting resident info, generating a safe 4-digit code, staging in the working copy, and preparing a diff for human Send.',
+    description: 'Guides collecting resident info, generating a safe entry code, staging in the working copy, and preparing a diff for human Send.',
     argsSchema: {
       phone: z.string().optional().describe('Gate phone number.'),
       residentName: z.string().describe('Resident display name (max 15 ASCII chars).'),
@@ -114,7 +114,7 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
         text: [
           `Onboard resident "${residentName}" into directory code "${unitOrCode}"${phone ? ` on gate ${phone}` : ''}.`,
           '1. Call search_directory to confirm the directory code is free and check existing residents.',
-          '2. Call generate_safe_entry_code to obtain a conflict-free 4-digit keypad entry code.',
+          '2. Call generate_safe_entry_code to obtain a conflict-free keypad entry code (4 digits on Series-30, 5 digits on DoorKing 1812).',
           '3. If working-copy writes are enabled, stage the entry via upsert_directory_entry (NEVER call send_to_gate without explicit human confirmation).',
           '4. Call preview_pending_changes and present the exact diff checklist to the operator.',
         ].join('\n'),

@@ -5,11 +5,25 @@
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
-import { CONN_TYPE_LABELS, liveRelaysUnsupportedMessage, type ConnType, type DoorkingApiClient, type GateCapabilities } from '../client.ts';
+import {
+  CONN_TYPE_LABELS,
+  liveRelaysUnavailableLabel,
+  liveRelaysUnsupportedMessage,
+  type ConnType,
+  type DoorkingApiClient,
+  type GateCapabilities,
+  type SystemFamily,
+} from '../client.ts';
 import { rethrowLiveRelayError, runTool, type McpPolicy } from './common.ts';
 
 interface PortalMeLite {
-  gate: { phoneNumber: string; siteName: string; connType?: ConnType; capabilities?: GateCapabilities };
+  gate: {
+    phoneNumber: string;
+    siteName: string;
+    systemFamily?: SystemFamily;
+    connType?: ConnType;
+    capabilities?: Partial<GateCapabilities>;
+  };
   unit: { directoryCode: string; name: string };
   portal: {
     buzzEnabled: boolean;
@@ -31,6 +45,8 @@ interface GrantedEntrance {
   phone: string;
   gateName: string;
   unitCode: string;
+  systemFamily: SystemFamily;
+  maxRelays: number;
   available: boolean;
   status: string;
   cooldownSeconds: number;
@@ -75,8 +91,15 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         : null;
       const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
       const connType = me.gate.connType ?? g.connType ?? 'dks_cellular';
+      const systemFamily: SystemFamily = me.gate.systemFamily
+        ?? me.gate.capabilities?.systemFamily
+        ?? g.systemFamily
+        ?? 'series30';
+      const maxRelays = me.gate.capabilities?.maxRelays
+        ?? g.capabilities?.maxRelays
+        ?? (systemFamily === 'series1812' ? 8 : 19);
       const status = !liveRelaysSupported
-        ? (connType === 'local_serial' ? 'Not supported on Local RS-232 (Web Serial)' : 'Not supported on IM Server Modem')
+        ? liveRelaysUnavailableLabel(connType, systemFamily)
         : st && st.busyReason === 'offline'
           ? 'Offline'
           : st && !st.available
@@ -88,6 +111,8 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         phone,
         gateName: me.gate.siteName || g.siteName || phone,
         unitCode: me.unit.directoryCode,
+        systemFamily,
+        maxRelays,
         available: liveRelaysSupported && (st ? (st.available && st.cooldownSeconds === 0) : true),
         status,
         cooldownSeconds: st?.cooldownSeconds ?? 0,
@@ -95,7 +120,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         connType,
         connTypeLabel: (CONN_TYPE_LABELS as Record<string, string>)[connType] ?? connType,
         liveRelaysSupported,
-        relays: allowedRelays,
+        relays: allowedRelays.filter((r) => r.relay >= 0 && r.relay < maxRelays),
       };
     }));
     return results.filter((entry): entry is GrantedEntrance => entry !== null);
@@ -130,7 +155,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       description: 'Momentarily pulses an authorized gate entrance relay (Buzz Me In) with fail-safe auto-release and 30-second cooldown. Specify relayName (e.g. "Entry") or relay index, plus optional gateName when multiple gates are linked.',
       inputSchema: {
         relayName: z.string().optional().describe('Entrance/relay name, e.g. "Entry" or "Exit".'),
-        relay: z.number().int().min(0).max(18).optional().describe('Optional numeric relay index (0-18).'),
+        relay: z.number().int().min(0).max(18).optional().describe('Optional numeric relay index (bounded by gate maxRelays - 1; 0-18 on Series-30, 0-7 on 1812).'),
         gateName: z.string().optional().describe('Optional gate/site name or phone when you have access to multiple gates.'),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -143,6 +168,13 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         : entrances;
       if (!gateMatches.length) {
         throw new Error(`No gate matched "${gateName}". Available: ${entrances.map((e) => e.gateName).join(', ')}`);
+      }
+      if (relay !== undefined) {
+        const outOfRange = gateMatches.every((g) => relay >= g.maxRelays);
+        if (outOfRange) {
+          const boundText = gateMatches.map((g) => `${g.gateName}: 0-${g.maxRelays - 1}`).join(', ');
+          throw new Error(`Relay index ${relay} is out of range (${boundText}).`);
+        }
       }
       const candidates = gateMatches.flatMap((g) => g.relays.map((r) => ({ gate: g, relay: r })));
       const wantedRelay = (relayName || '').trim().toLowerCase();
@@ -162,7 +194,9 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         throw new Error(`Multiple entrances match; please specify gateName and relayName. Matches: ${matched.map((c) => `${c.relay.name} at ${c.gate.gateName}`).join(', ')}`);
       }
       const target = matched[0]!;
-      if (!target.gate.liveRelaysSupported) throw new Error(liveRelaysUnsupportedMessage(target.gate.connType));
+      if (!target.gate.liveRelaysSupported) {
+        throw new Error(liveRelaysUnsupportedMessage(target.gate.connType, target.gate.systemFamily));
+      }
       const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(
         'POST',
         `/api/portal/gates/${encodeURIComponent(target.gate.phone)}/buzz`,

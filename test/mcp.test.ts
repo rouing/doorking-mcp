@@ -5,19 +5,23 @@ import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
+  CONN_TYPE_CAPABILITIES,
   DoorkingApiClient,
   LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
+  RS232_1812_LIVE_RELAYS_UNSUPPORTED,
+  WRITES_1812_DISABLED,
   hashSendPreview,
+  liveRelaysUnsupportedMessage,
   normalizeGateInfo,
   type ResidentRow,
   type SendPreview,
 } from '../src/client.ts';
 import { parsePort } from '../src/config.ts';
 import { generateSafeEntryCode, isWeakEntryCode } from '../src/entry-codes.ts';
-import { formatSensitiveResident, maskEntryCode, maskPhone, maskResident } from '../src/masking.ts';
+import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskPhone, maskResident } from '../src/masking.ts';
 import { createDoorkingMcpServer, type McpPolicy } from '../src/server.ts';
-import { assertServerInitiated } from '../src/tools/common.ts';
+import { assertServerInitiated, boardFirmwareHints, directoryCodeField } from '../src/tools/common.ts';
 
 interface MockApiState {
   lastAuth: string;
@@ -475,12 +479,7 @@ test('list_gates defaults connType/capabilities for legacy gate replies', async 
     const json = JSON.parse(getToolText(res)) as { gates: Array<{ connType: string; capabilities: Record<string, boolean> }> };
     assert.strictEqual(json.gates[0]?.connType, 'dks_cellular');
     assert.strictEqual((json.gates[0] as { connTypeLabel?: string } | undefined)?.connTypeLabel, 'DKS Cellular');
-    assert.deepStrictEqual(json.gates[0]?.capabilities, {
-      liveRelays: true,
-      fullImageSync: false,
-      incrementalTransactions: false,
-      serverInitiated: true,
-    });
+    assert.deepStrictEqual(json.gates[0]?.capabilities, CONN_TYPE_CAPABILITIES.dks_cellular);
   });
 });
 
@@ -490,12 +489,7 @@ test('IM Server Modem gate: list_gates surfaces connType/capabilities and relay 
     const listRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
     const listJson = JSON.parse(getToolText(listRes)) as { gates: Array<{ connType: string; capabilities: Record<string, boolean> }> };
     assert.strictEqual(listJson.gates[0]?.connType, 'im_server_modem');
-    assert.deepStrictEqual(listJson.gates[0]?.capabilities, {
-      liveRelays: false,
-      fullImageSync: false,
-      incrementalTransactions: true,
-      serverInitiated: true,
-    });
+    assert.deepStrictEqual(listJson.gates[0]?.capabilities, CONN_TYPE_CAPABILITIES.im_server_modem);
 
     const statusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
     assert.strictEqual(statusRes.isError, true);
@@ -520,12 +514,7 @@ for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS
       };
       assert.strictEqual(listJson.gates[0]?.connType, connType);
       assert.strictEqual(listJson.gates[0]?.connTypeLabel, label);
-      assert.deepStrictEqual(listJson.gates[0]?.capabilities, {
-        liveRelays: true,
-        fullImageSync: true,
-        incrementalTransactions: false,
-        serverInitiated: true,
-      });
+      assert.deepStrictEqual(listJson.gates[0]?.capabilities, CONN_TYPE_CAPABILITIES[connType]);
 
       const statusRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
       assert.ok(!statusRes.isError, getToolText(statusRes));
@@ -759,12 +748,7 @@ test('normalizeGateInfo and assertServerInitiated handle local_serial and legacy
   } as Parameters<typeof normalizeGateInfo>[0]);
   assert.strictEqual(local.connType, 'local_serial');
   assert.strictEqual(local.connTypeLabel, 'Local RS-232 (Web Serial)');
-  assert.deepStrictEqual(local.capabilities, {
-    liveRelays: false,
-    fullImageSync: true,
-    incrementalTransactions: false,
-    serverInitiated: false,
-  });
+  assert.deepStrictEqual(local.capabilities, CONN_TYPE_CAPABILITIES.local_serial);
   assert.strictEqual('serialBaud' in local, false);
 
   // Older server omits `serverInitiated` on server-initiated connection types -> treated as true.
@@ -799,12 +783,7 @@ test('Local RS-232 (Web Serial) gate: list_gates preserves local_serial and star
     };
     assert.strictEqual(listJson.gates[0]?.connType, 'local_serial');
     assert.strictEqual(listJson.gates[0]?.connTypeLabel, 'Local RS-232 (Web Serial)');
-    assert.deepStrictEqual(listJson.gates[0]?.capabilities, {
-      liveRelays: false,
-      fullImageSync: true,
-      incrementalTransactions: false,
-      serverInitiated: false,
-    });
+    assert.deepStrictEqual(listJson.gates[0]?.capabilities, CONN_TYPE_CAPABILITIES.local_serial);
     assert.ok(!listText.includes('serialBaud'), 'list_gates must not leak serialBaud');
 
     const pullRes = await mcp.callTool({ name: 'start_gate_pull', arguments: { what: 'residents' } });
@@ -870,12 +849,7 @@ test('normalizeGateInfo keeps unknown connType as sent and strips bridgeDevice',
   assert.strictEqual(unknown.connType, 'future_bus');
   assert.strictEqual(unknown.connTypeLabel, 'future_bus');
   assert.strictEqual('bridgeDevice' in unknown, false);
-  assert.deepStrictEqual(unknown.capabilities, {
-    liveRelays: true,
-    fullImageSync: false,
-    incrementalTransactions: false,
-    serverInitiated: true,
-  });
+  assert.deepStrictEqual(unknown.capabilities, CONN_TYPE_CAPABILITIES.dks_cellular);
 });
 
 test('resident list_my_gate_entrances reports Offline when busyReason === offline', async () => {
@@ -1013,4 +987,621 @@ test('get_bridge_status returns p4-eth without wifiRssi, p4-wifi6 with wifiRssi,
       bridgeReply: { status: 403, body: { error: 'Forbidden' } },
     },
   );
+});
+
+async function withMock1812Api(
+  policy: McpPolicy,
+  fn: (ctx: { mcp: Client; calls: Array<{ method: string; url: string; body: unknown }> }) => Promise<void>,
+  opts: {
+    connType?: 'dks_cellular' | 'network_tcp' | 'rs232' | 'local_serial' | 'im_server_modem';
+    writesEnabled?: boolean;
+    fwRev?: number;
+    boardId?: number;
+  } = {},
+) {
+  const connType = opts.connType ?? 'network_tcp';
+  const writesEnabled = opts.writesEnabled ?? false;
+  const boardInfo = { boardId: opts.boardId ?? 1971, fwRev: opts.fwRev ?? 5, compatSuffix: 'A' };
+  const liveRelays = connType === 'dks_cellular' || connType === 'network_tcp';
+  const gatePayload = {
+    phoneNumber: '5550181',
+    siteName: 'North 1812 Gate',
+    addedAt: '2026-12-01T00:00:00Z',
+    role: 'admin',
+    systemFamily: 'series1812',
+    boardInfo,
+    connType,
+    capabilities: {
+      systemFamily: 'series1812',
+      liveRelays,
+      fullImageSync: true,
+      incrementalTransactions: false,
+      serverInitiated: connType !== 'local_serial',
+      maxRelays: 8,
+      builtInRelays: 2,
+      maxDirectorySlots: 100,
+      imageSizeBytes: 6144,
+      writesEnabled,
+      entryCodeDigits: 5,
+    },
+  };
+  const residentAccessCode: ResidentRow = {
+    directoryCode: '25',
+    name: 'Ada Test',
+    type: 'Resident',
+    hidden: false,
+    areaCode: '',
+    areaCodeIndex: null,
+    phone: '1 (555) 010-2030',
+    entryCode: '54321',
+    securityLevel: '',
+    elevatorRef: '',
+    floor: '',
+    cards: [],
+    slotIndex: 24,
+    dirCodeByte: 25,
+    deviceOnly: false,
+    devType: 'access_code',
+    deviceNumber: '54321',
+    timeZones: [0],
+    relayMode: 'momentary',
+  };
+  const calls: Array<{ method: string; url: string; body: unknown }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+      calls.push({ method: req.method || 'GET', url: req.url || '/', body });
+      const send = (status: number, payload: unknown) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method === 'GET' && req.url === '/api/gates') return send(200, { gates: [gatePayload] });
+      if (req.method === 'GET' && req.url === '/api/gates/5550181') return send(200, gatePayload);
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/residents') {
+        return send(200, { rows: [residentAccessCode], emptyCodes: ['01', 'dev-51'], dirDigits: 2 });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/residents/25') {
+        return send(200, { row: residentAccessCode });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/residents/25/history') {
+        return send(200, {
+          changes: [{
+            id: 'h1',
+            fields: [
+              { field: 'Device number', from: '11111', to: '54321' },
+              { field: 'Name', from: 'Ada Old', to: 'Ada Test' },
+            ],
+          }],
+        });
+      }
+      if (req.method === 'POST' && req.url === '/api/gates/5550181/residents') {
+        return send(201, { changed: { 'data1812.bin': [10] } });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/residents/dev-51') {
+        return send(200, {
+          row: {
+            directoryCode: 'dev-51',
+            name: 'Service Card',
+            type: 'Device',
+            slotIndex: 50,
+            deviceOnly: true,
+            devType: 'card',
+            deviceNumber: '12345',
+            timeZones: [1],
+            relayMode: 'hold',
+          },
+        });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/relays') {
+        return send(200, {
+          checkedAt: '2026-12-19T00:00:00Z',
+          relays: [
+            { relay: 0, code: '0', state: 'Off', name: 'Main Gate' },
+            { relay: 2, code: '2', state: 'Unknown', name: 'Aux Gate' },
+          ],
+          timers: [],
+        });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/prefs') {
+        return send(200, { relayLabels: { '0': 'Main Gate', '2': 'Aux Gate' } });
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550181/settings') {
+        return send(200, {
+          boardInfo,
+          pulled: '2026-12-19T00:00:00Z',
+          saved: '2026-12-19T00:01:00Z',
+          fields: [{
+            key: 'relay0Name',
+            group: 'Relays',
+            name: 'Relay 0 Name',
+            value: 'Main Gate',
+            gate: 'Main Gate',
+            editable: true,
+            secret: false,
+            kind: 'text',
+            maxLength: 15,
+          }],
+        });
+      }
+      if (req.method === 'PUT' && req.url === '/api/gates/5550181/settings') {
+        return send(200, { ok: true });
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/api/gates/5550181/data')) {
+        return send(200, {
+          transactions: {
+            updated: '2026-12-19T00:00:00Z',
+            rows: [{
+              ts: 1700000100,
+              date: '2026-12-19',
+              time: '08:00:00',
+              minute: '20261219-0800',
+              eventType: 'Access Code',
+              access: 'Admit',
+              name: 'Ada Test',
+              directoryCode: '25',
+              relay: '0',
+              number: '54321',
+              lookup: 'entryCode',
+              camera: false,
+              emailSent: true,
+            }],
+            next: null,
+          },
+        });
+      }
+      if (req.method === 'GET' && req.url === '/api/portal/gates/5550181/me') {
+        return send(200, {
+          gate: { phoneNumber: '5550181', siteName: 'North 1812 Gate', systemFamily: 'series1812', connType, capabilities: gatePayload.capabilities },
+          unit: { directoryCode: '25', name: 'Ada Test' },
+          portal: {
+            buzzEnabled: liveRelays,
+            requirePasskeyForBuzz: false,
+            buzzRelayLabels: [{ relay: 0, name: 'Main Gate' }],
+            allBuzzRelayLabels: [
+              { relay: 0, name: 'Main Gate' },
+              { relay: 7, name: 'East Gate' },
+              { relay: 8, name: 'Invalid Relay' },
+            ],
+          },
+        });
+      }
+      if (req.method === 'GET' && req.url === '/api/portal/gates/5550181/status') {
+        return send(200, { available: true, percent: null, cooldownSeconds: 0, liveRelaysSupported: liveRelays });
+      }
+      return send(404, { error: 'Not found' });
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'dkg_test_1812', defaultGate: '5550181' });
+  const mcpServer = createDoorkingMcpServer(client, policy);
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(st);
+  const mcp = new Client({ name: 'test-1812', version: '1.0.0' });
+  await mcp.connect(ct);
+  try {
+    await fn({ mcp, calls });
+  } finally {
+    await mcp.close();
+    await mcpServer.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+test('1812 list_gates, normalizeGateInfo fallback, Unknown relay, transactions emailSent, and boardInfo firmware hints', async () => {
+  // Older API omitting new capability fields falls back to series30 defaults.
+  const legacy = normalizeGateInfo({ phoneNumber: '5550100', connType: 'dks_cellular' });
+  assert.strictEqual(legacy.systemFamily, 'series30');
+  assert.strictEqual(legacy.capabilities.maxRelays, 19);
+  assert.strictEqual(legacy.capabilities.entryCodeDigits, 4);
+  assert.strictEqual(legacy.capabilities.writesEnabled, true);
+  assert.strictEqual(liveRelaysUnsupportedMessage('rs232', 'series1812'), RS232_1812_LIVE_RELAYS_UNSUPPORTED);
+  assert.ok(boardFirmwareHints({ boardId: 1971, fwRev: 5, compatSuffix: 'A' }).length === 2);
+
+  await withMock1812Api({ allowWorkingCopyWrites: true, allowPhysical: true }, async ({ mcp }) => {
+    const gatesRes = await mcp.callTool({ name: 'list_gates', arguments: {} });
+    assert.ok(!gatesRes.isError, getToolText(gatesRes));
+    const gatesJson = JSON.parse(getToolText(gatesRes)) as {
+      gates: Array<{ systemFamily: string; boardInfo: { boardId: number; fwRev: number }; capabilities: { maxRelays: number; entryCodeDigits: number; writesEnabled: boolean } }>;
+    };
+    assert.strictEqual(gatesJson.gates[0]?.systemFamily, 'series1812');
+    assert.strictEqual(gatesJson.gates[0]?.boardInfo.boardId, 1971);
+    assert.strictEqual(gatesJson.gates[0]?.capabilities.maxRelays, 8);
+    assert.strictEqual(gatesJson.gates[0]?.capabilities.entryCodeDigits, 5);
+    assert.strictEqual(gatesJson.gates[0]?.capabilities.writesEnabled, false);
+
+    const relayRes = await mcp.callTool({ name: 'get_relay_status', arguments: {} });
+    assert.ok(!relayRes.isError, getToolText(relayRes));
+    const relayJson = JSON.parse(getToolText(relayRes)) as { relays: Array<{ relay: number; code: string; state: string }> };
+    const aux = relayJson.relays.find((r) => r.relay === 2);
+    assert.strictEqual(aux?.code, '2');
+    assert.strictEqual(aux?.state, 'Unknown');
+
+    const txRes = await mcp.callTool({ name: 'query_transactions', arguments: {} });
+    assert.ok(!txRes.isError, getToolText(txRes));
+    const txJson = JSON.parse(getToolText(txRes)) as { rows: Array<{ emailSent?: boolean }> };
+    assert.strictEqual(txJson.rows[0]?.emailSent, true);
+
+    const settingsRes = await mcp.callTool({ name: 'get_board_settings', arguments: {} });
+    assert.ok(!settingsRes.isError, getToolText(settingsRes));
+    const settingsJson = JSON.parse(getToolText(settingsRes)) as {
+      boardInfo: { fwRev: number };
+      firmwareHints: string[];
+      fields: Array<{ kind?: string; maxLength?: number }>;
+    };
+    assert.strictEqual(settingsJson.boardInfo.fwRev, 5);
+    assert.ok(settingsJson.firmwareHints.some((h) => h.includes('SMTP port')));
+    assert.ok(settingsJson.firmwareHints.some((h) => h.includes('Speaker')));
+    assert.strictEqual(settingsJson.fields[0]?.kind, 'text');
+  }, { fwRev: 5, writesEnabled: false });
+});
+
+test('1812 pulse_gate_relay rejects relay 8 and send_to_gate surfaces writesEnabled refusal', async () => {
+  await withMock1812Api({ allowWorkingCopyWrites: true, allowPhysical: true }, async ({ mcp }) => {
+    const pulseRes = await mcp.callTool({
+      name: 'pulse_gate_relay',
+      arguments: { relay: 8, reason: 'Testing upper bound' },
+    });
+    assert.strictEqual(pulseRes.isError, true);
+    assert.match(getToolText(pulseRes), /0-7/);
+
+    const sendRes = await mcp.callTool({
+      name: 'send_to_gate',
+      arguments: { expectedDiffHash: '12345678' },
+    });
+    assert.strictEqual(sendRes.isError, true);
+    assert.strictEqual(getToolText(sendRes), WRITES_1812_DISABLED);
+  }, { writesEnabled: false });
+});
+
+test('1812 upsert_directory_entry supports dev-51..dev-100, 20-char phone, 5-8 digit code, and 1812 fields', async () => {
+  assert.strictEqual(directoryCodeField.safeParse('dev-51').success, true);
+  assert.strictEqual(directoryCodeField.safeParse('dev-100').success, true);
+  assert.strictEqual(directoryCodeField.safeParse('dev-50').success, false);
+  assert.strictEqual(directoryCodeField.safeParse('dev-101').success, false);
+
+  await withMock1812Api({ allowWorkingCopyWrites: true, allowPhysical: false }, async ({ mcp, calls }) => {
+    const res = await mcp.callTool({
+      name: 'upsert_directory_entry',
+      arguments: {
+        mode: 'create',
+        directoryCode: 'dev-51',
+        name: 'Service Card',
+        phoneNumber: '1 (555) 010-2030 ext',
+        entryCode: '12345678',
+        devType: 'card',
+        deviceNumber: '12345',
+        timeZones: [1, 2],
+        relayMode: 'hold',
+      },
+    });
+    assert.ok(!res.isError, getToolText(res));
+    const json = JSON.parse(getToolText(res)) as { staged: boolean; writesEnabled: boolean; writesDisabledNote?: string };
+    assert.strictEqual(json.staged, true);
+    assert.strictEqual(json.writesEnabled, false);
+    assert.strictEqual(json.writesDisabledNote, WRITES_1812_DISABLED);
+
+    const post = calls.find((c) => c.method === 'POST' && c.url === '/api/gates/5550181/residents');
+    assert.ok(post);
+    const body = post.body as Record<string, unknown>;
+    assert.strictEqual(body.directoryCode, 'dev-51');
+    assert.strictEqual(body.phone, '1 (555) 010-2030 ext');
+    assert.strictEqual(body.entryCode, '12345678');
+    assert.strictEqual(body.devType, 'card');
+    assert.strictEqual(body.deviceNumber, '12345');
+    assert.deepStrictEqual(body.timeZones, [1, 2]);
+    assert.strictEqual(body.relayMode, 'hold');
+
+    const settingRes = await mcp.callTool({
+      name: 'update_board_setting_draft',
+      arguments: { changes: { relay0Name: 'Main Gate' } },
+    });
+    assert.ok(!settingRes.isError, getToolText(settingRes));
+    const settingJson = JSON.parse(getToolText(settingRes)) as { writesEnabled: boolean; writesDisabledNote?: string };
+    assert.strictEqual(settingJson.writesEnabled, false);
+    assert.strictEqual(settingJson.writesDisabledNote, WRITES_1812_DISABLED);
+  }, { writesEnabled: false });
+});
+
+test('masking hides 1812 access_code deviceNumber and history diffs unless includeSensitive is true', async () => {
+  const row: ResidentRow = {
+    directoryCode: '25',
+    name: 'Ada Test',
+    type: 'Resident',
+    devType: 'access_code',
+    deviceNumber: '54321',
+    entryCode: '54321',
+    timeZones: [0],
+    relayMode: 'momentary',
+  };
+  const masked = maskResident(row);
+  assert.strictEqual(masked.deviceNumber, undefined);
+  assert.strictEqual(masked.deviceNumberMasked, '••••');
+  assert.strictEqual(masked.devType, 'access_code');
+  assert.deepStrictEqual(masked.timeZones, [0]);
+  assert.strictEqual(masked.relayMode, 'momentary');
+
+  const unmasked = formatSensitiveResident(row);
+  assert.strictEqual(unmasked.deviceNumber, '54321');
+
+  const maskedHist = maskHistoryEvent({
+    fields: [
+      { field: 'Device number', from: '11111', to: '54321' },
+      { field: 'Name', from: 'A', to: 'B' },
+    ],
+  }, { devType: 'access_code' });
+  assert.strictEqual(maskedHist.fields?.[0]?.from, '••••');
+  assert.strictEqual(maskedHist.fields?.[0]?.to, '••••');
+  assert.strictEqual(maskedHist.fields?.[1]?.to, 'B');
+
+  await withMock1812Api({ allowWorkingCopyWrites: false, allowPhysical: false }, async ({ mcp }) => {
+    const defRes = await mcp.callTool({ name: 'get_resident_details', arguments: { directoryCode: '25' } });
+    assert.ok(!defRes.isError, getToolText(defRes));
+    const defJson = JSON.parse(getToolText(defRes)) as {
+      entry: Record<string, unknown>;
+      recentChanges: Array<{ fields?: Array<{ field: string; from?: string; to?: string }> }>;
+    };
+    assert.strictEqual(defJson.entry.deviceNumber, undefined);
+    assert.strictEqual(defJson.entry.deviceNumberMasked, '••••');
+    assert.strictEqual(defJson.recentChanges[0]?.fields?.[0]?.to, '••••');
+
+    const sensRes = await mcp.callTool({ name: 'get_resident_details', arguments: { directoryCode: '25', includeSensitive: true } });
+    assert.ok(!sensRes.isError, getToolText(sensRes));
+    const sensJson = JSON.parse(getToolText(sensRes)) as {
+      entry: Record<string, unknown>;
+      recentChanges: Array<{ fields?: Array<{ field: string; from?: string; to?: string }> }>;
+    };
+    assert.strictEqual(sensJson.entry.deviceNumber, '54321');
+    assert.strictEqual(sensJson.recentChanges[0]?.fields?.[0]?.to, '54321');
+  });
+});
+
+test('5-digit generate_safe_entry_code avoids existing 1812 access codes', async () => {
+  assert.strictEqual(isWeakEntryCode('12345', 5), true);
+  assert.strictEqual(isWeakEntryCode('12121', 5), true);
+  assert.strictEqual(isWeakEntryCode('58392', 5), false);
+  const generated = generateSafeEntryCode(['54321', '00025'], 5);
+  assert.match(generated, /^\d{5}$/);
+  assert.notStrictEqual(generated, '54321');
+  assert.notStrictEqual(generated, '00025');
+
+  await withMock1812Api({ allowWorkingCopyWrites: false, allowPhysical: false }, async ({ mcp }) => {
+    const res = await mcp.callTool({ name: 'generate_safe_entry_code', arguments: {} });
+    assert.ok(!res.isError, getToolText(res));
+    const json = JSON.parse(getToolText(res)) as { digits: number; suggestedEntryCode: string };
+    assert.strictEqual(json.digits, 5);
+    assert.match(json.suggestedEntryCode, /^\d{5}$/);
+    assert.notStrictEqual(json.suggestedEntryCode, '54321');
+  });
+});
+
+test('resident tools enforce 1812 maxRelays bounds and rs232 unavailable copy', async () => {
+  await withMock1812Api(
+    { allowWorkingCopyWrites: false, allowPhysical: false, residentOnly: true, grantedRelays: { '5550181': [0, 7, 8] } },
+    async ({ mcp }) => {
+      const listRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!listRes.isError, getToolText(listRes));
+      const listJson = JSON.parse(getToolText(listRes)) as {
+        entrances: Array<{ maxRelays: number; relays: Array<{ relay: number }> }>;
+      };
+      assert.strictEqual(listJson.entrances[0]?.maxRelays, 8);
+      assert.deepStrictEqual(listJson.entrances[0]?.relays.map((r) => r.relay), [0, 7]);
+
+      const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relay: 8 } });
+      assert.strictEqual(openRes.isError, true);
+      assert.match(getToolText(openRes), /0-7/);
+    },
+    { connType: 'network_tcp' },
+  );
+
+  await withMock1812Api(
+    { allowWorkingCopyWrites: false, allowPhysical: false, residentOnly: true },
+    async ({ mcp }) => {
+      const listRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!listRes.isError, getToolText(listRes));
+      const listJson = JSON.parse(getToolText(listRes)) as {
+        entrances: Array<{ status: string; liveRelaysSupported: boolean }>;
+      };
+      assert.strictEqual(listJson.entrances[0]?.liveRelaysSupported, false);
+      assert.strictEqual(listJson.entrances[0]?.status, 'Not supported on RS-232 Direct (1812)');
+    },
+    { connType: 'rs232' },
+  );
+});
+
+test('G-3: maskHistoryEvent and get_change_history mask Device number when Entry code or Access code has a value', async () => {
+  const withoutDevType = maskHistoryEvent({
+    fields: [
+      { field: 'Device number', from: '12345', to: '67890' },
+      { field: 'Entry code', from: '12345', to: '67890' },
+    ],
+  });
+  assert.deepStrictEqual(withoutDevType.fields, [
+    { field: 'Device number', from: '••••', to: '••••' },
+    { field: 'Entry code', from: '••••', to: '••••' },
+  ]);
+
+  const withAccessCodeLabel = maskHistoryEvent({
+    fields: [
+      { field: 'Device number', to: '54321' },
+      { field: 'Access code', to: '54321' },
+    ],
+  });
+  assert.deepStrictEqual(withAccessCodeLabel.fields, [
+    { field: 'Device number', to: '••••' },
+    { field: 'Access code', to: '••••' },
+  ]);
+
+  const transmitterDiff = maskHistoryEvent({
+    fields: [
+      { field: 'Device number', from: '10001', to: '10002' },
+      { field: 'Entry code', from: '', to: '' },
+    ],
+  });
+  assert.strictEqual(transmitterDiff.fields?.[0]?.from, '10001');
+  assert.strictEqual(transmitterDiff.fields?.[0]?.to, '10002');
+
+  const api = http.createServer((req, res) => {
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.method === 'GET' && req.url === '/api/gates') {
+      return send(200, { gates: [{ phoneNumber: '5550181', siteName: '1812 Gate', systemFamily: 'series1812' }] });
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550181/history') {
+      return send(200, {
+        events: [{
+          id: 'h-1812-code',
+          time: '2026-12-19T00:00:00Z',
+          user: 'admin',
+          action: 'resident-edit',
+          summary: 'Changed access code',
+          details: [
+            {
+              key: '25',
+              label: '25 Ada Test',
+              change: 'changed',
+              fields: [
+                { field: 'Device number', from: '12345', to: '67890' },
+                { field: 'Entry code', from: '12345', to: '67890' },
+              ],
+            },
+            {
+              key: '26',
+              label: '26 Bob Tx',
+              change: 'changed',
+              fields: [
+                { field: 'Device number', from: '77001', to: '77002' },
+                { field: 'Name', from: 'Bob Old', to: 'Bob Tx' },
+              ],
+            },
+          ],
+        }],
+      });
+    }
+    return send(404, { error: `Unhandled ${req.method} ${req.url}` });
+  });
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+  const port = (api.address() as AddressInfo).port;
+  const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'test-key' });
+  const server = createDoorkingMcpServer(client, { allowWorkingCopyWrites: false, allowPhysical: false });
+  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  try {
+    const histRes = await mcp.callTool({ name: 'get_change_history', arguments: {} });
+    assert.ok(!histRes.isError, getToolText(histRes));
+    const histJson = JSON.parse(getToolText(histRes)) as {
+      events: Array<{ details: Array<{ fields: Array<{ field: string; from?: string; to?: string }> }> }>;
+    };
+    assert.deepStrictEqual(histJson.events[0]?.details[0]?.fields, [
+      { field: 'Device number', from: '••••', to: '••••' },
+      { field: 'Entry code', from: '••••', to: '••••' },
+    ]);
+    assert.deepStrictEqual(histJson.events[0]?.details[1]?.fields, [
+      { field: 'Device number', from: '77001', to: '77002' },
+      { field: 'Name', from: 'Bob Old', to: 'Bob Tx' },
+    ]);
+  } finally {
+    await Promise.all([mcp.close(), server.close()]);
+    await new Promise<void>((resolve) => api.close(() => resolve()));
+  }
+});
+
+test('G-10: search_directory matches deviceNumber only for non-access_code rows', async () => {
+  const rows: ResidentRow[] = [
+    {
+      directoryCode: '25',
+      name: 'Ada Code',
+      type: 'Resident',
+      hidden: false,
+      areaCode: '',
+      areaCodeIndex: null,
+      phone: '',
+      entryCode: '54321',
+      securityLevel: '',
+      elevatorRef: '',
+      floor: '',
+      cards: [],
+      devType: 'access_code',
+      deviceNumber: '54321',
+    },
+    {
+      directoryCode: '26',
+      name: 'Bob Tx',
+      type: 'Resident',
+      hidden: false,
+      areaCode: '',
+      areaCodeIndex: null,
+      phone: '',
+      entryCode: '',
+      securityLevel: '',
+      elevatorRef: '',
+      floor: '',
+      cards: [],
+      devType: 'transmitter',
+      deviceNumber: '77889',
+    },
+  ];
+  const api = http.createServer((req, res) => {
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.method === 'GET' && req.url === '/api/gates') {
+      return send(200, { gates: [{ phoneNumber: '5550181', siteName: '1812 Gate', systemFamily: 'series1812' }] });
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550181/residents') {
+      return send(200, { rows, emptyCodes: [], dirDigits: 2 });
+    }
+    return send(404, { error: `Unhandled ${req.method} ${req.url}` });
+  });
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+  const port = (api.address() as AddressInfo).port;
+  const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'test-key' });
+  const server = createDoorkingMcpServer(client, { allowWorkingCopyWrites: false, allowPhysical: false });
+  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  try {
+    const txRes = await mcp.callTool({ name: 'search_directory', arguments: { query: '77889' } });
+    assert.ok(!txRes.isError, getToolText(txRes));
+    const txJson = JSON.parse(getToolText(txRes)) as { totalMatches: number; entries: Array<{ directoryCode: string }> };
+    assert.strictEqual(txJson.totalMatches, 1);
+    assert.strictEqual(txJson.entries[0]?.directoryCode, '26');
+
+    const codeRes = await mcp.callTool({ name: 'search_directory', arguments: { query: '54321' } });
+    assert.ok(!codeRes.isError, getToolText(codeRes));
+    const codeJson = JSON.parse(getToolText(codeRes)) as { totalMatches: number };
+    assert.strictEqual(codeJson.totalMatches, 0);
+  } finally {
+    await Promise.all([mcp.close(), server.close()]);
+    await new Promise<void>((resolve) => api.close(() => resolve()));
+  }
+});
+
+test('G2-1: maskHistoryEvent masks access_code:* on Flash code and Device filter diffs', () => {
+  const masked = maskHistoryEvent({
+    details: [
+      {
+        fields: [
+          { field: 'Flash code 1 device', from: 'access_code:12345', to: 'access_code:67890' },
+          { field: 'Device filter 1', from: 'access_code:11111', to: 'access_code:22222' },
+          { field: 'Flash code 2 device', from: 'card:12345', to: 'card:67890' },
+          { field: 'Device filter 2', from: 'transmitter:11111', to: 'transmitter:22222' },
+        ],
+      },
+    ],
+  });
+  assert.deepStrictEqual(masked.details?.[0]?.fields, [
+    { field: 'Flash code 1 device', from: 'access_code:••••', to: 'access_code:••••' },
+    { field: 'Device filter 1', from: 'access_code:••••', to: 'access_code:••••' },
+    { field: 'Flash code 2 device', from: 'card:12345', to: 'card:67890' },
+    { field: 'Device filter 2', from: 'transmitter:11111', to: 'transmitter:22222' },
+  ]);
 });

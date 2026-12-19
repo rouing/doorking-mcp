@@ -8,10 +8,13 @@ import {
   DoorkingApiClient,
   DoorkingApiError,
   LIVE_RELAYS_UNSUPPORTED,
+  LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
+  RS232_1812_LIVE_RELAYS_UNSUPPORTED,
   hashSendPreview,
   liveRelaysUnsupportedMessage,
+  type BoardInfo,
   type GateInfo,
   type SendPreview,
 } from '../client.ts';
@@ -40,7 +43,7 @@ export const phoneField = z
 export const directoryCodeField = z
   .string()
   .trim()
-  .regex(/^\d{1,6}$/, 'Directory code must be digits');
+  .regex(/^(?:\d{1,6}|dev-(?:5[1-9]|[6-9]\d|100))$/, 'Directory code must be digits or dev-51..dev-100');
 
 export function jsonResult(data: unknown) {
   return {
@@ -73,7 +76,9 @@ export async function runTool<T>(fn: () => Promise<T>) {
 /** Fails fast when the gate's connection type has no server-side live relays. Unknown gate info does not block. */
 export async function assertLiveRelays(client: DoorkingApiClient, phone: string): Promise<void> {
   const gate = await client.getGate(phone).catch(() => null);
-  if (gate?.capabilities.liveRelays === false) throw new Error(liveRelaysUnsupportedMessage(gate.connType));
+  if (gate?.capabilities.liveRelays === false) {
+    throw new Error(liveRelaysUnsupportedMessage(gate.connType, gate.systemFamily));
+  }
 }
 
 /**
@@ -89,15 +94,34 @@ export function assertServerInitiated(gate: GateInfo | null | undefined): void {
 }
 
 /** Maps the API's 409 "no live relays" refusal to the plain tool error message; rethrows anything else. */
+const LIVE_RELAY_REFUSAL_MESSAGES: Record<string, true> = {
+  [LIVE_RELAYS_UNSUPPORTED]: true,
+  [LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED]: true,
+  [RS232_1812_LIVE_RELAYS_UNSUPPORTED]: true,
+  [LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED]: true,
+};
+
 export function rethrowLiveRelayError(err: unknown): never {
-  if (
-    err instanceof DoorkingApiError
-    && err.status === 409
-    && (err.message === LIVE_RELAYS_UNSUPPORTED || err.message === LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED)
-  ) {
+  if (err instanceof DoorkingApiError && err.status === 409 && Object.hasOwn(LIVE_RELAY_REFUSAL_MESSAGES, err.message)) {
     throw new Error(err.message);
   }
   throw err;
+}
+
+/** Returns plain-English firmware compatibility notices for DoorKing 1812 board info. */
+export function boardFirmwareHints(boardInfo?: BoardInfo | null): string[] {
+  if (!boardInfo) return [];
+  const hints: string[] = [];
+  if (boardInfo.fwRev <= 5) {
+    hints.push(`Firmware rev ${boardInfo.fwRev} (<= 5): SMTP port is limited to 25.`);
+  }
+  if (boardInfo.fwRev < 12) {
+    hints.push(`Firmware rev ${boardInfo.fwRev} (< 12): Speaker / AllowTT cannot be disabled.`);
+  }
+  if (boardInfo.fwRev > 20) {
+    hints.push(`Firmware rev ${boardInfo.fwRev} (> 20): Newer firmware than the verified range (<= 20); double-check board settings.`);
+  }
+  return hints;
 }
 
 export interface PendingDiffResult {

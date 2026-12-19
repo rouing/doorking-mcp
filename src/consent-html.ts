@@ -4,12 +4,17 @@
  * HTML templates for the two-step OAuth 2.1 consent UI (Step 1: DoorKing Sign-In, Step 2: Permissions & Relays).
  */
 
+import { liveRelaysUnavailableLabel, type ConnType } from './client.ts';
+
 export interface PortalGateRelays {
   phone: string;
   siteName: string;
   relays: Array<{ relay: number; name: string; hidden: boolean }>;
-  /** False when the gate's connection type has no live relays (IM Server Modem). */
+  // False when the gate's connection type has no live relays.
   liveRelays?: boolean;
+  connType?: ConnType;
+  systemFamily?: 'series30' | 'series1812';
+  maxRelays?: number;
 }
 
 export interface SocialProviderInfo {
@@ -140,12 +145,22 @@ export function renderConsentPage(params: ConsentPageParams): string {
     : '';
 
   const relaySection = portalRelays.length
-    ? `<div class="box"><div class="box-title">Gate entrances this AI client can open</div>${portalRelays.map((g) => `
-          ${portalRelays.length > 1 ? `<div class="gate-lbl">${escapeHtml(g.siteName || g.phone)}</div>` : ''}
+    ? `<div class="box"><div class="box-title">Gate entrances this AI client can open</div>${portalRelays.map((g) => {
+        const is1812 = g.systemFamily === 'series1812';
+        const maxRelays = typeof g.maxRelays === 'number' && g.maxRelays > 0
+          ? Math.floor(g.maxRelays)
+          : (is1812 ? 8 : 19);
+        const badge = is1812 ? ' <span class="badge">1812</span>' : '';
+        const countLabel = is1812 ? ` <span class="hint" style="display:inline;margin:0">(${maxRelays} relays)</span>` : '';
+        const showHeader = portalRelays.length > 1 || is1812;
+        const visibleRelays = g.relays.filter((r) => r.relay >= 0 && r.relay < maxRelays);
+        return `
+          ${showHeader ? `<div class="gate-lbl">${escapeHtml(g.siteName || g.phone)}${badge}${countLabel}</div>` : ''}
           ${g.liveRelays === false
-            ? `<p class="hint">${portalRelays.length > 1 ? '' : `${escapeHtml(g.siteName || g.phone)}: `}Not supported on IM Server Modem</p>`
-            : g.relays.map((r) => `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`).join('')}
-        `).join('')}
+            ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(liveRelaysUnavailableLabel(g.connType, g.systemFamily))}</p>`
+            : visibleRelays.map((r) => `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`).join('')}
+        `;
+      }).join('')}
         <label class="check compact" style="margin-top:8px;padding-top:8px;border-top:1px solid #334155"><input type="checkbox" name="allow_activity" value="1"><span>Allow viewing my recent gate activity</span></label>
       </div>`
     : (isSocialResident && hasEligibleResidentGates
