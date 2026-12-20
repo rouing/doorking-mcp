@@ -14,6 +14,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { MemoryStore } from 'express-rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
@@ -47,6 +48,13 @@ const MAX_ORIGIN_ROUTERS = 200;
 interface OriginHandlers {
   authRouter: express.RequestHandler;
   bearerAuth: express.RequestHandler;
+  stores: MemoryStore[];
+}
+
+function shutdownOriginHandlers(handlers: OriginHandlers): void {
+  for (const store of handlers.stores) {
+    store.shutdown();
+  }
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -142,10 +150,16 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     while (originHandlersCache.size >= MAX_ORIGIN_ROUTERS) {
       const oldest = originHandlersCache.keys().next().value;
       if (oldest === undefined) break;
+      const evicted = originHandlersCache.get(oldest);
       originHandlersCache.delete(oldest);
+      if (evicted) shutdownOriginHandlers(evicted);
     }
     const originUrl = new URL(origin);
     const resourceUrl = new URL('/mcp', originUrl);
+    const authStore = new MemoryStore();
+    const tokenStore = new MemoryStore();
+    const registerStore = new MemoryStore();
+    const revokeStore = new MemoryStore();
     const handlers: OriginHandlers = {
       authRouter: mcpAuthRouter({
         provider,
@@ -153,15 +167,16 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
         resourceServerUrl: resourceUrl,
         scopesSupported,
         resourceName: 'DoorKing Gate Manager MCP',
-        authorizationOptions: { rateLimit: lazyRateLimit },
-        tokenOptions: { rateLimit: lazyRateLimit },
-        clientRegistrationOptions: { rateLimit: lazyRateLimit },
-        revocationOptions: { rateLimit: lazyRateLimit },
+        authorizationOptions: { rateLimit: { ...lazyRateLimit, store: authStore } },
+        tokenOptions: { rateLimit: { ...lazyRateLimit, store: tokenStore } },
+        clientRegistrationOptions: { rateLimit: { ...lazyRateLimit, store: registerStore } },
+        revocationOptions: { rateLimit: { ...lazyRateLimit, store: revokeStore } },
       }),
       bearerAuth: requireBearerAuth({
         verifier: provider,
         resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceUrl),
       }),
+      stores: [authStore, tokenStore, registerStore, revokeStore],
     };
     originHandlersCache.set(origin, handlers);
     return handlers;
@@ -253,15 +268,25 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     res.status(500).json({ error: 'Internal server error' });
   });
 
+  const start = (): void => {
+    hostRegistry.start();
+    provider.start();
+    consentLimiter.start();
+    approveLimiter.start();
+  };
+
   const stop = (): void => {
     hostRegistry.stop();
     provider.stop();
     consentLimiter.stop();
     approveLimiter.stop();
+    for (const handlers of originHandlersCache.values()) {
+      shutdownOriginHandlers(handlers);
+    }
     originHandlersCache.clear();
   };
 
-  return { app, provider, hostRegistry, stop };
+  return { app, provider, hostRegistry, start, stop };
 }
 
 export interface HttpMcpServerHandle {
@@ -274,7 +299,7 @@ export interface HttpMcpServerHandle {
 
 export function createDoorkingHttpServer(opts: HttpMcpServerOptions & { port: number }): HttpMcpServerHandle {
   const host = opts.host || '127.0.0.1';
-  const { app, provider, stop: stopApp } = createDoorkingHttpApp(opts);
+  const { app, provider, start: startApp, stop: stopApp } = createDoorkingHttpApp(opts);
   const server = http.createServer(app);
   let stopped = false;
 
@@ -286,6 +311,7 @@ export function createDoorkingHttpServer(opts: HttpMcpServerOptions & { port: nu
         resolve();
       });
     });
+    startApp();
     const addr = server.address() as AddressInfo | null;
     return addr?.port ?? opts.port;
   };

@@ -144,8 +144,19 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   private writePending = false;
   private writeRunning = false;
 
+  private loaded = false;
+
   constructor(filePath?: string) {
     this.filePath = filePath?.trim() || undefined;
+  }
+
+  start(): void {
+    this.load();
+  }
+
+  load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
     this.loadFromDisk();
   }
 
@@ -229,6 +240,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
+    this.load();
     const existing = this.clients.get(clientId);
     if (!existing) return undefined;
     // Promote hit to most-recently-used so evictIfFull performs LRU eviction within the same tier.
@@ -238,6 +250,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   }
 
   markAuthorized(clientId: string): void {
+    this.load();
     const existing = this.clients.get(clientId);
     if (!existing || this.authorizedIds.has(clientId)) return;
     this.authorizedIds.add(clientId);
@@ -247,6 +260,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   }
 
   registerClient(client: Omit<OAuthClientInformationFull, 'client_id' | 'client_id_issued_at'>): OAuthClientInformationFull {
+    this.load();
     this.evictIfFull(MAX_CLIENTS);
     const full: OAuthClientInformationFull = {
       ...client,
@@ -276,7 +290,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
   private readonly pending = new Map<string, PendingConsent>();
   private readonly codes = new Map<string, IssuedCode>();
   private readonly requestOriginContext = new AsyncLocalStorage<string>();
-  private readonly sweepTimer: ReturnType<typeof setInterval>;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: DoorkingOAuthOptions) {
     this.clientsStore = new InMemoryClientsStore(opts.clientsFile);
@@ -284,12 +298,20 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     this.issuerUrl = opts.issuerUrl;
     this.allowWorkingCopyWrites = opts.allowWorkingCopyWrites;
     this.allowPhysical = opts.allowPhysical;
+  }
+
+  start(): void {
+    this.clientsStore.start();
+    if (this.sweepTimer) return;
     this.sweepTimer = setInterval(() => this.sweep(), 60_000);
     this.sweepTimer.unref();
   }
 
   stop(): void {
-    clearInterval(this.sweepTimer);
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     this.pending.clear();
     this.codes.clear();
   }

@@ -40,7 +40,7 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
   }, (uri, vars) => runResource(uri, async () => {
     const p = await client.resolveGate(String(vars.phone || ''));
     const [gate, residents, job] = await Promise.all([
-      client.request<Record<string, unknown>>('GET', client.gatePath(p)),
+      client.getGate(p),
       client.request<ResidentsReply>('GET', client.gatePath(p, '/residents')),
       client.request<Job>('GET', client.gatePath(p, '/job')),
     ]);

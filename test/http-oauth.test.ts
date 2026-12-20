@@ -9,9 +9,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { MemoryStore } from 'express-rate-limit';
 import { createDoorkingHttpApp, createDoorkingHttpServer } from '../src/http.ts';
-import { normalizeHostHeader, type GateDomainEntry } from '../src/hosts.ts';
-import { InMemoryClientsStore, type McpGrantData } from '../src/oauth.ts';
+import { HostRegistry, normalizeHostHeader, type GateDomainEntry } from '../src/hosts.ts';
+import { DoorkingOAuthProvider, InMemoryClientsStore, type McpGrantData } from '../src/oauth.ts';
 
 function extractCookiePair(setCookie: string | null, name: string): string | null {
   if (!setCookie) return null;
@@ -2853,5 +2854,109 @@ test('createDoorkingHttpServer().stop() flushes pending oauth-clients.json write
     await handle.stop();
     await api.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 2: HostRegistry, DoorkingOAuthProvider, and createDoorkingHttpApp do not start timers before start()', async () => {
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const createdTimers = new Set<ReturnType<typeof setInterval>>();
+  const clearedTimers = new Set<ReturnType<typeof setInterval>>();
+
+  globalThis.setInterval = (...args: Parameters<typeof setInterval>) => {
+    const handle = origSetInterval(...args);
+    createdTimers.add(handle);
+    return handle;
+  };
+  globalThis.clearInterval = (handle?: Parameters<typeof clearInterval>[0]) => {
+    if (handle && typeof handle === 'object') clearedTimers.add(handle);
+    origClearInterval(handle);
+  };
+
+  const api = await createMockApi();
+  const registry = new HostRegistry({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    issuerUrl: new URL('http://127.0.0.1:1'),
+    staticAllowedHosts: ['127.0.0.1'],
+    pollIntervalMs: 60_000,
+  });
+  const provider = new DoorkingOAuthProvider({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    issuerUrl: new URL('http://127.0.0.1:1'),
+    allowWorkingCopyWrites: false,
+    allowPhysical: false,
+  });
+  const httpApp = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: 'http://127.0.0.1:1',
+    allowedHosts: ['127.0.0.1'],
+    dynamicHostsPollMs: 60_000,
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  try {
+    assert.strictEqual(createdTimers.size, 0, 'constructors and createDoorkingHttpApp must not schedule intervals before start()');
+    assert.strictEqual(api.state.allowedHostsCalls, 0, 'HostRegistry constructor must not poll before start()');
+
+    registry.start();
+    provider.start();
+    assert.strictEqual(createdTimers.size, 2, 'start() must schedule HostRegistry and DoorkingOAuthProvider intervals');
+
+    httpApp.start();
+    assert.strictEqual(createdTimers.size, 6, 'httpApp.start() must schedule hostRegistry, provider, consentLimiter, and approveLimiter intervals');
+
+    registry.stop();
+    provider.stop();
+    httpApp.stop();
+    assert.strictEqual(clearedTimers.size, 6, 'stop() must clear all scheduled intervals');
+  } finally {
+    registry.stop();
+    provider.stop();
+    httpApp.stop();
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    await api.close();
+  }
+});
+
+test('Wave 2: mcpAuthRouter MemoryStore instances are shut down on LRU eviction and stop()', async () => {
+  const api = await createMockApi();
+  const allowedHosts = Array.from({ length: 205 }, (_, i) => `gate-${i}.example.test`);
+  const proto = MemoryStore.prototype;
+  const origShutdown = Object.getOwnPropertyDescriptor(proto, 'shutdown')?.value as (this: MemoryStore) => void;
+  let shutdownCount = 0;
+  proto.shutdown = function patchedShutdown(this: MemoryStore) {
+    shutdownCount += 1;
+    return origShutdown.call(this);
+  };
+
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: 'https://gate-0.example.test',
+    allowedHosts,
+    disableDynamicHostsPoll: true,
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    // 205 distinct origins exceed MAX_ORIGIN_ROUTERS (200) -> 5 evictions * 4 stores = 20 shutdowns.
+    for (let i = 0; i < 205; i += 1) {
+      const res = await rawHttpRequest(port, {
+        path: '/.well-known/oauth-authorization-server',
+        headers: { Host: `gate-${i}.example.test`, 'X-Forwarded-Proto': 'https' },
+      });
+      assert.strictEqual(res.status, 200);
+    }
+    assert.strictEqual(shutdownCount, 20, 'expected 4 MemoryStore shutdowns per evicted LRU origin (5 * 4 = 20)');
+
+    stop();
+    assert.strictEqual(shutdownCount, 820, 'expected stop() to shut down all 200 remaining origins (200 * 4 + 20 = 820)');
+  } finally {
+    proto.shutdown = origShutdown;
+    stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await api.close();
   }
 });

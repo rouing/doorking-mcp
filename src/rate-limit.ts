@@ -13,6 +13,7 @@ export interface RateLimiterOptions {
 
 export interface RateLimiterHandle {
   middleware: RequestHandler;
+  start: () => void;
   stop: () => void;
 }
 
@@ -32,8 +33,13 @@ export function createRateLimiter(opts: RateLimiterOptions): RateLimiterHandle {
     }
   };
 
-  const interval = setInterval(() => sweep(), Math.min(windowMs, 60_000));
-  interval.unref();
+  let interval: ReturnType<typeof setInterval> | null = null;
+
+  const start = (): void => {
+    if (interval) return;
+    interval = setInterval(() => sweep(), Math.min(windowMs, 60_000));
+    interval.unref();
+  };
 
   const middleware: RequestHandler = (req: Request, res: Response, next: NextFunction): void => {
     const now = Date.now();
@@ -61,8 +67,12 @@ export function createRateLimiter(opts: RateLimiterOptions): RateLimiterHandle {
 
   return {
     middleware,
+    start,
     stop: () => {
-      clearInterval(interval);
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
       buckets.clear();
     },
   };

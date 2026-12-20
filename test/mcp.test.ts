@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
@@ -430,11 +432,11 @@ test('physical mode enforces exact diffHash on send_to_gate, omits body on DELET
     const sendCall = state.calls.find((c) => c.method === 'POST' && c.url.endsWith('/send'));
     assert.deepStrictEqual(sendCall?.body, { confirm: true });
 
-    // Relay pulse sends { "0": true, holdMinutes: 1 } matching PUT /relays contract.
+    // Relay pulse sends { "0": true, holdMinutes: 1, reason } matching PUT /relays contract.
     const pulse = await mcp.callTool({ name: 'pulse_gate_relay', arguments: { relay: 0, reason: 'Delivery driver at main gate' } });
     assert.ok(!pulse.isError);
     const relayCall = state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'));
-    assert.deepStrictEqual(relayCall?.body, { '0': true, holdMinutes: 1 });
+    assert.deepStrictEqual(relayCall?.body, { '0': true, holdMinutes: 1, reason: 'Delivery driver at main gate' });
   });
 });
 
@@ -535,7 +537,7 @@ for (const [connType, label] of [['network_tcp', 'Network (TCP)'], ['rs232', 'RS
 
       const pulseRes = await mcp.callTool({ name: 'pulse_gate_relay', arguments: { relay: 0, reason: 'Delivery driver at main gate' } });
       assert.ok(!pulseRes.isError);
-      assert.deepStrictEqual(state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'))?.body, { '0': true, holdMinutes: 1 });
+      assert.deepStrictEqual(state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'))?.body, { '0': true, holdMinutes: 1, reason: 'Delivery driver at main gate' });
 
       const outputs = [listText, getToolText(statusRes), getToolText(pullRes), getToolText(jobRes), getToolText(sendRes), getToolText(pulseRes)];
       for (const text of outputs) {
@@ -1780,4 +1782,294 @@ test('G2-1: maskHistoryEvent masks access_code:* on Flash code and Device filter
     { field: 'Flash code 2 device', from: 'card:12345', to: 'card:67890' },
     { field: 'Device filter 2', from: 'transmitter:11111', to: 'transmitter:22222' },
   ]);
+});
+
+test('Wave 2: list_portal_requests masks payload phone and entryCode unless includeSensitive is true', async () => {
+  const api = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/api/gates') {
+      res.end(JSON.stringify({ gates: [{ phoneNumber: '5550100', siteName: 'Main', role: 'admin' }] }));
+      return;
+    }
+    if (req.url === '/api/gates/5550100/resident-requests') {
+      res.end(JSON.stringify({
+        requests: [
+          {
+            id: 1,
+            status: 'pending',
+            kind: 'phone',
+            payload: { phone: '5551234567', entryCode: '9876', note: 'new cell' },
+          },
+          {
+            id: 2,
+            status: 'pending',
+            kind: 'phone',
+            payload: { areaCode: '214', phone: '5550199', note: 'split phone' },
+          },
+        ],
+      }));
+      return;
+    }
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+  const port = (api.address() as AddressInfo).port;
+  const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'dks_test' });
+  const server = createDoorkingMcpServer(client, { allowWorkingCopyWrites: false, allowPhysical: false });
+  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  try {
+    const maskedRes = await mcp.callTool({ name: 'list_portal_requests', arguments: { phone: '5550100' } });
+    assert.ok(!maskedRes.isError, getToolText(maskedRes));
+    const masked = JSON.parse(getToolText(maskedRes)) as { requests: Array<{ payload: Record<string, unknown> }> };
+    assert.strictEqual(masked.requests[0]?.payload.phone, '•••-•••-4567');
+    assert.strictEqual(masked.requests[0]?.payload.entryCode, '••••');
+    assert.strictEqual(masked.requests[0]?.payload.note, 'new cell');
+    assert.strictEqual(masked.requests[1]?.payload.phone, '•••-•••-0199');
+    assert.strictEqual('areaCode' in (masked.requests[1]?.payload ?? {}), false);
+    assert.strictEqual(masked.requests[1]?.payload.note, 'split phone');
+
+    const rawRes = await mcp.callTool({ name: 'list_portal_requests', arguments: { phone: '5550100', includeSensitive: true } });
+    assert.ok(!rawRes.isError, getToolText(rawRes));
+    const raw = JSON.parse(getToolText(rawRes)) as { requests: Array<{ payload: Record<string, unknown> }> };
+    assert.strictEqual(raw.requests[0]?.payload.phone, '5551234567');
+    assert.strictEqual(raw.requests[0]?.payload.entryCode, '9876');
+    assert.strictEqual(raw.requests[1]?.payload.areaCode, '214');
+    assert.strictEqual(raw.requests[1]?.payload.phone, '5550199');
+  } finally {
+    await Promise.all([mcp.close(), server.close()]);
+    await new Promise<void>((resolve) => api.close(() => resolve()));
+  }
+});
+
+test('Wave 2: search_directory and query_transactions match only masked phone/entryCode values', async () => {
+  const api = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/api/gates') {
+      res.end(JSON.stringify({ gates: [{ phoneNumber: '5550100', siteName: 'Main', role: 'admin' }] }));
+      return;
+    }
+    if (req.url === '/api/gates/5550100/residents') {
+      res.end(JSON.stringify({
+        rows: [
+          {
+            directoryCode: '101',
+            name: 'Alice',
+            type: 'Resident',
+            areaCode: '555',
+            phone: '8675309',
+            entryCode: '4321',
+          },
+        ],
+      }));
+      return;
+    }
+    if (req.url?.startsWith('/api/gates/5550100/data')) {
+      res.end(JSON.stringify({
+        transactions: {
+          updated: '2026-12-19T00:00:00Z',
+          rows: [
+            {
+              ts: 1,
+              date: '2026-12-19',
+              time: '12:00:00',
+              minute: '20261219-1200',
+              eventType: 'Entry Code',
+              access: 'Admit',
+              name: 'Alice',
+              directoryCode: '101',
+              lookup: 'entryCode',
+              number: '4321',
+            },
+          ],
+          next: null,
+        },
+      }));
+      return;
+    }
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+  const port = (api.address() as AddressInfo).port;
+  const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'dks_test' });
+  const server = createDoorkingMcpServer(client, { allowWorkingCopyWrites: false, allowPhysical: false });
+  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  try {
+    // Raw hidden phone prefix digits must NOT match.
+    const prefixRes = await mcp.callTool({ name: 'search_directory', arguments: { phone: '5550100', query: '867' } });
+    assert.ok(!prefixRes.isError, getToolText(prefixRes));
+    assert.strictEqual((JSON.parse(getToolText(prefixRes)) as { totalMatches: number }).totalMatches, 0);
+
+    // Visible masked last 4 digits DO match.
+    const last4Res = await mcp.callTool({ name: 'search_directory', arguments: { phone: '5550100', query: '5309' } });
+    assert.ok(!last4Res.isError, getToolText(last4Res));
+    assert.strictEqual((JSON.parse(getToolText(last4Res)) as { totalMatches: number }).totalMatches, 1);
+
+    // Raw entry code must NOT match in query_transactions.
+    const rawCodeRes = await mcp.callTool({ name: 'query_transactions', arguments: { phone: '5550100', search: '4321' } });
+    assert.ok(!rawCodeRes.isError, getToolText(rawCodeRes));
+    assert.strictEqual((JSON.parse(getToolText(rawCodeRes)) as { totalMatches: number }).totalMatches, 0);
+
+    // Non-secret name still matches.
+    const nameRes = await mcp.callTool({ name: 'query_transactions', arguments: { phone: '5550100', search: 'Alice' } });
+    assert.ok(!nameRes.isError, getToolText(nameRes));
+    assert.strictEqual((JSON.parse(getToolText(nameRes)) as { totalMatches: number }).totalMatches, 1);
+  } finally {
+    await Promise.all([mcp.close(), server.close()]);
+    await new Promise<void>((resolve) => api.close(() => resolve()));
+  }
+});
+
+test('Wave 2: pulse_gate_relay forwards trimmed reason in PUT /relays body', async () => {
+  await withMockApi(
+    { allowWorkingCopyWrites: false, allowPhysical: true },
+    async ({ mcp, state }) => {
+      const res = await mcp.callTool({
+        name: 'pulse_gate_relay',
+        arguments: { phone: '5550100', relay: 0, state: 'open', holdMinutes: 2, reason: '  Delivery truck arrival  ' },
+      });
+      assert.ok(!res.isError, getToolText(res));
+      const putCall = state.calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'));
+      assert.ok(putCall, 'expected PUT /relays call');
+      assert.deepStrictEqual(putCall.body, { '0': true, holdMinutes: 2, reason: 'Delivery truck arrival' });
+    },
+  );
+});
+
+test('Wave 2: fetchPendingDiff distinguishes NO_PENDING_CHANGES from send-blocker 409s', async () => {
+  const cases: Array<{ status: number; body: Record<string, unknown>; expectedHasPending: boolean; expectedBlocked?: boolean; expectedBlockCode?: string }> = [
+    { status: 409, body: { error: 'The working copy has no changes to send.', code: 'NO_PENDING_CHANGES' }, expectedHasPending: false },
+    { status: 409, body: { error: 'The working copy has no changes to send.' }, expectedHasPending: false },
+    { status: 409, body: { error: 'Fix duplicate entry codes before sending.', code: 'SEND_BLOCKED_DUPLICATES' }, expectedHasPending: true, expectedBlocked: true, expectedBlockCode: 'SEND_BLOCKED_DUPLICATES' },
+    { status: 409, body: { error: 'Resolve conflicts first.', code: 'SEND_BLOCKED_CONFLICTS' }, expectedHasPending: true, expectedBlocked: true, expectedBlockCode: 'SEND_BLOCKED_CONFLICTS' },
+    { status: 409, body: { error: 'Missing cached files.', code: 'SEND_BLOCKED_MISSING_FILES' }, expectedHasPending: false, expectedBlocked: true, expectedBlockCode: 'SEND_BLOCKED_MISSING_FILES' },
+    { status: 409, body: { error: 'Profile mismatch.', code: 'SEND_BLOCKED_PROFILE' }, expectedHasPending: true, expectedBlocked: true, expectedBlockCode: 'SEND_BLOCKED_PROFILE' },
+  ];
+  for (const tc of cases) {
+    const api = http.createServer((_req, res) => {
+      res.writeHead(tc.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(tc.body));
+    });
+    await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+    const port = (api.address() as AddressInfo).port;
+    const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'dks_test' });
+    try {
+      const diff = await fetchPendingDiff(client, '5550100');
+      assert.strictEqual(diff.hasPendingChanges, tc.expectedHasPending, JSON.stringify(tc.body));
+      assert.strictEqual(diff.blocked, tc.expectedBlocked, JSON.stringify(tc.body));
+      assert.strictEqual(diff.blockCode, tc.expectedBlockCode, JSON.stringify(tc.body));
+      assert.strictEqual(diff.diffHash, null);
+      assert.strictEqual(diff.message, tc.body.error);
+    } finally {
+      await new Promise<void>((resolve) => api.close(() => resolve()));
+    }
+  }
+});
+
+test('Wave 2: rethrowLiveRelayError matches LIVE_RELAYS_UNAVAILABLE code first', () => {
+  const errWithCode = new DoorkingApiError('Board unavailable right now.', 409, {
+    error: 'Board unavailable right now.',
+    code: 'LIVE_RELAYS_UNAVAILABLE',
+    reason: 'connection',
+  });
+  assert.strictEqual(errWithCode.code, 'LIVE_RELAYS_UNAVAILABLE');
+  assert.throws(
+    () => rethrowLiveRelayError(errWithCode),
+    (thrown: unknown) => thrown instanceof Error && !(thrown instanceof DoorkingApiError) && thrown.message === 'Board unavailable right now.',
+  );
+
+  const unrelated409 = new DoorkingApiError('Fix duplicate entry codes before sending.', 409, {
+    error: 'Fix duplicate entry codes before sending.',
+    code: 'SEND_BLOCKED_DUPLICATES',
+  });
+  assert.throws(
+    () => rethrowLiveRelayError(unrelated409),
+    (thrown: unknown) => thrown === unrelated409,
+  );
+});
+
+test('Wave 2: gate-summary resource normalizes gate metadata and strips link targets', async () => {
+  await withMockApi(
+    { allowWorkingCopyWrites: false, allowPhysical: false },
+    async ({ mcp }) => {
+      const res = await mcp.readResource({ uri: 'doorking://gates/5550100/summary' });
+      const text = (res.contents[0] as { text: string }).text;
+      const summary = JSON.parse(text) as { gate: Record<string, unknown> };
+      assert.strictEqual(summary.gate.connType, 'network_tcp');
+      assert.strictEqual(summary.gate.connTypeLabel, 'Network (TCP)');
+      assert.strictEqual(summary.gate.systemFamily, 'series30');
+      assert.strictEqual('netHost' in summary.gate, false);
+      assert.strictEqual('netPort' in summary.gate, false);
+      assert.strictEqual('dksPhone' in summary.gate, false);
+    },
+    { directGate: 'network_tcp' },
+  );
+});
+
+test('Wave 2: MCP tool HTTP routes match API MCP_SCOPE_ROUTES contract', (t) => {
+  const requestsPath = path.resolve(import.meta.dirname, '../../api/web/requests.ts');
+  if (!fs.existsSync(requestsPath)) {
+    t.skip('api/web/requests.ts not present in standalone checkout');
+    return;
+  }
+  const src = fs.readFileSync(requestsPath, 'utf8');
+  const allowedRoutes = new Set<string>();
+  const alwaysMatch = /const\s+MCP_ALWAYS_ALLOWED\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(src);
+  if (alwaysMatch?.[1]) {
+    for (const m of alwaysMatch[1].matchAll(/['"`]([^'"`]+)['"`]/g)) {
+      if (m[1]) allowedRoutes.add(m[1]);
+    }
+  }
+  const scopeBlock = /const\s+MCP_SCOPE_ROUTES[^=]*=\s*\{([\s\S]*?)\n\};/.exec(src);
+  assert.ok(scopeBlock?.[1], 'expected MCP_SCOPE_ROUTES in api/web/requests.ts');
+  for (const m of scopeBlock[1].matchAll(/[`'"](GET|POST|PUT|PATCH|DELETE)\s+([^`'"]+)[`'"]/g)) {
+    const method = m[1];
+    const pattern = (m[2] ?? '')
+      .replace(/\$\{G\}/g, '/api/gates/:phone')
+      .replace(/\$\{P\}/g, '/api/portal/gates/:phone');
+    allowedRoutes.add(`${method} ${pattern}`);
+  }
+
+  const expectedMcpRoutes = [
+    'GET /api/gates',
+    'GET /api/gates/:phone',
+    'GET /api/gates/:phone/residents',
+    'GET /api/gates/:phone/residents/suggest-code',
+    'GET /api/gates/:phone/residents/:code',
+    'GET /api/gates/:phone/residents/:code/history',
+    'GET /api/gates/:phone/data',
+    'GET /api/gates/:phone/job',
+    'GET /api/gates/:phone/settings',
+    'GET /api/gates/:phone/prefs',
+    'GET /api/gates/:phone/audit',
+    'GET /api/gates/:phone/history',
+    'GET /api/gates/:phone/pull-archive',
+    'GET /api/gates/:phone/schedules',
+    'GET /api/gates/:phone/relays',
+    'GET /api/gates/:phone/send',
+    'GET /api/gates/:phone/working-copy',
+    'GET /api/gates/:phone/snapshots',
+    'GET /api/gates/:phone/resident-requests',
+    'GET /api/gates/:phone/bridge',
+    'POST /api/gates/:phone/pull',
+    'POST /api/gates/:phone/residents',
+    'PUT /api/gates/:phone/residents/:code',
+    'DELETE /api/gates/:phone/residents/:code',
+    'PUT /api/gates/:phone/residents/:code/note',
+    'PUT /api/gates/:phone/settings',
+    'DELETE /api/gates/:phone/working-copy',
+    'POST /api/gates/:phone/resident-requests/:id/review',
+    'POST /api/gates/:phone/send',
+    'PUT /api/gates/:phone/relays',
+    'GET /api/portal/gates/:phone/me',
+    'GET /api/portal/gates/:phone/status',
+    'GET /api/portal/gates/:phone/activity',
+    'POST /api/portal/gates/:phone/buzz',
+  ];
+  for (const route of expectedMcpRoutes) {
+    assert.ok(allowedRoutes.has(route), `Route missing from API MCP_SCOPE_ROUTES: ${route}`);
+  }
 });

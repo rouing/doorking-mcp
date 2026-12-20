@@ -101,7 +101,11 @@ export function rethrowLiveRelayError(err: unknown): never {
   if (
     err instanceof DoorkingApiError
     && err.status === 409
-    && (Object.hasOwn(LIVE_RELAY_REFUSAL_MESSAGES, err.message) || LIVE_RELAY_REFUSAL_PATTERN.test(err.message))
+    && (
+      err.code === 'LIVE_RELAYS_UNAVAILABLE'
+      || Object.hasOwn(LIVE_RELAY_REFUSAL_MESSAGES, err.message)
+      || LIVE_RELAY_REFUSAL_PATTERN.test(err.message)
+    )
   ) {
     throw new Error(err.message);
   }
@@ -126,6 +130,8 @@ export function boardFirmwareHints(boardInfo?: BoardInfo | null): string[] {
 
 export interface PendingDiffResult {
   hasPendingChanges: boolean;
+  blocked?: boolean;
+  blockCode?: string;
   diffHash: string | null;
   changeCount: number;
   changes: NonNullable<SendPreview['changes']>;
@@ -156,8 +162,20 @@ export async function fetchPendingDiff(
     };
   } catch (err) {
     if (err instanceof DoorkingApiError && err.status === 409) {
+      if (err.code === 'NO_PENDING_CHANGES' || (!err.code && err.message === 'The working copy has no changes to send.')) {
+        return {
+          hasPendingChanges: false,
+          diffHash: null,
+          changeCount: 0,
+          changes: [],
+          changedBlocks: {},
+          message: err.message,
+        };
+      }
       return {
-        hasPendingChanges: false,
+        hasPendingChanges: err.code !== 'SEND_BLOCKED_MISSING_FILES',
+        blocked: true,
+        ...(err.code ? { blockCode: err.code } : {}),
         diffHash: null,
         changeCount: 0,
         changes: [],

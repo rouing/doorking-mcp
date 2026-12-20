@@ -108,51 +108,8 @@ export const SERIES1812_ALLOWED_CONN_TYPES: readonly ConnType[] = [
   'local_serial',
 ];
 
-function series30CapabilityDefaults(
-  flags: Pick<GateCapabilities, 'liveRelays' | 'fullImageSync' | 'incrementalTransactions' | 'serverInitiated'>,
-): GateCapabilities {
+function baseCapabilities() {
   return {
-    systemFamily: 'series30',
-    ...flags,
-    maxRelays: 19,
-    builtInRelays: 3,
-    maxDirectorySlots: 3000,
-    imageSizeBytes: 131072,
-    writesEnabled: true,
-    supportsTracker: true,
-    supportsElevators: true,
-    supportsApb: true,
-    supportsAreaCodes: true,
-    supportsDirDigits: true,
-    supportsHiddenDirectory: true,
-    supportsFlashCodes: false,
-    supportsCallForward: false,
-    supportsDnd: false,
-    supportsBoardEmail: false,
-    supportsDeviceTypes: false,
-    supportsResidentTimeZones: false,
-    entryCodeDigits: 4,
-    allowedConnTypes: [...SERIES30_ALLOWED_CONN_TYPES],
-    areaCodeModes: [10, 255],
-    supportsOutsideLineDigit: true,
-    supportsDownloadStamps: true,
-    supportsMemPlus: false,
-    supportsRelay0: true,
-    supportsCards: true,
-    supportsSecurityLevels: true,
-    serialBauds: [9600, 19200],
-    localRelays: true,
-  };
-}
-
-function series4eCapabilityDefaults(connType: ConnType): GateCapabilities {
-  return {
-    systemFamily: 'series4e',
-    liveRelays: false,
-    liveRelaysReason: 'family',
-    fullImageSync: connType !== 'im_server_modem',
-    incrementalTransactions: connType === 'im_server_modem',
-    serverInitiated: connType !== 'local_serial',
     maxRelays: 19,
     builtInRelays: 3,
     maxDirectorySlots: 3000,
@@ -171,11 +128,9 @@ function series4eCapabilityDefaults(connType: ConnType): GateCapabilities {
     supportsDeviceTypes: false,
     supportsResidentTimeZones: false,
     entryCodeDigits: 4,
-    allowedConnTypes: [...SERIES4E_ALLOWED_CONN_TYPES],
-    areaCodeModes: [10],
     supportsOutsideLineDigit: false,
     supportsDownloadStamps: true,
-    supportsMemPlus: true,
+    supportsMemPlus: false,
     supportsRelay0: true,
     supportsCards: true,
     supportsSecurityLevels: true,
@@ -184,8 +139,39 @@ function series4eCapabilityDefaults(connType: ConnType): GateCapabilities {
   };
 }
 
+function series30CapabilityDefaults(
+  flags: Pick<GateCapabilities, 'liveRelays' | 'fullImageSync' | 'incrementalTransactions' | 'serverInitiated'>,
+): GateCapabilities {
+  return {
+    ...baseCapabilities(),
+    systemFamily: 'series30',
+    ...flags,
+    supportsApb: true,
+    allowedConnTypes: [...SERIES30_ALLOWED_CONN_TYPES],
+    areaCodeModes: [10, 255],
+    supportsOutsideLineDigit: true,
+    localRelays: true,
+  };
+}
+
+function series4eCapabilityDefaults(connType: ConnType): GateCapabilities {
+  return {
+    ...baseCapabilities(),
+    systemFamily: 'series4e',
+    liveRelays: false,
+    liveRelaysReason: 'family',
+    fullImageSync: connType !== 'im_server_modem',
+    incrementalTransactions: connType === 'im_server_modem',
+    serverInitiated: connType !== 'local_serial',
+    allowedConnTypes: [...SERIES4E_ALLOWED_CONN_TYPES],
+    areaCodeModes: [10],
+    supportsMemPlus: true,
+  };
+}
+
 function series1812CapabilityDefaults(connType: ConnType): GateCapabilities {
   return {
+    ...baseCapabilities(),
     systemFamily: 'series1812',
     liveRelays: connType === 'dks_cellular' || connType === 'network_tcp',
     fullImageSync: true,
@@ -198,7 +184,6 @@ function series1812CapabilityDefaults(connType: ConnType): GateCapabilities {
     writesEnabled: false,
     supportsTracker: false,
     supportsElevators: false,
-    supportsApb: false,
     supportsAreaCodes: false,
     supportsDirDigits: false,
     supportsHiddenDirectory: false,
@@ -211,14 +196,9 @@ function series1812CapabilityDefaults(connType: ConnType): GateCapabilities {
     entryCodeDigits: 5,
     allowedConnTypes: [...SERIES1812_ALLOWED_CONN_TYPES],
     areaCodeModes: [],
-    supportsOutsideLineDigit: false,
     supportsDownloadStamps: false,
-    supportsMemPlus: false,
-    supportsRelay0: true,
     supportsCards: false,
     supportsSecurityLevels: false,
-    serialBauds: [9600, 19200],
-    localRelays: false,
   };
 }
 
@@ -558,12 +538,14 @@ export interface SendPreview {
 export class DoorkingApiError extends Error {
   readonly status: number;
   readonly body: Record<string, unknown>;
+  readonly code?: string;
 
   constructor(message: string, status: number, body: Record<string, unknown>) {
     super(message);
     this.name = 'DoorkingApiError';
     this.status = status;
     this.body = body;
+    this.code = typeof body.code === 'string' && body.code ? body.code : undefined;
   }
 }
 

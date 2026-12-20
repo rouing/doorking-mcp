@@ -22,7 +22,7 @@ import {
   type SendPreview,
   type SettingsReply,
 } from '../client.ts';
-import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskResident, type HistoryFieldDiff } from '../masking.ts';
+import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskPhone, maskResident, type HistoryFieldDiff } from '../masking.ts';
 import {
   DEFAULT_LIMIT,
   MAX_LIMIT,
@@ -82,11 +82,12 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       if (kind === 'device' && r.type !== 'Device') return false;
       if (securityLevel !== undefined && Number(r.securityLevel) !== securityLevel) return false;
       if (!q) return true;
+      const visiblePhone = maskPhone(r.areaCode, r.phone).toLowerCase();
       return (
         (r.name || '').toLowerCase().includes(q)
         || (r.directoryCode || '').toLowerCase().includes(q)
         || (r.note || '').toLowerCase().includes(q)
-        || (r.phone || '').includes(q)
+        || visiblePhone.includes(q)
         || (r.cards || []).some((c) => c.includes(q))
         || (r.devType !== 'access_code' && (r.deviceNumber || '').toLowerCase().includes(q))
       );
@@ -197,12 +198,15 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       if (dc && (r.directoryCode || '').replace(/^0+/, '') !== dc) return false;
       if (dateFrom && (r.date || '') < dateFrom) return false;
       if (dateTo && (r.date || '') > dateTo) return false;
-      if (q && !(
-        (r.name || '').toLowerCase().includes(q)
-        || (r.directoryCode || '').toLowerCase().includes(q)
-        || String(r.number || '').toLowerCase().includes(q)
-        || (r.eventType || '').toLowerCase().includes(q)
-      )) return false;
+      if (q) {
+        const visibleNumber = r.lookup === 'entryCode' ? maskEntryCode(String(r.number ?? '')) : String(r.number ?? '');
+        if (!(
+          (r.name || '').toLowerCase().includes(q)
+          || (r.directoryCode || '').toLowerCase().includes(q)
+          || visibleNumber.toLowerCase().includes(q)
+          || (r.eventType || '').toLowerCase().includes(q)
+        )) return false;
+      }
       return true;
     });
     const pageRows = filtered.slice(start, start + cap);
@@ -311,6 +315,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
     return {
       phone: p,
       hasPendingChanges: diff.hasPendingChanges,
+      ...(diff.blocked ? { blocked: true } : {}),
       diffHash: diff.diffHash,
       changeCount: diff.changeCount,
       changes: diff.changes,
@@ -479,14 +484,36 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       inputSchema: {
         phone: phoneField,
         status: z.enum(['all', 'pending', 'approved', 'rejected']).optional().describe('Filter by request status (default: pending).'),
+        includeSensitive: z.boolean().optional().describe('When true, returns unmasked phone numbers and entry codes in request payloads. Default: false.'),
       },
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-    }, ({ phone, status }) => runTool(async () => {
+    }, ({ phone, status, includeSensitive }) => runTool(async () => {
       const p = await client.resolveGate(phone);
-      const data = await client.request<{ requests: Array<{ status: string }> }>('GET', client.gatePath(p, '/resident-requests'));
+      const data = await client.request<{ requests: Array<{ status: string; payload?: Record<string, unknown> }> }>(
+        'GET',
+        client.gatePath(p, '/resident-requests'),
+      );
       const want = status || 'pending';
       const rows = want === 'all' ? (data.requests || []) : (data.requests || []).filter((r) => r.status === want);
-      return { phone: p, status: want, count: rows.length, requests: rows.slice(0, MAX_LIMIT) };
+      const sliced = rows.slice(0, MAX_LIMIT);
+      const requests = includeSensitive ? sliced : sliced.map((r) => {
+        if (!r.payload || typeof r.payload !== 'object' || Array.isArray(r.payload)) return r;
+        const payload: Record<string, unknown> = { ...r.payload };
+        const hasPhone = typeof payload.phone === 'string' || typeof payload.phone === 'number';
+        const hasAreaCode = typeof payload.areaCode === 'string' || typeof payload.areaCode === 'number';
+        if (hasPhone || hasAreaCode) {
+          payload.phone = maskPhone(
+            hasAreaCode ? String(payload.areaCode) : '',
+            hasPhone ? String(payload.phone) : '',
+          );
+          delete payload.areaCode;
+        }
+        if (typeof payload.entryCode === 'string' || typeof payload.entryCode === 'number') {
+          payload.entryCode = maskEntryCode(String(payload.entryCode));
+        }
+        return { ...r, payload };
+      });
+      return { phone: p, status: want, count: rows.length, requests };
     }));
   }
 }
@@ -708,7 +735,8 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
       }
     }
     const isRelease = state === 'release';
-    const payload: Record<string, unknown> = { [String(relay)]: !isRelease };
+    const trimmedReason = reason.trim();
+    const payload: Record<string, unknown> = { [String(relay)]: !isRelease, reason: trimmedReason };
     if (!isRelease) payload.holdMinutes = holdMinutes ?? 1;
     const res = await client.request<Record<string, unknown>>('PUT', client.gatePath(p, '/relays'), payload).catch(rethrowLiveRelayError);
     return {
@@ -716,7 +744,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
       relay,
       state: isRelease ? 'release' : 'open',
       ...(isRelease ? {} : { holdMinutes: holdMinutes ?? 1 }),
-      reason: reason.trim(),
+      reason: trimmedReason,
       response: res,
     };
   }));

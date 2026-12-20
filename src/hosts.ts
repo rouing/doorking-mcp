@@ -108,6 +108,7 @@ export class HostRegistry {
   private readonly issuerHostname: string;
   private readonly staticHosts: ReadonlySet<string>;
   private readonly disablePoll: boolean;
+  private readonly pollIntervalMs: number;
   private readonly onMissCooldownMs: number;
   private readonly abortController = new AbortController();
 
@@ -116,6 +117,7 @@ export class HostRegistry {
   private inFlight: Promise<boolean> | null = null;
   private lastMissRefreshAt = -Infinity;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private started = false;
   private stopped = false;
 
   constructor(opts: HostRegistryOptions) {
@@ -123,6 +125,7 @@ export class HostRegistry {
     this.issuerUrl = opts.issuerUrl;
     this.issuerHostname = opts.issuerUrl.hostname.toLowerCase();
     this.disablePoll = Boolean(opts.disablePoll);
+    this.pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_MS;
     this.onMissCooldownMs = opts.onMissCooldownMs ?? DEFAULT_ON_MISS_COOLDOWN_MS;
 
     const staticSet = new Set<string>();
@@ -135,17 +138,18 @@ export class HostRegistry {
       if (normalized) staticSet.add(normalized.hostname);
     }
     this.staticHosts = staticSet;
+  }
 
-    if (!this.disablePoll) {
-      // Initial best-effort fetch so verified custom domains are available immediately on boot.
-      void this.refresh();
-      const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_MS;
-      if (pollMs > 0) {
-        this.pollTimer = setInterval(() => {
-          void this.refresh();
-        }, pollMs);
-        this.pollTimer.unref();
-      }
+  start(): void {
+    if (this.stopped || this.started || this.disablePoll) return;
+    this.started = true;
+    // Initial best-effort fetch so verified custom domains are available immediately on boot.
+    void this.refresh();
+    if (this.pollIntervalMs > 0) {
+      this.pollTimer = setInterval(() => {
+        void this.refresh();
+      }, this.pollIntervalMs);
+      this.pollTimer.unref();
     }
   }
 
