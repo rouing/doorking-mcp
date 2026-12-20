@@ -22,7 +22,6 @@ import {
   type SendPreview,
   type SettingsReply,
 } from '../client.ts';
-import { generateSafeEntryCode } from '../entry-codes.ts';
 import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskResident, type HistoryFieldDiff } from '../masking.ts';
 import {
   DEFAULT_LIMIT,
@@ -40,7 +39,7 @@ import {
 function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient, policy: McpPolicy): void {
   server.registerTool('list_gates', {
     title: 'List accessible gates',
-    description: 'Lists DoorKing gates accessible with the configured credential, including systemFamily (series30 or series1812), boardInfo (1812 boardId/fwRev/compatSuffix when known), role, site name, connection type (connType / connTypeLabel), and full capabilities (liveRelays, fullImageSync, incrementalTransactions, serverInitiated, maxRelays, maxDirectorySlots, writesEnabled, entryCodeDigits, feature flags, allowedConnTypes).',
+    description: 'Lists DoorKing gates accessible with the configured credential, including systemFamily (series30, series4e, or series1812), boardInfo (1812 boardId/fwRev/compatSuffix when known), role, site name, connection type (connType / connTypeLabel), openableRelays, and full capabilities (liveRelays, liveRelaysReason, fullImageSync, incrementalTransactions, serverInitiated, maxRelays, maxDirectorySlots, writesEnabled, entryCodeDigits, feature flags, allowedConnTypes).',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, () => runTool(async () => ({
     gates: await client.listGates(),
@@ -137,23 +136,16 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('generate_safe_entry_code', {
     title: 'Generate safe entry code',
-    description: 'Reads existing entry codes, directory codes, and 1812 access_code device numbers from the gate working copy and generates a non-colliding, non-weak keypad entry code (4 digits on Series-30, 5 digits on DoorKing 1812).',
+    description: 'Calls the server to suggest a non-colliding, non-weak keypad entry code (4 digits on Series-30/Series-4E, 5 digits on DoorKing 1812).',
     inputSchema: { phone: phoneField },
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, ({ phone }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const [gate, data] = await Promise.all([
-      client.getGate(p).catch(() => null),
-      client.request<ResidentsReply>('GET', client.gatePath(p, '/residents')),
-    ]);
-    const digits = gate?.capabilities.entryCodeDigits ?? 4;
-    const used: string[] = [];
-    for (const r of data.rows || []) {
-      if (r.entryCode) used.push(r.entryCode);
-      if (r.directoryCode) used.push(r.directoryCode);
-      if (r.devType === 'access_code' && r.deviceNumber) used.push(r.deviceNumber);
-    }
-    return { phone: p, digits, suggestedEntryCode: generateSafeEntryCode(used, digits) };
+    const reply = await client.request<{ code: string; codes: string[]; digits: number }>(
+      'GET',
+      client.gatePath(p, '/residents/suggest-code'),
+    );
+    return { phone: p, digits: reply.digits, suggestedEntryCode: reply.code };
   }));
 
   server.registerTool('query_transactions', {
@@ -304,14 +296,17 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('preview_pending_changes', {
     title: 'Preview unsent working-copy changes',
-    description: 'Returns the exact human-readable diff between the local working copy and the last gate pull, plus a `diffHash` required by `send_to_gate`. Returns `hasPendingChanges: false` when clean.',
-    inputSchema: { phone: phoneField },
+    description: 'Returns the exact human-readable diff between the local working copy and the last gate pull, plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
+    inputSchema: {
+      phone: phoneField,
+      includeSensitive: z.boolean().optional().describe('When true, returns unmasked phone numbers and entry codes in change diffs. Default: false.'),
+    },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-  }, ({ phone }) => runTool(async () => {
+  }, ({ phone, includeSensitive }) => runTool(async () => {
     const p = await client.resolveGate(phone);
     const [status, diff] = await Promise.all([
       client.request<Record<string, unknown>>('GET', client.gatePath(p, '/working-copy')),
-      fetchPendingDiff(client, p),
+      fetchPendingDiff(client, p, { includeSensitive }),
     ]);
     return {
       phone: p,
@@ -505,7 +500,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       mode: z.enum(['create', 'update']).describe('"create" adds a new directory code; "update" modifies an existing code.'),
       directoryCode: directoryCodeField.describe('Directory code (e.g. "101", or "dev-51".."dev-100" for 1812 device-only slots).'),
       name: z.string().max(15).optional().describe('Display name (max 15 printable ASCII chars).'),
-      type: z.enum(['Resident', 'Vendor']).optional().describe('Entry kind (used when creating a new entry).'),
+      type: z.enum(['Resident', 'Vendor', 'Device']).optional().describe('Entry kind (used when creating a new entry).'),
       hidden: z.boolean().optional().describe('Hide from entry-panel directory.'),
       areaCode: z.string().max(4).optional().describe('3- or 4-digit area code.'),
       phoneNumber: z.string().max(20).optional().describe('Phone number (7 local digits on Series-30; up to 20 chars on 1812 DirCode 24..50).'),
@@ -529,6 +524,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     if (mode === 'create') {
       payload.directoryCode = code;
       if (type === 'Vendor') payload.vendor = true;
+      if (type === 'Device') payload.deviceOnly = true;
       res = await client.request<Record<string, unknown>>('POST', client.gatePath(p, '/residents'), payload);
     } else {
       res = await client.request<Record<string, unknown>>(
@@ -699,9 +695,17 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     if (gate?.capabilities.liveRelays === false) {
       throw new Error(liveRelaysUnsupportedMessage(gate.connType, gate.systemFamily));
     }
-    const maxRelays = gate?.capabilities.maxRelays ?? 19;
-    if (relay >= maxRelays) {
-      throw new Error(`Relay index ${relay} is out of range for this gate (allowed: 0-${maxRelays - 1}).`);
+    const openable = gate?.openableRelays;
+    if (Array.isArray(openable)) {
+      if (!openable.includes(relay)) {
+        const allowed = openable.length ? openable.join(', ') : 'none';
+        throw new Error(`Relay index ${relay} is not openable for this gate (allowed: ${allowed}).`);
+      }
+    } else {
+      const maxRelays = gate?.capabilities.maxRelays ?? 19;
+      if (relay >= maxRelays) {
+        throw new Error(`Relay index ${relay} is out of range for this gate (allowed: 0-${maxRelays - 1}).`);
+      }
     }
     const isRelease = state === 'release';
     const payload: Record<string, unknown> = { [String(relay)]: !isRelease };

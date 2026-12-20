@@ -81,15 +81,6 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       if (!me) return null;
       const capable = (me.gate.capabilities?.liveRelays ?? g.capabilities?.liveRelays) !== false;
       if (capable && !me.portal.buzzEnabled) return null;
-      const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
-      const allowedRelays = granted
-        ? allRelays.filter((r) => granted.includes(r.relay))
-        : me.portal.buzzRelayLabels;
-      if (!allowedRelays.length) return null;
-      const st = includeStatus && capable
-        ? await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null)
-        : null;
-      const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
       const connType = me.gate.connType ?? g.connType ?? 'dks_cellular';
       const systemFamily: SystemFamily = me.gate.systemFamily
         ?? me.gate.capabilities?.systemFamily
@@ -98,8 +89,20 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       const maxRelays = me.gate.capabilities?.maxRelays
         ?? g.capabilities?.maxRelays
         ?? (systemFamily === 'series1812' ? 8 : 19);
+      const openableRelays = g.openableRelays;
+      const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
+      const allowedRelays = (granted
+        ? allRelays.filter((r) => granted.includes(r.relay))
+        : me.portal.buzzRelayLabels)
+        .filter((r) => (Array.isArray(openableRelays) ? openableRelays.includes(r.relay) : r.relay >= 0 && r.relay < maxRelays));
+      if (!allowedRelays.length) return null;
+      const st = includeStatus && capable
+        ? await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null)
+        : null;
+      const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
+      const liveRelaysReason = me.gate.capabilities?.liveRelaysReason ?? g.capabilities?.liveRelaysReason;
       const status = !liveRelaysSupported
-        ? liveRelaysUnavailableLabel(connType, systemFamily)
+        ? liveRelaysUnavailableLabel(connType, systemFamily, liveRelaysReason)
         : st && st.busyReason === 'offline'
           ? 'Offline'
           : st && !st.available
@@ -120,7 +123,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         connType,
         connTypeLabel: (CONN_TYPE_LABELS as Record<string, string>)[connType] ?? connType,
         liveRelaysSupported,
-        relays: allowedRelays.filter((r) => r.relay >= 0 && r.relay < maxRelays),
+        relays: allowedRelays,
       };
     }));
     return results.filter((entry): entry is GrantedEntrance => entry !== null);

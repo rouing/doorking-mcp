@@ -20,7 +20,9 @@ export type KnownConnType =
 
 export type ConnType = KnownConnType | (string & {});
 
-export type SystemFamily = 'series30' | 'series1812';
+export type SystemFamily = 'series30' | 'series4e' | 'series1812';
+
+export type LiveRelaysReason = 'connection' | 'family' | 'boardRevision';
 
 export interface BoardInfo {
   boardId: number;
@@ -69,6 +71,16 @@ export interface GateCapabilities {
   supportsResidentTimeZones: boolean;
   entryCodeDigits: number;
   allowedConnTypes: ConnType[];
+  areaCodeModes?: Array<10 | 255>;
+  supportsOutsideLineDigit?: boolean;
+  supportsDownloadStamps?: boolean;
+  supportsMemPlus?: boolean;
+  supportsRelay0?: boolean;
+  supportsCards?: boolean;
+  supportsSecurityLevels?: boolean;
+  serialBauds?: number[];
+  localRelays?: boolean;
+  liveRelaysReason?: LiveRelaysReason;
 }
 
 export const SERIES30_ALLOWED_CONN_TYPES: readonly ConnType[] = [
@@ -79,6 +91,12 @@ export const SERIES30_ALLOWED_CONN_TYPES: readonly ConnType[] = [
   'network_tcp',
   'rs232',
   'serial_bridge',
+  'local_serial',
+];
+
+export const SERIES4E_ALLOWED_CONN_TYPES: readonly ConnType[] = [
+  'im_server_modem',
+  'rs232',
   'local_serial',
 ];
 
@@ -115,6 +133,54 @@ function series30CapabilityDefaults(
     supportsResidentTimeZones: false,
     entryCodeDigits: 4,
     allowedConnTypes: [...SERIES30_ALLOWED_CONN_TYPES],
+    areaCodeModes: [10, 255],
+    supportsOutsideLineDigit: true,
+    supportsDownloadStamps: true,
+    supportsMemPlus: false,
+    supportsRelay0: true,
+    supportsCards: true,
+    supportsSecurityLevels: true,
+    serialBauds: [9600, 19200],
+    localRelays: true,
+  };
+}
+
+function series4eCapabilityDefaults(connType: ConnType): GateCapabilities {
+  return {
+    systemFamily: 'series4e',
+    liveRelays: false,
+    liveRelaysReason: 'family',
+    fullImageSync: connType !== 'im_server_modem',
+    incrementalTransactions: connType === 'im_server_modem',
+    serverInitiated: connType !== 'local_serial',
+    maxRelays: 19,
+    builtInRelays: 3,
+    maxDirectorySlots: 3000,
+    imageSizeBytes: 131072,
+    writesEnabled: true,
+    supportsTracker: true,
+    supportsElevators: true,
+    supportsApb: false,
+    supportsAreaCodes: true,
+    supportsDirDigits: true,
+    supportsHiddenDirectory: true,
+    supportsFlashCodes: false,
+    supportsCallForward: false,
+    supportsDnd: false,
+    supportsBoardEmail: false,
+    supportsDeviceTypes: false,
+    supportsResidentTimeZones: false,
+    entryCodeDigits: 4,
+    allowedConnTypes: [...SERIES4E_ALLOWED_CONN_TYPES],
+    areaCodeModes: [10],
+    supportsOutsideLineDigit: false,
+    supportsDownloadStamps: true,
+    supportsMemPlus: true,
+    supportsRelay0: true,
+    supportsCards: true,
+    supportsSecurityLevels: true,
+    serialBauds: [9600, 19200],
+    localRelays: false,
   };
 }
 
@@ -144,6 +210,15 @@ function series1812CapabilityDefaults(connType: ConnType): GateCapabilities {
     supportsResidentTimeZones: true,
     entryCodeDigits: 5,
     allowedConnTypes: [...SERIES1812_ALLOWED_CONN_TYPES],
+    areaCodeModes: [],
+    supportsOutsideLineDigit: false,
+    supportsDownloadStamps: false,
+    supportsMemPlus: false,
+    supportsRelay0: true,
+    supportsCards: false,
+    supportsSecurityLevels: false,
+    serialBauds: [9600, 19200],
+    localRelays: false,
   };
 }
 
@@ -179,6 +254,9 @@ export const LIVE_RELAYS_UNSUPPORTED = 'Live relay control is not supported for 
 export const LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED =
   'Server-side live relays are not available for Local RS-232 gates. Plug in via Web Serial from a desktop browser to test relays on-site.';
 
+export const SERIES4E_LIVE_RELAYS_UNSUPPORTED =
+  'Live relay control is not supported on Series 4E gates.';
+
 export const RS232_1812_LIVE_RELAYS_UNSUPPORTED =
   'Live relay control is not supported over RS-232 Direct for DoorKing 1812 gates. Use DKS Cellular or Network (TCP) for live relays.';
 
@@ -191,7 +269,14 @@ export const LOCAL_SERIAL_SYNC_UNSUPPORTED =
 export const WRITES_1812_DISABLED =
   'DoorKing 1812 flash writes are currently disabled (server setting dks.enable1812Writes is off). Pulls and live relays still work, but sending changes is blocked.';
 
+export function resolveSystemFamily(family?: unknown, capsFamily?: unknown): SystemFamily {
+  if (family === 'series1812' || capsFamily === 'series1812') return 'series1812';
+  if (family === 'series4e' || capsFamily === 'series4e') return 'series4e';
+  return 'series30';
+}
+
 export function liveRelaysUnsupportedMessage(connType?: ConnType, systemFamily: SystemFamily = 'series30'): string {
+  if (systemFamily === 'series4e') return SERIES4E_LIVE_RELAYS_UNSUPPORTED;
   if (systemFamily === 'series1812') {
     if (connType === 'local_serial') return LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED;
     if (connType === 'rs232') return RS232_1812_LIVE_RELAYS_UNSUPPORTED;
@@ -200,7 +285,17 @@ export function liveRelaysUnsupportedMessage(connType?: ConnType, systemFamily: 
   return connType === 'local_serial' ? LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED : LIVE_RELAYS_UNSUPPORTED;
 }
 
-export function liveRelaysUnavailableLabel(connType?: ConnType, systemFamily: SystemFamily = 'series30'): string {
+export function liveRelaysUnavailableLabel(
+  connType?: ConnType,
+  systemFamily: SystemFamily = 'series30',
+  liveRelaysReason?: LiveRelaysReason,
+): string {
+  if (liveRelaysReason === 'family' || systemFamily === 'series4e') {
+    return systemFamily === 'series4e' ? 'Not supported on Series 4E' : 'Not supported on this board family';
+  }
+  if (liveRelaysReason === 'boardRevision') {
+    return 'Not supported on this board revision';
+  }
   if (connType === 'local_serial') return 'Not supported on Local RS-232 (Web Serial)';
   if (systemFamily === 'series1812' && connType === 'rs232') return 'Not supported on RS-232 Direct (1812)';
   return 'Not supported on IM Server Modem';
@@ -215,6 +310,7 @@ export interface GateInfo {
   boardInfo?: BoardInfo | null;
   connType?: ConnType;
   capabilities?: Partial<GateCapabilities>;
+  openableRelays?: number[];
 }
 
 export type NormalizedGateInfo = GateInfo & {
@@ -227,6 +323,7 @@ export type NormalizedGateInfo = GateInfo & {
 /** Computes default capabilities for a connection type and system family when an older API omits fields. */
 export function defaultCapabilitiesFor(connType: ConnType, systemFamily: SystemFamily = 'series30'): GateCapabilities {
   if (systemFamily === 'series1812') return series1812CapabilityDefaults(connType);
+  if (systemFamily === 'series4e') return series4eCapabilityDefaults(connType);
   const knownType = Object.hasOwn(CONN_TYPE_CAPABILITIES, connType) ? (connType as KnownConnType) : null;
   const base = knownType ? CONN_TYPE_CAPABILITIES[knownType] : CONN_TYPE_CAPABILITIES.dks_cellular;
   return { ...base, allowedConnTypes: [...base.allowedConnTypes] };
@@ -236,44 +333,25 @@ export function defaultCapabilitiesFor(connType: ConnType, systemFamily: SystemF
 export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
   const rawType = typeof gate.connType === 'string' && gate.connType.trim() ? gate.connType : 'dks_cellular';
   const knownType = Object.hasOwn(CONN_TYPE_CAPABILITIES, rawType) ? (rawType as KnownConnType) : null;
-  const systemFamily: SystemFamily = gate.systemFamily === 'series1812' || gate.capabilities?.systemFamily === 'series1812'
-    ? 'series1812'
-    : 'series30';
+  const systemFamily = resolveSystemFamily(gate.systemFamily, gate.capabilities?.systemFamily);
   const safe: Record<string, unknown> = { ...gate };
   for (const field of LINK_TARGET_FIELDS) delete safe[field];
   const defaults = defaultCapabilitiesFor(rawType, systemFamily);
   const caps = gate.capabilities;
   return {
     ...(safe as GateInfo),
+    ...(Array.isArray(gate.openableRelays) ? { openableRelays: [...gate.openableRelays] } : {}),
     systemFamily,
     connType: rawType,
     connTypeLabel: knownType ? CONN_TYPE_LABELS[knownType] : rawType,
     capabilities: caps
       ? {
+        ...defaults,
+        ...caps,
         systemFamily,
-        liveRelays: caps.liveRelays ?? defaults.liveRelays,
-        fullImageSync: caps.fullImageSync ?? defaults.fullImageSync,
-        incrementalTransactions: caps.incrementalTransactions ?? defaults.incrementalTransactions,
-        serverInitiated: caps.serverInitiated ?? defaults.serverInitiated,
-        maxRelays: caps.maxRelays ?? defaults.maxRelays,
-        builtInRelays: caps.builtInRelays ?? defaults.builtInRelays,
-        maxDirectorySlots: caps.maxDirectorySlots ?? defaults.maxDirectorySlots,
-        imageSizeBytes: caps.imageSizeBytes ?? defaults.imageSizeBytes,
-        writesEnabled: caps.writesEnabled ?? defaults.writesEnabled,
-        supportsTracker: caps.supportsTracker ?? defaults.supportsTracker,
-        supportsElevators: caps.supportsElevators ?? defaults.supportsElevators,
-        supportsApb: caps.supportsApb ?? defaults.supportsApb,
-        supportsAreaCodes: caps.supportsAreaCodes ?? defaults.supportsAreaCodes,
-        supportsDirDigits: caps.supportsDirDigits ?? defaults.supportsDirDigits,
-        supportsHiddenDirectory: caps.supportsHiddenDirectory ?? defaults.supportsHiddenDirectory,
-        supportsFlashCodes: caps.supportsFlashCodes ?? defaults.supportsFlashCodes,
-        supportsCallForward: caps.supportsCallForward ?? defaults.supportsCallForward,
-        supportsDnd: caps.supportsDnd ?? defaults.supportsDnd,
-        supportsBoardEmail: caps.supportsBoardEmail ?? defaults.supportsBoardEmail,
-        supportsDeviceTypes: caps.supportsDeviceTypes ?? defaults.supportsDeviceTypes,
-        supportsResidentTimeZones: caps.supportsResidentTimeZones ?? defaults.supportsResidentTimeZones,
-        entryCodeDigits: caps.entryCodeDigits ?? defaults.entryCodeDigits,
         allowedConnTypes: Array.isArray(caps.allowedConnTypes) ? [...caps.allowedConnTypes] : [...defaults.allowedConnTypes],
+        areaCodeModes: Array.isArray(caps.areaCodeModes) ? [...caps.areaCodeModes] : [...(defaults.areaCodeModes ?? [])],
+        serialBauds: Array.isArray(caps.serialBauds) ? [...caps.serialBauds] : [...(defaults.serialBauds ?? [])],
       }
       : defaults,
   };

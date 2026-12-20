@@ -4,17 +4,19 @@
  * HTML templates for the two-step OAuth 2.1 consent UI (Step 1: DoorKing Sign-In, Step 2: Permissions & Relays).
  */
 
-import { liveRelaysUnavailableLabel, type ConnType } from './client.ts';
+import { liveRelaysUnavailableLabel, type ConnType, type LiveRelaysReason, type SystemFamily } from './client.ts';
 
 export interface PortalGateRelays {
   phone: string;
   siteName: string;
   relays: Array<{ relay: number; name: string; hidden: boolean }>;
-  // False when the gate's connection type has no live relays.
+  // False when the gate's connection type/family/board revision has no live relays.
   liveRelays?: boolean;
+  liveRelaysReason?: LiveRelaysReason;
   connType?: ConnType;
-  systemFamily?: 'series30' | 'series1812';
+  systemFamily?: SystemFamily;
   maxRelays?: number;
+  openableRelays?: number[];
 }
 
 export interface SocialProviderInfo {
@@ -153,11 +155,13 @@ export function renderConsentPage(params: ConsentPageParams): string {
         const badge = is1812 ? ' <span class="badge">1812</span>' : '';
         const countLabel = is1812 ? ` <span class="hint" style="display:inline;margin:0">(${maxRelays} relays)</span>` : '';
         const showHeader = portalRelays.length > 1 || is1812;
-        const visibleRelays = g.relays.filter((r) => r.relay >= 0 && r.relay < maxRelays);
+        const visibleRelays = Array.isArray(g.openableRelays)
+          ? g.relays.filter((r) => g.openableRelays!.includes(r.relay))
+          : g.relays.filter((r) => r.relay >= 0 && r.relay < maxRelays);
         return `
           ${showHeader ? `<div class="gate-lbl">${escapeHtml(g.siteName || g.phone)}${badge}${countLabel}</div>` : ''}
           ${g.liveRelays === false
-            ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(liveRelaysUnavailableLabel(g.connType, g.systemFamily))}</p>`
+            ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason))}</p>`
             : visibleRelays.map((r) => `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`).join('')}
         `;
       }).join('')}

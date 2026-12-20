@@ -12,12 +12,13 @@ import {
   LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
   RS232_1812_LIVE_RELAYS_UNSUPPORTED,
+  SERIES4E_LIVE_RELAYS_UNSUPPORTED,
   hashSendPreview,
-  liveRelaysUnsupportedMessage,
   type BoardInfo,
   type GateInfo,
   type SendPreview,
 } from '../client.ts';
+import { maskHistoryEvent } from '../masking.ts';
 
 export interface McpPolicy {
   /** Allow Tier 1 reversible working-copy edits, pulls, and portal request reviews (never touches physical board). */
@@ -73,14 +74,6 @@ export async function runTool<T>(fn: () => Promise<T>) {
   }
 }
 
-/** Fails fast when the gate's connection type has no server-side live relays. Unknown gate info does not block. */
-export async function assertLiveRelays(client: DoorkingApiClient, phone: string): Promise<void> {
-  const gate = await client.getGate(phone).catch(() => null);
-  if (gate?.capabilities.liveRelays === false) {
-    throw new Error(liveRelaysUnsupportedMessage(gate.connType, gate.systemFamily));
-  }
-}
-
 /**
  * Refuses server-initiated sync (`start_gate_pull`, `send_to_gate`) for client-bridged gates (`local_serial`).
  * Missing `serverInitiated` is treated as `true` for backward compatibility with older servers.
@@ -97,12 +90,19 @@ export function assertServerInitiated(gate: GateInfo | null | undefined): void {
 const LIVE_RELAY_REFUSAL_MESSAGES: Record<string, true> = {
   [LIVE_RELAYS_UNSUPPORTED]: true,
   [LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED]: true,
+  [SERIES4E_LIVE_RELAYS_UNSUPPORTED]: true,
   [RS232_1812_LIVE_RELAYS_UNSUPPORTED]: true,
   [LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED]: true,
 };
 
+const LIVE_RELAY_REFUSAL_PATTERN = /live relay|board revision \S+ or later/i;
+
 export function rethrowLiveRelayError(err: unknown): never {
-  if (err instanceof DoorkingApiError && err.status === 409 && Object.hasOwn(LIVE_RELAY_REFUSAL_MESSAGES, err.message)) {
+  if (
+    err instanceof DoorkingApiError
+    && err.status === 409
+    && (Object.hasOwn(LIVE_RELAY_REFUSAL_MESSAGES, err.message) || LIVE_RELAY_REFUSAL_PATTERN.test(err.message))
+  ) {
     throw new Error(err.message);
   }
   throw err;
@@ -135,12 +135,17 @@ export interface PendingDiffResult {
 }
 
 /** Shared helper for `preview_pending_changes` tool and `gate-pending-diff` resource. */
-export async function fetchPendingDiff(client: DoorkingApiClient, phone: string): Promise<PendingDiffResult> {
+export async function fetchPendingDiff(
+  client: DoorkingApiClient,
+  phone: string,
+  opts?: { includeSensitive?: boolean },
+): Promise<PendingDiffResult> {
   try {
     const preview = await client.request<SendPreview>('GET', client.gatePath(phone, '/send'));
-    const changes = preview.changes || [];
+    const rawChanges = preview.changes || [];
+    const changes = opts?.includeSensitive ? rawChanges : rawChanges.map((c) => maskHistoryEvent(c));
     const changedBlocks = preview.changedBlocks || {};
-    const changeCount = changes.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
+    const changeCount = rawChanges.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
     return {
       hasPendingChanges: true,
       diffHash: hashSendPreview(preview),
