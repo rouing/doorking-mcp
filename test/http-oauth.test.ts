@@ -745,7 +745,10 @@ test('OAuth dynamic client registrations persist to disk across restarts', async
       response_types: ['code'],
       token_endpoint_auth_method: 'none',
     });
+    await store1.flush();
     assert.ok(fs.existsSync(file));
+    const files = fs.readdirSync(dir);
+    assert.deepStrictEqual(files, ['oauth-clients.json'], 'no temp files left behind after atomic write');
 
     // Simulate process restart: new store instance loads persisted client_id.
     const store2 = new InMemoryClientsStore(file);
@@ -753,6 +756,69 @@ test('OAuth dynamic client registrations persist to disk across restarts', async
     assert.ok(reloaded);
     assert.strictEqual(reloaded.client_name, 'Gemini Client');
     assert.deepStrictEqual(reloaded.redirect_uris, ['https://oauth-redirect.googleusercontent.com/r/test']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('InMemoryClientsStore protects authorized clients during a 205-client unauthenticated flood and reloads cleanly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkmcp-clients-flood-'));
+  const file = path.join(dir, 'oauth-clients.json');
+  try {
+    // Seed a legacy pre-existing entry without `authorized` field; loadFromDisk should treat it as protected.
+    fs.writeFileSync(
+      file,
+      JSON.stringify([
+        {
+          client_id: 'dkmcp_legacy_client',
+          client_id_issued_at: 1,
+          client_name: 'Legacy Authorized Client',
+          redirect_uris: ['https://example.com/legacy'],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        },
+      ]),
+    );
+
+    const store = new InMemoryClientsStore(file);
+    const authorized = store.registerClient({
+      client_name: 'Active Authorized Client',
+      redirect_uris: ['https://example.com/auth'],
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    });
+    store.markAuthorized(authorized.client_id);
+
+    const unauthIds: string[] = [];
+    for (let i = 0; i < 205; i++) {
+      const reg = store.registerClient({
+        client_name: `Unauthenticated ${i}`,
+        redirect_uris: ['https://example.com/unauth'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      });
+      unauthIds.push(reg.client_id);
+    }
+
+    await store.flush();
+    assert.deepStrictEqual(fs.readdirSync(dir), ['oauth-clients.json'], 'atomic rename leaves no temp files');
+
+    const oldestUnauth = unauthIds[0];
+    const newestUnauth = unauthIds[204];
+    assert.ok(oldestUnauth && newestUnauth, 'expected 205 unauthenticated registrations');
+
+    assert.ok(store.getClient('dkmcp_legacy_client'), 'legacy client loaded without authorized flag survives flood');
+    assert.ok(store.getClient(authorized.client_id), 'explicitly authorized client survives flood');
+    assert.strictEqual(store.getClient(oldestUnauth), undefined, 'oldest unauthenticated client is evicted');
+
+    const reloaded = new InMemoryClientsStore(file);
+    assert.ok(reloaded.getClient('dkmcp_legacy_client'), 'legacy client reloads after flood');
+    assert.ok(reloaded.getClient(authorized.client_id), 'authorized client reloads after flood');
+    assert.strictEqual(reloaded.getClient(oldestUnauth), undefined, 'evicted unauthenticated client stays absent');
+    assert.ok(reloaded.getClient(newestUnauth), 'most recent unauthenticated client reloads');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -2737,5 +2803,55 @@ test('Consent page renders accurate unavailable-relay reason per connType and re
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
     await api.close();
+  }
+});
+
+test('createDoorkingHttpServer().stop() flushes pending oauth-clients.json writes before resolving', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkmcp-stop-flush-'));
+  const file = path.join(dir, 'oauth-clients.json');
+  const api = await createMockApi();
+  const handle = createDoorkingHttpServer({
+    port: 0,
+    host: '127.0.0.1',
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: 'http://127.0.0.1:1',
+    clientsFile: file,
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  try {
+    const port = await handle.start();
+    const res = await fetch(`http://127.0.0.1:${port}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Flush On Stop Client',
+        redirect_uris: ['http://127.0.0.1:9999/cb'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    assert.strictEqual(res.status, 201);
+    const body = await res.json() as Record<string, unknown>;
+    assert.strictEqual('authorized' in body, false, 'POST /register response must not expose internal authorized flag');
+    assert.ok(typeof body.client_id === 'string');
+
+    await handle.stop();
+
+    assert.ok(fs.existsSync(file), 'stop() must flush pending oauth-clients.json write before resolving');
+    assert.deepStrictEqual(fs.readdirSync(dir), ['oauth-clients.json'], 'no temp files left behind after stop()');
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8')) as Array<Record<string, unknown>>;
+    assert.strictEqual(persisted.length, 1);
+    assert.strictEqual(persisted[0]?.client_id, body.client_id);
+    assert.strictEqual(persisted[0]?.authorized, false, 'persisted entry records authorized: false on disk');
+
+    const reloaded = new InMemoryClientsStore(file);
+    const reloadedClient = reloaded.getClient(body.client_id);
+    assert.ok(reloadedClient);
+    assert.strictEqual('authorized' in reloadedClient, false, 'getClient() must not expose internal authorized flag');
+  } finally {
+    await handle.stop();
+    await api.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

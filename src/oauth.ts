@@ -134,9 +134,15 @@ function evictOldestIfFull<K, V>(map: Map<K, V>, max: number, onEvict?: (value: 
   }
 }
 
+type PersistedClient = OAuthClientInformationFull & { authorized?: boolean };
+
 export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   private readonly clients = new Map<string, OAuthClientInformationFull>();
+  private readonly authorizedIds = new Set<string>();
   private readonly filePath?: string;
+  private writeChain: Promise<void> = Promise.resolve();
+  private writePending = false;
+  private writeRunning = false;
 
   constructor(filePath?: string) {
     this.filePath = filePath?.trim() || undefined;
@@ -151,44 +157,97 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
       if (!Array.isArray(raw)) return;
       for (const item of raw) {
         if (item && typeof item === 'object' && typeof (item as { client_id?: unknown }).client_id === 'string') {
-          const client = item as OAuthClientInformationFull;
+          const { authorized, ...client } = item as PersistedClient;
           this.clients.set(client.client_id, client);
+          // Pre-existing entries without the flag stay protected from unauthenticated registration floods.
+          if (authorized !== false) {
+            this.authorizedIds.add(client.client_id);
+          }
         }
       }
-      while (this.clients.size > MAX_CLIENTS) {
-        const oldest = this.clients.keys().next().value;
-        if (oldest === undefined) break;
-        this.clients.delete(oldest);
-      }
+      this.evictIfFull(MAX_CLIENTS + 1);
     } catch (err) {
       logError('oauth', `Failed to load persisted OAuth clients from ${this.filePath}`, err);
     }
   }
 
+  private evictIfFull(max: number): void {
+    while (this.clients.size >= max) {
+      let victim: string | undefined;
+      for (const id of this.clients.keys()) {
+        if (!this.authorizedIds.has(id)) {
+          victim = id;
+          break;
+        }
+      }
+      if (victim === undefined) {
+        victim = this.clients.keys().next().value;
+      }
+      if (victim === undefined) break;
+      this.clients.delete(victim);
+      this.authorizedIds.delete(victim);
+    }
+  }
+
   private saveToDisk(): void {
     if (!this.filePath) return;
-    try {
-      const dir = path.dirname(this.filePath);
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify([...this.clients.values()], null, 2) + '\n', { mode: 0o600 });
-      fs.renameSync(tmp, this.filePath);
-    } catch (err) {
-      logError('oauth', `Failed to persist OAuth clients to ${this.filePath}`, err);
-    }
+    this.writePending = true;
+    if (this.writeRunning) return;
+    this.writeRunning = true;
+    const filePath = this.filePath;
+    this.writeChain = (async () => {
+      try {
+        while (this.writePending) {
+          this.writePending = false;
+          let tmp: string | undefined;
+          try {
+            const serialized = [...this.clients.values()].map((client) => ({
+              ...client,
+              authorized: this.authorizedIds.has(client.client_id),
+            }));
+            const payload = `${JSON.stringify(serialized, null, 2)}\n`;
+            const dir = path.dirname(filePath);
+            tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+            await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+            await fs.promises.writeFile(tmp, payload, { mode: 0o600 });
+            await fs.promises.rename(tmp, filePath);
+          } catch (err) {
+            if (tmp) {
+              await fs.promises.rm(tmp, { force: true }).catch(() => {});
+            }
+            logError('oauth', `Failed to persist OAuth clients to ${filePath}`, err);
+          }
+        }
+      } finally {
+        this.writeRunning = false;
+      }
+    })();
+  }
+
+  flush(): Promise<void> {
+    return this.writeChain;
   }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
     const existing = this.clients.get(clientId);
     if (!existing) return undefined;
-    // Promote hit to most-recently-used so evictOldestIfFull performs LRU eviction.
+    // Promote hit to most-recently-used so evictIfFull performs LRU eviction within the same tier.
     this.clients.delete(clientId);
     this.clients.set(clientId, existing);
-    return existing;
+    return { ...existing };
+  }
+
+  markAuthorized(clientId: string): void {
+    const existing = this.clients.get(clientId);
+    if (!existing || this.authorizedIds.has(clientId)) return;
+    this.authorizedIds.add(clientId);
+    this.clients.delete(clientId);
+    this.clients.set(clientId, existing);
+    this.saveToDisk();
   }
 
   registerClient(client: Omit<OAuthClientInformationFull, 'client_id' | 'client_id_issued_at'>): OAuthClientInformationFull {
-    evictOldestIfFull(this.clients, MAX_CLIENTS);
+    this.evictIfFull(MAX_CLIENTS);
     const full: OAuthClientInformationFull = {
       ...client,
       client_id: `dkmcp_${crypto.randomBytes(12).toString('hex')}`,
@@ -196,7 +255,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
     };
     this.clients.set(full.client_id, full);
     this.saveToDisk();
-    return full;
+    return { ...full };
   }
 }
 
@@ -780,6 +839,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       host: consent.host,
       expiresAt: Date.now() + CODE_TTL_MS,
     });
+    this.clientsStore.markAuthorized(consent.clientId);
 
     res.setHeader('Set-Cookie', this.consentCookieHeader('', 0, consent.origin));
     const redirect = new URL(consent.redirectUri);
@@ -823,6 +883,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       this.revokeDksTokenBestEffort(entry.dksToken);
       throw new InvalidGrantError('redirect_uri does not match authorization request');
     }
+    this.clientsStore.markAuthorized(client.client_id);
     return {
       access_token: entry.dksToken,
       token_type: 'bearer',
