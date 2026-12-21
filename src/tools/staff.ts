@@ -10,7 +10,6 @@ import {
   DoorkingApiError,
   WRITES_1812_DISABLED,
   hashSendPreview,
-  liveRelaysUnsupportedMessage,
   type BridgeGateReply,
   type DataReply,
   type HistoryEvent,
@@ -26,6 +25,7 @@ import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskPhone, ma
 import {
   DEFAULT_LIMIT,
   MAX_LIMIT,
+  assertLiveRelays,
   assertServerInitiated,
   boardFirmwareHints,
   directoryCodeField,
@@ -39,7 +39,7 @@ import {
 function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient, policy: McpPolicy): void {
   server.registerTool('list_gates', {
     title: 'List accessible gates',
-    description: 'Lists DoorKing gates accessible with the configured credential, including systemFamily (series30, series4e, or series1812), boardInfo (1812 boardId/fwRev/compatSuffix when known), role, site name, connection type (connType / connTypeLabel), openableRelays, and full capabilities (liveRelays, liveRelaysReason, fullImageSync, incrementalTransactions, serverInitiated, maxRelays, maxDirectorySlots, writesEnabled, entryCodeDigits, feature flags, allowedConnTypes).',
+    description: 'Lists DoorKing gates accessible with the configured credential, including systemFamily (series30, series4e, or series1812), systemFamilyLabel, boardModel, boardRevision, memPlus, boardInfo (1812 boardId/fwRev/compatSuffix when known), role, site name, connection type (connType / connTypeLabel), openableRelays, and full capabilities (liveRelays, liveRelaysReason, fullImageSync, incrementalTransactions, serverInitiated, maxRelays, maxDirectorySlots, writesEnabled, entryCodeDigits, feature flags, allowedConnTypes).',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, () => runTool(async () => ({
     gates: await client.listGates(),
@@ -51,7 +51,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('get_job_status', {
     title: 'Get gate connection job status',
-    description: 'Returns the current or latest gate connection job (pull or send over DKS Cloud, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, and log tail.',
+    description: "Returns the current or latest gate connection job (pull or send over DKS Cloud, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, errorCode (e.g. 'BOARD_CHANGED_OUT_OF_BAND' when a send stopped because the gate was programmed from another PC — recover over MCP with start_gate_pull what='residents'), and log tail.",
     inputSchema: { phone: phoneField },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, ({ phone }) => runTool(async () => {
@@ -267,7 +267,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       unknownCardsCount: audit.unknownCards.length,
       unknownCards: audit.unknownCards.slice(0, cap),
       entryCodesCount: audit.entryCodes.length,
-      entryCodes: audit.entryCodes.slice(0, cap).map((c) => ({ ...c, entryCode: maskEntryCode(String(c.entryCode || '0000')) })),
+      entryCodes: audit.entryCodes.slice(0, cap).map((c) => ({ ...c, entryCode: maskEntryCode(typeof c.entryCode === 'string' && c.entryCode ? c.entryCode : '0000') })),
     };
   }));
 
@@ -300,7 +300,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('preview_pending_changes', {
     title: 'Preview unsent working-copy changes',
-    description: 'Returns the exact human-readable diff between the local working copy and the last gate pull, plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
+    description: 'Returns the exact human-readable diff between the local working copy and the last gate pull, any `profileBlockers` preventing send, plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
     inputSchema: {
       phone: phoneField,
       includeSensitive: z.boolean().optional().describe('When true, returns unmasked phone numbers and entry codes in change diffs. Default: false.'),
@@ -319,6 +319,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       diffHash: diff.diffHash,
       changeCount: diff.changeCount,
       changes: diff.changes,
+      profileBlockers: diff.profileBlockers,
       changedBlocks: diff.changedBlocks,
       workingCopy: status,
       ...(diff.message ? { message: diff.message } : {}),
@@ -414,15 +415,13 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('get_relay_status', {
     title: 'Get live relay states',
-    description: 'Reads live DoorKing relay states (with configured relay labels; preserves "Unknown" comm-error state with code "2" on 1812 expansion relays) and any active auto-release timers. Not available when capabilities.liveRelays=false (e.g. IM Server Modem, Local RS-232, or RS-232 Direct on 1812).',
+    description: 'Reads live DoorKing relay states (with configured relay labels; preserves "Unknown" comm-error state with code "2" on 1812 expansion relays) and any active auto-release timers. Not available when `capabilities.liveRelays` is false.',
     inputSchema: { phone: phoneField },
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, ({ phone }) => runTool(async () => {
     const p = await client.resolveGate(phone);
     const gate = await client.getGate(p).catch(() => null);
-    if (gate?.capabilities.liveRelays === false) {
-      throw new Error(liveRelaysUnsupportedMessage(gate.connType, gate.systemFamily));
-    }
+    assertLiveRelays(gate);
     const [data, prefs] = await Promise.all([
       client.request<{ checkedAt?: string; relays: Relay[]; timers?: unknown[] }>('GET', client.gatePath(p, '/relays')).catch(rethrowLiveRelayError),
       client.request<{ relayLabels?: Record<string, string> }>('GET', client.gatePath(p, '/prefs')).catch(() => ({ relayLabels: {} })),
@@ -521,7 +520,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 function registerStagingTools(server: McpServer, client: DoorkingApiClient): void {
   server.registerTool('upsert_directory_entry', {
     title: 'Stage resident or vendor in working copy',
-    description: 'Creates or updates a resident/vendor in the LOCAL WORKING COPY only (including optional local note). Does NOT send to the physical gate.',
+    description: 'Creates or updates a resident/vendor in the LOCAL WORKING COPY only (including optional local note). Does NOT send to the physical gate. Returns 409 when editing cards, security level, floor, or elevator reference on a board whose profile removes them (clearing is allowed). Card "0000" / "00000" is accepted (server validates range 00000-65405).',
     inputSchema: {
       phone: phoneField,
       mode: z.enum(['create', 'update']).describe('"create" adds a new directory code; "update" modifies an existing code.'),
@@ -603,7 +602,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
 
   server.registerTool('update_board_setting_draft', {
     title: 'Stage board setting changes in working copy',
-    description: 'Stages one or more DoorKing board setting key/value pairs in the LOCAL WORKING COPY only. Does NOT send to the gate.',
+    description: 'Stages one or more DoorKing board setting key/value pairs in the LOCAL WORKING COPY only. Does NOT send to the gate. Supports relay0EntryCodeRangeFrom/To, relay1EntryCodeRangeFrom/To, and relay2EntryCodeRangeFrom/To (cross-field validation requires both From and To or neither, From <= To, and no inclusive overlap across relays, ignoring untouched invalid peers). Returns 409 on board-profile refusals (clearing is allowed). Enforces a strict 27-char cap on systemMessage.',
     inputSchema: {
       phone: phoneField,
       changes: z.record(z.string(), z.string()).describe('Map of setting keys to new string values (e.g. { "talkTime": "1:30" }).'),
@@ -683,7 +682,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
 function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): void {
   server.registerTool('send_to_gate', {
     title: 'Send working copy to physical gate',
-    description: 'PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes.',
+    description: "PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes. Returns 409 while `profileBlockers` is non-empty. If the job fails with `errorCode: 'BOARD_CHANGED_OUT_OF_BAND'` (the gate was programmed from another PC since the last pull), recover over MCP by calling `start_gate_pull` with `what: 'residents'` (overwrite is not exposed over MCP and must be done in the app).",
     inputSchema: {
       phone: phoneField,
       expectedDiffHash: z.string().min(8).describe('Exact `diffHash` returned by `preview_pending_changes`.'),
@@ -707,7 +706,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
 
   server.registerTool('pulse_gate_relay', {
     title: 'Timed open or release of a gate relay',
-    description: 'PHYSICAL ACTION: Opens a gate relay with a mandatory short auto-release timer (1-15 min; indefinite hold is disallowed over MCP) or releases it immediately. Requires an audit reason. Relay index is bounded by the gate capabilities.maxRelays (0-18 on Series-30, 0-7 on DoorKing 1812).',
+    description: 'PHYSICAL ACTION: Opens a gate relay with a mandatory short auto-release timer (1-15 min; indefinite hold is disallowed over MCP) or releases it immediately. Requires an audit reason. Not available when `capabilities.liveRelays` is false (except `state="release"` when `liveRelaysReason` is `"boardRevision"`, which is forwarded to the server). Relay index is bounded by the gate capabilities.maxRelays (0-18 on Series-30, 0-7 on DoorKing 1812).',
     inputSchema: {
       phone: phoneField,
       relay: z.number().int().min(0).max(18).describe('Relay index (0 = main entry gate; bounded by gate maxRelays - 1).'),
@@ -719,22 +718,24 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
   }, ({ phone, relay, state, holdMinutes, reason }) => runTool(async () => {
     const p = await client.resolveGate(phone);
     const gate = await client.getGate(p).catch(() => null);
-    if (gate?.capabilities.liveRelays === false) {
-      throw new Error(liveRelaysUnsupportedMessage(gate.connType, gate.systemFamily));
-    }
-    const openable = gate?.openableRelays;
-    if (Array.isArray(openable)) {
-      if (!openable.includes(relay)) {
-        const allowed = openable.length ? openable.join(', ') : 'none';
-        throw new Error(`Relay index ${relay} is not openable for this gate (allowed: ${allowed}).`);
-      }
-    } else {
-      const maxRelays = gate?.capabilities.maxRelays ?? 19;
-      if (relay >= maxRelays) {
-        throw new Error(`Relay index ${relay} is out of range for this gate (allowed: 0-${maxRelays - 1}).`);
-      }
-    }
     const isRelease = state === 'release';
+    if (!(isRelease && gate?.capabilities.liveRelaysReason === 'boardRevision')) {
+      assertLiveRelays(gate);
+    }
+    if (!isRelease) {
+      const openable = gate?.openableRelays;
+      if (Array.isArray(openable)) {
+        if (!openable.includes(relay)) {
+          const allowed = openable.length ? openable.join(', ') : 'none';
+          throw new Error(`Relay index ${relay} is not openable for this gate (allowed: ${allowed}).`);
+        }
+      } else {
+        const maxRelays = gate?.capabilities.maxRelays ?? 19;
+        if (relay >= maxRelays) {
+          throw new Error(`Relay index ${relay} is out of range for this gate (allowed: 0-${maxRelays - 1}).`);
+        }
+      }
+    }
     const trimmedReason = reason.trim();
     const payload: Record<string, unknown> = { [String(relay)]: !isRelease, reason: trimmedReason };
     if (!isRelease) payload.holdMinutes = holdMinutes ?? 1;

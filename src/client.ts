@@ -22,7 +22,12 @@ export type ConnType = KnownConnType | (string & {});
 
 export type SystemFamily = 'series30' | 'series4e' | 'series1812';
 
+export type BoardModel = '1833' | '1834' | '1835' | '1837' | '1838' | '1803PC' | '1815' | '1817' | '1818';
+export type BoardRevision = 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' | 'Q'
+  | 'R' | 'S' | 'T' | 'U' | 'V' | 'W' | 'X' | 'Y' | 'Z';
+export type MemPlus = 'Y' | 'N';
 export type LiveRelaysReason = 'connection' | 'family' | 'boardRevision';
+export type JobErrorCode = 'BOARD_CHANGED_OUT_OF_BAND';
 
 export interface BoardInfo {
   boardId: number;
@@ -237,6 +242,25 @@ export const LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED =
 export const SERIES4E_LIVE_RELAYS_UNSUPPORTED =
   'Live relay control is not supported on Series 4E gates.';
 
+export const BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT =
+  'Live relay control is not available on this gate.';
+
+export const SYSTEM_FAMILY_LABELS: Record<SystemFamily, string> = {
+  series30: 'Series 30',
+  series4e: 'Series 4E (1803PC/1815/1817/1818)',
+  series1812: 'Series 1812',
+};
+
+const SYSTEM_FAMILY_BADGES: Record<SystemFamily, string> = {
+  series30: 'Series 30',
+  series4e: 'Series 4E',
+  series1812: 'Series 1812',
+};
+
+export function systemFamilyLabel(systemFamily: SystemFamily): string {
+  return SYSTEM_FAMILY_LABELS[systemFamily];
+}
+
 export const RS232_1812_LIVE_RELAYS_UNSUPPORTED =
   'Live relay control is not supported over RS-232 Direct for DoorKing 1812 gates. Use DKS Cellular or Network (TCP) for live relays.';
 
@@ -255,8 +279,21 @@ export function resolveSystemFamily(family?: unknown, capsFamily?: unknown): Sys
   return 'series30';
 }
 
-export function liveRelaysUnsupportedMessage(connType?: ConnType, systemFamily: SystemFamily = 'series30'): string {
-  if (systemFamily === 'series4e') return SERIES4E_LIVE_RELAYS_UNSUPPORTED;
+export function liveRelaysUnsupportedMessage(
+  connType?: ConnType,
+  systemFamily: SystemFamily = 'series30',
+  liveRelaysReason?: LiveRelaysReason,
+  boardRevision?: BoardRevision | null,
+): string {
+  if (liveRelaysReason === 'boardRevision') {
+    if (boardRevision) {
+      return `Live relay control is unavailable for board revision ${boardRevision}. Update the board revision under Gate connection in System Settings if the hardware was upgraded.`;
+    }
+    return BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT;
+  }
+  if (liveRelaysReason === 'family' || (!liveRelaysReason && systemFamily === 'series4e')) {
+    return `Live relay control is not supported on ${SYSTEM_FAMILY_BADGES[systemFamily]} gates.`;
+  }
   if (systemFamily === 'series1812') {
     if (connType === 'local_serial') return LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED;
     if (connType === 'rs232') return RS232_1812_LIVE_RELAYS_UNSUPPORTED;
@@ -270,11 +307,11 @@ export function liveRelaysUnavailableLabel(
   systemFamily: SystemFamily = 'series30',
   liveRelaysReason?: LiveRelaysReason,
 ): string {
-  if (liveRelaysReason === 'family' || systemFamily === 'series4e') {
-    return systemFamily === 'series4e' ? 'Not supported on Series 4E' : 'Not supported on this board family';
-  }
   if (liveRelaysReason === 'boardRevision') {
     return 'Not supported on this board revision';
+  }
+  if (liveRelaysReason === 'family' || (!liveRelaysReason && systemFamily === 'series4e')) {
+    return `Not supported on ${SYSTEM_FAMILY_BADGES[systemFamily]}`;
   }
   if (connType === 'local_serial') return 'Not supported on Local RS-232 (Web Serial)';
   if (systemFamily === 'series1812' && connType === 'rs232') return 'Not supported on RS-232 Direct (1812)';
@@ -288,6 +325,9 @@ export interface GateInfo {
   role?: string;
   systemFamily?: SystemFamily;
   boardInfo?: BoardInfo | null;
+  boardModel?: BoardModel | null;
+  boardRevision?: BoardRevision | null;
+  memPlus?: MemPlus | null;
   connType?: ConnType;
   capabilities?: Partial<GateCapabilities>;
   openableRelays?: number[];
@@ -295,6 +335,7 @@ export interface GateInfo {
 
 export type NormalizedGateInfo = GateInfo & {
   systemFamily: SystemFamily;
+  systemFamilyLabel: string;
   connType: ConnType;
   connTypeLabel: string;
   capabilities: GateCapabilities;
@@ -309,7 +350,27 @@ export function defaultCapabilitiesFor(connType: ConnType, systemFamily: SystemF
   return { ...base, allowedConnTypes: [...base.allowedConnTypes] };
 }
 
-/** Fills `systemFamily`, `connType` (default `dks_cellular`), `connTypeLabel`, and `capabilities`, and drops direct-link target fields. */
+/** Merges an incoming partial capabilities object with defaults so sent `false`/`0` values win and missing `supportsMemPlus` stays `false`. */
+function mergeCapabilities(defaults: GateCapabilities, caps: Partial<GateCapabilities>, systemFamily: SystemFamily): GateCapabilities {
+  const definedCaps = Object.fromEntries(
+    Object.entries(caps).filter(([, value]) => value !== undefined),
+  ) as Partial<GateCapabilities>;
+  const merged: GateCapabilities = {
+    ...defaults,
+    ...definedCaps,
+    systemFamily,
+    allowedConnTypes: Array.isArray(caps.allowedConnTypes) ? [...caps.allowedConnTypes] : [...defaults.allowedConnTypes],
+    areaCodeModes: Array.isArray(caps.areaCodeModes) ? [...caps.areaCodeModes] : [...(defaults.areaCodeModes ?? [])],
+    serialBauds: Array.isArray(caps.serialBauds) ? [...caps.serialBauds] : [...(defaults.serialBauds ?? [])],
+    supportsMemPlus: caps.supportsMemPlus ?? false,
+  };
+  if (merged.liveRelays) {
+    delete merged.liveRelaysReason;
+  }
+  return merged;
+}
+
+/** Fills `systemFamily`, `systemFamilyLabel`, `connType` (default `dks_cellular`), `connTypeLabel`, and `capabilities`, and drops direct-link target fields. */
 export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
   const rawType = typeof gate.connType === 'string' && gate.connType.trim() ? gate.connType : 'dks_cellular';
   const knownType = Object.hasOwn(CONN_TYPE_CAPABILITIES, rawType) ? (rawType as KnownConnType) : null;
@@ -322,18 +383,10 @@ export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
     ...(safe as GateInfo),
     ...(Array.isArray(gate.openableRelays) ? { openableRelays: [...gate.openableRelays] } : {}),
     systemFamily,
+    systemFamilyLabel: systemFamilyLabel(systemFamily),
     connType: rawType,
     connTypeLabel: knownType ? CONN_TYPE_LABELS[knownType] : rawType,
-    capabilities: caps
-      ? {
-        ...defaults,
-        ...caps,
-        systemFamily,
-        allowedConnTypes: Array.isArray(caps.allowedConnTypes) ? [...caps.allowedConnTypes] : [...defaults.allowedConnTypes],
-        areaCodeModes: Array.isArray(caps.areaCodeModes) ? [...caps.areaCodeModes] : [...(defaults.areaCodeModes ?? [])],
-        serialBauds: Array.isArray(caps.serialBauds) ? [...caps.serialBauds] : [...(defaults.serialBauds ?? [])],
-      }
-      : defaults,
+    capabilities: caps ? mergeCapabilities(defaults, caps, systemFamily) : defaults,
   };
 }
 
@@ -444,6 +497,7 @@ export interface Job {
   finishedAt?: string;
   log: string[];
   error?: string;
+  errorCode?: JobErrorCode;
   busyElsewhere?: boolean;
   linkOffline?: true;
 }
@@ -524,15 +578,18 @@ export interface HistoryEvent {
   revertedBy?: Record<string, unknown> | null;
 }
 
+export interface SendChange {
+  key: string;
+  label: string;
+  change: 'added' | 'removed' | 'changed';
+  fields: Array<{ field: string; from: string; to: string }>;
+}
+
 export interface SendPreview {
   changedBlocks: Record<string, number[]>;
   residentCounts: number[];
-  changes?: Array<{
-    key: string;
-    label: string;
-    change: 'added' | 'removed' | 'changed';
-    fields: Array<{ field: string; from: string; to: string }>;
-  }>;
+  changes?: SendChange[];
+  profileBlockers?: SendChange[];
 }
 
 export class DoorkingApiError extends Error {
@@ -649,7 +706,7 @@ export class DoorkingApiClient {
     return `/api/gates/${encodeURIComponent(cleanPhone(phone))}${sub}`;
   }
 
-  async listGates(): Promise<GateInfo[]> {
+  async listGates(): Promise<NormalizedGateInfo[]> {
     if (this.isGateApiKey) {
       const phone = await this.resolveApiKeyGate();
       return [await this.getGate(phone)];

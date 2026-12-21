@@ -7,9 +7,12 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
+  BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT,
   CONN_TYPE_CAPABILITIES,
   DoorkingApiClient,
   DoorkingApiError,
+  LIVE_RELAYS_UNSUPPORTED,
+  LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
   RS232_1812_LIVE_RELAYS_UNSUPPORTED,
@@ -19,6 +22,7 @@ import {
   liveRelaysUnavailableLabel,
   liveRelaysUnsupportedMessage,
   normalizeGateInfo,
+  systemFamilyLabel,
   type ResidentRow,
   type SendPreview,
 } from '../src/client.ts';
@@ -105,7 +109,7 @@ async function withMockApi(
   const server = http.createServer((req, res) => {
     state.lastAuth = String(req.headers.authorization || '');
     const chunks: Buffer[] = [];
-    req.on('data', (c) => chunks.push(c));
+    req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
@@ -1417,7 +1421,9 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
   assert.deepStrictEqual(s30Default.capabilities.serialBauds, [9600, 19200]);
 
   assert.strictEqual(liveRelaysUnsupportedMessage('im_server_modem', 'series4e'), SERIES4E_LIVE_RELAYS_UNSUPPORTED);
+  assert.strictEqual(liveRelaysUnsupportedMessage('im_server_modem', 'series4e', 'connection'), 'Live relay control is not supported for IM Server Modem connections.');
   assert.strictEqual(liveRelaysUnavailableLabel('im_server_modem', 'series4e', 'family'), 'Not supported on Series 4E');
+  assert.strictEqual(liveRelaysUnavailableLabel('im_server_modem', 'series4e', 'connection'), 'Not supported on IM Server Modem');
   assert.strictEqual(liveRelaysUnavailableLabel('dks_cellular', 'series30', 'boardRevision'), 'Not supported on this board revision');
   assert.strictEqual(liveRelaysUnavailableLabel('im_server_modem', 'series30', 'connection'), 'Not supported on IM Server Modem');
 
@@ -2071,5 +2077,515 @@ test('Wave 2: MCP tool HTTP routes match API MCP_SCOPE_ROUTES contract', (t) => 
   ];
   for (const route of expectedMcpRoutes) {
     assert.ok(allowedRoutes.has(route), `Route missing from API MCP_SCOPE_ROUTES: ${route}`);
+  }
+});
+
+test('Wave 2 parity: normalizeGateInfo sets systemFamilyLabel and preserves explicit false flags and missing supportsMemPlus', async () => {
+  assert.strictEqual(systemFamilyLabel('series30'), 'Series 30');
+  assert.strictEqual(systemFamilyLabel('series4e'), 'Series 4E (1803PC/1815/1817/1818)');
+  assert.strictEqual(systemFamilyLabel('series1812'), 'Series 1812');
+
+  const s30 = normalizeGateInfo({
+    phoneNumber: '5550101',
+    systemFamily: 'series30',
+    connType: 'network_tcp',
+    boardModel: '1835',
+    boardRevision: 'B',
+    memPlus: 'N',
+    capabilities: {
+      liveRelays: false,
+      liveRelaysReason: 'boardRevision',
+      supportsCards: false,
+      supportsSecurityLevels: false,
+      supportsRelay0: false,
+      supportsOutsideLineDigit: false,
+      supportsDownloadStamps: false,
+      localRelays: false,
+      writesEnabled: false,
+    },
+  });
+  assert.strictEqual(s30.systemFamilyLabel, 'Series 30');
+  assert.strictEqual(s30.boardModel, '1835');
+  assert.strictEqual(s30.boardRevision, 'B');
+  assert.strictEqual(s30.memPlus, 'N');
+  assert.strictEqual(s30.capabilities.liveRelays, false);
+  assert.strictEqual(s30.capabilities.liveRelaysReason, 'boardRevision');
+  assert.strictEqual(s30.capabilities.supportsCards, false);
+  assert.strictEqual(s30.capabilities.supportsSecurityLevels, false);
+  assert.strictEqual(s30.capabilities.supportsRelay0, false);
+  assert.strictEqual(s30.capabilities.supportsOutsideLineDigit, false);
+  assert.strictEqual(s30.capabilities.supportsDownloadStamps, false);
+  assert.strictEqual(s30.capabilities.supportsMemPlus, false);
+  assert.strictEqual(s30.capabilities.localRelays, false);
+  assert.strictEqual(s30.capabilities.writesEnabled, false);
+
+  const s4eMissingMemPlus = normalizeGateInfo({
+    phoneNumber: '5550402',
+    systemFamily: 'series4e',
+    connType: 'im_server_modem',
+    capabilities: { liveRelays: false, liveRelaysReason: 'family' },
+  });
+  assert.strictEqual(s4eMissingMemPlus.systemFamilyLabel, 'Series 4E (1803PC/1815/1817/1818)');
+  assert.strictEqual(s4eMissingMemPlus.capabilities.supportsMemPlus, false);
+
+  const s1812 = normalizeGateInfo({ phoneNumber: '5551812', systemFamily: 'series1812', capabilities: {} });
+  assert.strictEqual(s1812.systemFamilyLabel, 'Series 1812');
+  assert.strictEqual(s1812.capabilities.supportsMemPlus, false);
+
+  // Verify list_gates returns systemFamilyLabel and profile fields over MCP.
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates') {
+      res.end(JSON.stringify({
+        gates: [
+          { phoneNumber: '5550101', siteName: 'S30', systemFamily: 'series30', boardModel: '1835', boardRevision: 'B', memPlus: 'Y', capabilities: { liveRelays: false, liveRelaysReason: 'boardRevision' } },
+          { phoneNumber: '5550402', siteName: 'S4E', systemFamily: 'series4e', connType: 'im_server_modem', boardModel: '1815', capabilities: { liveRelays: false, liveRelaysReason: 'family' } },
+          { phoneNumber: '5551812', siteName: 'S1812', systemFamily: 'series1812', connType: 'dks_cellular', capabilities: { liveRelays: true } },
+        ],
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'dks_test' });
+  const mcpServer = createDoorkingMcpServer(api, { allowWorkingCopyWrites: false, allowPhysical: false });
+  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(serverTx);
+  const mcp = new Client({ name: 'test', version: '1.0' });
+  await mcp.connect(clientTx);
+  try {
+    const res = await mcp.callTool({ name: 'list_gates', arguments: {} });
+    assert.ok(!res.isError, getToolText(res));
+    const data = JSON.parse(getToolText(res)) as { gates: Array<Record<string, unknown>> };
+    assert.strictEqual(data.gates[0]?.systemFamilyLabel, 'Series 30');
+    assert.strictEqual(data.gates[0]?.boardModel, '1835');
+    assert.strictEqual(data.gates[0]?.boardRevision, 'B');
+    assert.strictEqual(data.gates[0]?.memPlus, 'Y');
+    assert.strictEqual(data.gates[1]?.systemFamilyLabel, 'Series 4E (1803PC/1815/1817/1818)');
+    assert.strictEqual(data.gates[2]?.systemFamilyLabel, 'Series 1812');
+  } finally {
+    await Promise.all([mcp.close(), mcpServer.close()]);
+    const closeDone = Promise.withResolvers<void>();
+    srv.close(() => closeDone.resolve());
+    await closeDone.promise;
+  }
+});
+
+test('Wave 2 parity: liveRelaysUnsupportedMessage covers boardRevision (staff vs resident), family, and connection', () => {
+  const staffRev = liveRelaysUnsupportedMessage('network_tcp', 'series30', 'boardRevision', 'B');
+  assert.match(staffRev, /board revision B/i);
+  assert.match(staffRev, /Gate connection in System Settings/i);
+
+  const residentRev = liveRelaysUnsupportedMessage('network_tcp', 'series30', 'boardRevision');
+  assert.strictEqual(residentRev, BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT);
+  assert.doesNotMatch(residentRev, /revision [A-Z]/i);
+  assert.doesNotMatch(residentRev, /System Settings/i);
+
+  const residentRevNull = liveRelaysUnsupportedMessage('network_tcp', 'series30', 'boardRevision', null);
+  assert.strictEqual(residentRevNull, BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT);
+
+  assert.strictEqual(liveRelaysUnsupportedMessage('im_server_modem', 'series4e', 'family'), SERIES4E_LIVE_RELAYS_UNSUPPORTED);
+  assert.strictEqual(liveRelaysUnsupportedMessage('dks_cellular', 'series30', 'family'), 'Live relay control is not supported on Series 30 gates.');
+  assert.strictEqual(liveRelaysUnsupportedMessage('im_server_modem', 'series30', 'connection'), LIVE_RELAYS_UNSUPPORTED);
+  assert.strictEqual(liveRelaysUnsupportedMessage('local_serial', 'series30', 'connection'), LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED);
+  assert.strictEqual(liveRelaysUnsupportedMessage('rs232', 'series1812', 'connection'), RS232_1812_LIVE_RELAYS_UNSUPPORTED);
+  assert.strictEqual(liveRelaysUnsupportedMessage('local_serial', 'series1812', 'connection'), LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED);
+});
+
+test('Wave 2 parity: pulse_gate_relay allows release on boardRevision while blocking open and resident never leaks revision', async () => {
+  const calls: Array<{ method: string; url: string; body: unknown }> = [];
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as unknown) : undefined;
+      calls.push({ method: req.method || '', url: req.url || '', body });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/gates') {
+        res.end(JSON.stringify({
+          gates: [{
+            phoneNumber: '5550105',
+            siteName: 'Rev B Gate',
+            systemFamily: 'series30',
+            connType: 'network_tcp',
+            boardModel: '1835',
+            boardRevision: 'B',
+            capabilities: { liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 19 },
+          }],
+        }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550105') {
+        res.end(JSON.stringify({
+          phoneNumber: '5550105',
+          siteName: 'Rev B Gate',
+          systemFamily: 'series30',
+          connType: 'network_tcp',
+          boardModel: '1835',
+          boardRevision: 'B',
+          capabilities: { liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 19 },
+        }));
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/gates/5550105/relays') {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/portal/gates/5550105/me') {
+        res.end(JSON.stringify({
+          gate: {
+            phoneNumber: '5550105',
+            siteName: 'Rev B Gate',
+            systemFamily: 'series30',
+            connType: 'network_tcp',
+            boardRevision: 'B',
+            capabilities: { liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 19 },
+          },
+          unit: { directoryCode: '101', name: 'Ada' },
+          portal: { buzzEnabled: true, requirePasskeyForBuzz: false, buzzRelayLabels: [{ relay: 0, name: 'Entry' }] },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'dks_test', defaultGate: '5550105' });
+
+  const staffServer = createDoorkingMcpServer(api, { allowWorkingCopyWrites: false, allowPhysical: true });
+  const [staffClientTx, staffServerTx] = InMemoryTransport.createLinkedPair();
+  await staffServer.connect(staffServerTx);
+  const staffMcp = new Client({ name: 'staff-test', version: '1.0' });
+  await staffMcp.connect(staffClientTx);
+
+  const resServer = createDoorkingMcpServer(api, { allowWorkingCopyWrites: false, allowPhysical: false, residentOnly: true });
+  const [resClientTx, resServerTx] = InMemoryTransport.createLinkedPair();
+  await resServer.connect(resServerTx);
+  const resMcp = new Client({ name: 'resident-test', version: '1.0' });
+  await resMcp.connect(resClientTx);
+
+  try {
+    const openRes = await staffMcp.callTool({
+      name: 'pulse_gate_relay',
+      arguments: { phone: '5550105', relay: 0, state: 'open', holdMinutes: 1, reason: 'Try open' },
+    });
+    assert.strictEqual(openRes.isError, true);
+    assert.match(getToolText(openRes), /board revision B/i);
+    assert.match(getToolText(openRes), /System Settings/i);
+    assert.strictEqual(calls.some((c) => c.method === 'PUT' && c.url.endsWith('/relays')), false);
+
+    const statusRes = await staffMcp.callTool({ name: 'get_relay_status', arguments: { phone: '5550105' } });
+    assert.strictEqual(statusRes.isError, true);
+    assert.match(getToolText(statusRes), /board revision B/i);
+
+    const releaseRes = await staffMcp.callTool({
+      name: 'pulse_gate_relay',
+      arguments: { phone: '5550105', relay: 0, state: 'release', reason: 'Emergency close' },
+    });
+    assert.ok(!releaseRes.isError, getToolText(releaseRes));
+    const putCall = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/relays'));
+    assert.ok(putCall, 'expected release to reach server PUT /relays');
+    assert.deepStrictEqual(putCall.body, { '0': false, reason: 'Emergency close' });
+
+    const residentOpen = await resMcp.callTool({ name: 'open_my_gate', arguments: { relay: 0 } });
+    assert.strictEqual(residentOpen.isError, true);
+    const residentText = getToolText(residentOpen);
+    assert.strictEqual(residentText, BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT);
+    assert.doesNotMatch(residentText, /revision B/i);
+    assert.doesNotMatch(residentText, /System Settings/i);
+  } finally {
+    await Promise.all([staffMcp.close(), staffServer.close(), resMcp.close(), resServer.close()]);
+    const closeDone = Promise.withResolvers<void>();
+    srv.close(() => closeDone.resolve());
+    await closeDone.promise;
+  }
+});
+
+test('Wave 2 parity: get_job_status returns errorCode, send_to_gate has no forceOverwrite, preview_pending_changes returns profileBlockers, and draft/upsert pass through', async () => {
+  const calls: Array<{ method: string; url: string; body: unknown }> = [];
+  const preview: SendPreview = {
+    changedBlocks: { 'names.bin': [0] },
+    residentCounts: [1],
+    changes: [{ key: '101', label: '101 Ada', change: 'changed', fields: [{ field: 'Name', from: 'Ada', to: 'Ada B' }] }],
+    profileBlockers: [{
+      key: '101',
+      label: '101 Ada',
+      change: 'changed',
+      fields: [{ field: 'Entry code', from: '1234', to: '5678' }],
+    }],
+  };
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as unknown) : undefined;
+      calls.push({ method: req.method || '', url: req.url || '', body });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/gates/5550100') {
+        res.end(JSON.stringify({ phoneNumber: '5550100', systemFamily: 'series30', connType: 'network_tcp', capabilities: { liveRelays: true, writesEnabled: true } }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/job') {
+        res.end(JSON.stringify({
+          state: 'failed',
+          what: 'send',
+          error: 'This system was programmed from another PC since the last pull.',
+          errorCode: 'BOARD_CHANGED_OUT_OF_BAND',
+          log: ['Stamp mismatch'],
+        }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/working-copy') {
+        res.end(JSON.stringify({ edited: true }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+        res.end(JSON.stringify(preview));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/gates/5550100/send') {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/gates/5550100/settings') {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: 'Relay 0 and Relay 1 entry code ranges overlap.' }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/gates/5550100/residents') {
+        res.end(JSON.stringify({ changed: true }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/residents/102') {
+        res.end(JSON.stringify({ row: { directoryCode: '102', name: 'Zero Card', type: 'Resident', cards: ['0000'] } }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'dks_test', defaultGate: '5550100' });
+  const mcpServer = createDoorkingMcpServer(api, { allowWorkingCopyWrites: true, allowPhysical: true });
+  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(serverTx);
+  const mcp = new Client({ name: 'test', version: '1.0' });
+  await mcp.connect(clientTx);
+
+  try {
+    const listed = await mcp.listTools();
+    const sendTool = listed.tools.find((t) => t.name === 'send_to_gate');
+    assert.ok(sendTool, 'expected send_to_gate tool');
+    const schema = sendTool.inputSchema;
+    const props = schema && typeof schema === 'object' && 'properties' in schema && schema.properties && typeof schema.properties === 'object'
+      ? schema.properties
+      : {};
+    assert.strictEqual('forceOverwrite' in props, false, 'send_to_gate must not expose forceOverwrite');
+
+    const jobRes = await mcp.callTool({ name: 'get_job_status', arguments: { phone: '5550100' } });
+    assert.ok(!jobRes.isError, getToolText(jobRes));
+    const job = JSON.parse(getToolText(jobRes)) as { errorCode?: string };
+    assert.strictEqual(job.errorCode, 'BOARD_CHANGED_OUT_OF_BAND');
+
+    const diffMaskedRes = await mcp.callTool({ name: 'preview_pending_changes', arguments: { phone: '5550100' } });
+    assert.ok(!diffMaskedRes.isError, getToolText(diffMaskedRes));
+    const diffMasked = JSON.parse(getToolText(diffMaskedRes)) as { diffHash: string; profileBlockers: Array<{ fields: Array<{ to: string }> }> };
+    assert.strictEqual(diffMasked.profileBlockers.length, 1);
+    assert.strictEqual(diffMasked.profileBlockers[0]?.fields[0]?.to, '••••');
+
+    const diffRawRes = await mcp.callTool({ name: 'preview_pending_changes', arguments: { phone: '5550100', includeSensitive: true } });
+    const diffRaw = JSON.parse(getToolText(diffRawRes)) as { profileBlockers: Array<{ fields: Array<{ to: string }> }> };
+    assert.strictEqual(diffRaw.profileBlockers[0]?.fields[0]?.to, '5678');
+
+    const sendRes = await mcp.callTool({ name: 'send_to_gate', arguments: { phone: '5550100', expectedDiffHash: diffMasked.diffHash } });
+    assert.ok(!sendRes.isError, getToolText(sendRes));
+    const sendCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/send'));
+    assert.deepStrictEqual(sendCall?.body, { confirm: true });
+
+    const settingRes = await mcp.callTool({
+      name: 'update_board_setting_draft',
+      arguments: {
+        phone: '5550100',
+        changes: { relay0EntryCodeRangeFrom: '1000', relay0EntryCodeRangeTo: '2000', relay1EntryCodeRangeFrom: '2000', relay1EntryCodeRangeTo: '3000' },
+      },
+    });
+    assert.strictEqual(settingRes.isError, true);
+    assert.match(getToolText(settingRes), /Relay 0 and Relay 1 entry code ranges overlap/);
+
+    const upsertRes = await mcp.callTool({
+      name: 'upsert_directory_entry',
+      arguments: { phone: '5550100', mode: 'create', directoryCode: '102', name: 'Zero Card', cards: ['0000'] },
+    });
+    assert.ok(!upsertRes.isError, getToolText(upsertRes));
+    const postRes = calls.find((c) => c.method === 'POST' && c.url.endsWith('/residents'));
+    assert.ok(postRes && postRes.body && typeof postRes.body === 'object' && 'cards' in postRes.body);
+    assert.deepStrictEqual(postRes.body.cards, ['0000']);
+  } finally {
+    await Promise.all([mcp.close(), mcpServer.close()]);
+    const closeDone = Promise.withResolvers<void>();
+    srv.close(() => closeDone.resolve());
+    await closeDone.promise;
+  }
+});
+
+test('pulse_gate_relay allows release when relay is outside openableRelays while still rejecting open', async () => {
+  const relayCalls: Array<{ method: string; url: string; body: unknown }> = [];
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      if (req.method === 'GET' && req.url === '/api/gates/5551834') {
+        res.end(JSON.stringify({
+          phoneNumber: '5551834',
+          systemFamily: 'series30',
+          boardModel: '1834',
+          boardRevision: 'B',
+          connType: 'network_tcp',
+          openableRelays: [1, 2],
+          capabilities: { systemFamily: 'series30', liveRelays: true, maxRelays: 3 },
+        }));
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/gates/5551834/relays') {
+        const body = bodyText ? JSON.parse(bodyText) as unknown : null;
+        relayCalls.push({ method: req.method, url: req.url, body });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: `Unhandled ${req.method} ${req.url}` }));
+    });
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'test', defaultGate: '5551834' });
+  const mcpServer = createDoorkingMcpServer(api, { allowWorkingCopyWrites: false, allowPhysical: true });
+  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(serverTx);
+  const mcp = new Client({ name: 'test', version: '1.0' });
+  await mcp.connect(clientTx);
+  try {
+    const blockedOpen = await mcp.callTool({
+      name: 'pulse_gate_relay',
+      arguments: { phone: '5551834', relay: 0, state: 'open', reason: 'Attempt open on restricted relay' },
+    });
+    assert.strictEqual(blockedOpen.isError, true);
+    assert.match(getToolText(blockedOpen), /not openable/i);
+    assert.strictEqual(relayCalls.length, 0);
+
+    const releaseRes = await mcp.callTool({
+      name: 'pulse_gate_relay',
+      arguments: { phone: '5551834', relay: 0, state: 'release', reason: 'Emergency release of relay 0' },
+    });
+    assert.ok(!releaseRes.isError, getToolText(releaseRes));
+    const parsed = JSON.parse(getToolText(releaseRes)) as { relay: number; state: string };
+    assert.strictEqual(parsed.relay, 0);
+    assert.strictEqual(parsed.state, 'release');
+    assert.strictEqual(relayCalls.length, 1);
+    assert.deepStrictEqual(relayCalls[0]?.body, { '0': false, reason: 'Emergency release of relay 0' });
+  } finally {
+    await Promise.all([mcp.close(), mcpServer.close()]);
+    const closeDone = Promise.withResolvers<void>();
+    srv.close(() => closeDone.resolve());
+    await closeDone.promise;
+  }
+});
+
+test('list_my_gate_entrances omits boardRevision letter and System Settings guidance for residents', async () => {
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates') {
+      res.end(JSON.stringify({
+        gates: [{
+          phoneNumber: '5550917',
+          siteName: 'North Gate',
+          systemFamily: 'series30',
+          boardModel: '1834',
+          boardRevision: 'B',
+          connType: 'network_tcp',
+          capabilities: { systemFamily: 'series30', liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 3 },
+        }],
+      }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/portal/gates/5550917/me') {
+      res.end(JSON.stringify({
+        gate: {
+          phoneNumber: '5550917',
+          siteName: 'North Gate',
+          systemFamily: 'series30',
+          boardModel: '1834',
+          boardRevision: 'B',
+          connType: 'network_tcp',
+          capabilities: { systemFamily: 'series30', liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 3 },
+        },
+        unit: { directoryCode: '101', name: 'Ada' },
+        portal: {
+          buzzEnabled: false,
+          requirePasskeyForBuzz: false,
+          buzzRelayLabels: [{ relay: 0, name: 'Main' }],
+        },
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: `Unhandled ${req.method} ${req.url}` }));
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'test' });
+  const mcpServer = createDoorkingMcpServer(api, { allowWorkingCopyWrites: false, allowPhysical: false, residentOnly: true });
+  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(serverTx);
+  const mcp = new Client({ name: 'test', version: '1.0' });
+  await mcp.connect(clientTx);
+  try {
+    const listRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+    assert.ok(!listRes.isError, getToolText(listRes));
+    const listText = getToolText(listRes);
+    assert.doesNotMatch(listText, /\bB\b/);
+    assert.doesNotMatch(listText, /System Settings/i);
+    const listJson = JSON.parse(listText) as {
+      entrances: Array<{ liveRelaysSupported: boolean; liveRelaysReason?: string; status: string }>;
+    };
+    assert.strictEqual(listJson.entrances[0]?.liveRelaysSupported, false);
+    assert.strictEqual(listJson.entrances[0]?.liveRelaysReason, 'boardRevision');
+    assert.strictEqual(listJson.entrances[0]?.status, 'Not supported on this board revision');
+
+    const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relay: 0 } });
+    assert.strictEqual(openRes.isError, true);
+    const openText = getToolText(openRes);
+    assert.doesNotMatch(openText, /\bB\b/);
+    assert.doesNotMatch(openText, /System Settings/i);
+  } finally {
+    await Promise.all([mcp.close(), mcpServer.close()]);
+    const closeDone = Promise.withResolvers<void>();
+    srv.close(() => closeDone.resolve());
+    await closeDone.promise;
   }
 });

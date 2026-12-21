@@ -14,8 +14,10 @@ import {
   RS232_1812_LIVE_RELAYS_UNSUPPORTED,
   SERIES4E_LIVE_RELAYS_UNSUPPORTED,
   hashSendPreview,
+  liveRelaysUnsupportedMessage,
   type BoardInfo,
   type GateInfo,
+  type SendChange,
   type SendPreview,
 } from '../client.ts';
 import { maskHistoryEvent } from '../masking.ts';
@@ -86,6 +88,18 @@ export function assertServerInitiated(gate: GateInfo | null | undefined): void {
   }
 }
 
+/** Refuses live relay operations when `capabilities.liveRelays` is false, including boardRevision guidance for staff. */
+export function assertLiveRelays(gate: GateInfo | null | undefined): void {
+  if (gate?.capabilities?.liveRelays === false) {
+    throw new Error(liveRelaysUnsupportedMessage(
+      gate.connType,
+      gate.systemFamily,
+      gate.capabilities.liveRelaysReason,
+      gate.boardRevision,
+    ));
+  }
+}
+
 /** Maps the API's 409 "no live relays" refusal to the plain tool error message; rethrows anything else. */
 const LIVE_RELAY_REFUSAL_MESSAGES: Record<string, true> = {
   [LIVE_RELAYS_UNSUPPORTED]: true,
@@ -135,6 +149,7 @@ export interface PendingDiffResult {
   diffHash: string | null;
   changeCount: number;
   changes: NonNullable<SendPreview['changes']>;
+  profileBlockers: SendChange[];
   changedBlocks: Record<string, number[]>;
   residentCounts?: number[];
   message?: string;
@@ -150,6 +165,8 @@ export async function fetchPendingDiff(
     const preview = await client.request<SendPreview>('GET', client.gatePath(phone, '/send'));
     const rawChanges = preview.changes || [];
     const changes = opts?.includeSensitive ? rawChanges : rawChanges.map((c) => maskHistoryEvent(c));
+    const rawBlockers = preview.profileBlockers ?? [];
+    const profileBlockers = opts?.includeSensitive ? rawBlockers : rawBlockers.map((c) => maskHistoryEvent(c));
     const changedBlocks = preview.changedBlocks || {};
     const changeCount = rawChanges.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
     return {
@@ -157,6 +174,7 @@ export async function fetchPendingDiff(
       diffHash: hashSendPreview(preview),
       changeCount,
       changes,
+      profileBlockers,
       changedBlocks,
       residentCounts: preview.residentCounts,
     };
@@ -168,6 +186,7 @@ export async function fetchPendingDiff(
           diffHash: null,
           changeCount: 0,
           changes: [],
+          profileBlockers: [],
           changedBlocks: {},
           message: err.message,
         };
@@ -179,6 +198,7 @@ export async function fetchPendingDiff(
         diffHash: null,
         changeCount: 0,
         changes: [],
+        profileBlockers: [],
         changedBlocks: {},
         message: err.message,
       };

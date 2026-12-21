@@ -37,8 +37,14 @@
 - **Read-Only by Default:** Working-copy mutations (`doorking:stage`) and physical gate operations (`doorking:physical`) are disabled unless explicitly opted in via environment variables, granted during OAuth consent, and enforced server-side on both the MCP server and `doorking-api`.
 - **Working-Copy Staging:** Directory and board-setting edits modify the server's local working copy only and never contact physical gate hardware directly.
 - **Connection Capability Guardrails (`serial_bridge`, `local_serial` & `im_server_modem`):** Recognizes all 8 connection types: the 7 server-initiated types (`dks_cellular`, `dks_data_ip`, `dks_voip`, `im_server_modem`, `network_tcp`, `rs232`, and `serial_bridge` [`Serial Bridge`, with `capabilities.serverInitiated: true`, `liveRelays: true`, `fullImageSync: true`, `incrementalTransactions: false`]) plus `local_serial` (`Local RS-232 (Web Serial)`, with `capabilities.serverInitiated: false`, `liveRelays: false`, `fullImageSync: true`, `incrementalTransactions: false`), while stripping admin-only link target fields (`netHost`, `netPort`, `serialDevice`, `serialBaud`, `dksPhone`, `bridgeDevice`) from `list_gates` payloads. On `serial_bridge` gates, staff can inspect live bridge health via `get_bridge_status`, whereas local provisioning, radio updates, network settings, restart, and firmware/remote administration are done in the web or native apps. On `local_serial` gates, all database-backed tools (directory search/details/edits, working-copy preview/discard, board settings drafts, transactions/insights/media, schedules/history/past pulls, and Resident Portal entry codes/activity) work normally, while server-initiated sync (`start_gate_pull`, `send_to_gate`) and live relay tools (`get_relay_status`, `pulse_gate_relay`, `open_my_gate`) fail fast with a clear message directing admins to connect on-site from a desktop Chromium browser via Web Serial. Browser-bridged `/api/gates/:phone/local-sync/*` endpoints are strictly `webOnly` and are never exposed to MCP sessions.
-- **DoorKing 1812 Support** *(added 2026-12-19)*: the same tools work on both board families (`systemFamily`: `series30` or `series1812`); these are the 1812 differences:
-  - **Discovery:** `list_gates` reports `systemFamily`, `boardInfo` (`boardId`, `fwRev`, `compatSuffix`), and the extended `capabilities` (`maxRelays`, `maxDirectorySlots`, `writesEnabled`, `entryCodeDigits`, `allowedConnTypes`, and the `supports*` flags). 1812 gates allow only `dks_cellular`, `im_server_modem`, `network_tcp`, `rs232`, and `local_serial`.
+- **Supported Gate Families & Board Profiles** *(updated 2026-12-20)*: the same tools work across three board families (`systemFamily`):
+  - **Series 30** (`1833`, `1834`, `1835`, `1837`, `1838`): all 8 connection types.
+  - **Series 4E** (`1803PC`, `1815`, `1817`, `1818`): allows `im_server_modem`, `rs232`, and `local_serial` only. Live relay control is disabled (`capabilities.liveRelays: false`, `liveRelaysReason: "family"`).
+  - **Series 1812**: allows `dks_cellular`, `im_server_modem`, `network_tcp`, `rs232`, and `local_serial` only.
+  - **Discovery & capabilities:** `list_gates` returns `systemFamily`, `systemFamilyLabel`, `boardModel`, `boardRevision`, `memPlus`, `boardInfo` (`boardId`, `fwRev`, `compatSuffix` on 1812), `openableRelays`, and server-published `capabilities` including `liveRelaysReason` (`"connection"`, `"family"`, or `"boardRevision"`), `maxRelays`, `maxDirectorySlots`, `writesEnabled`, `entryCodeDigits`, `allowedConnTypes`, and `supports*` flags.
+  - **Relay availability & privacy:** Staff relay tools report the reason live relays are unavailable, including the board revision and System Settings hint when `liveRelaysReason` is `"boardRevision"`. `pulse_gate_relay` still forwards `state: "release"` to the server on `"boardRevision"` profiles so an already-open relay can be closed. Resident tools (`list_my_gate_entrances`, `open_my_gate`) omit board revision letters and System Settings admin instructions, returning a plain message instead (`"Live relay control is not available on this gate."`).
+  - **Out-of-band send blocks:** `preview_pending_changes` and `send_to_gate` surface `profileBlockers`, and `get_job_status` passes through `errorCode` (such as `"BOARD_CHANGED_OUT_OF_BAND"` when a gate was programmed elsewhere since the last pull). MCP never exposes `forceOverwrite`. Overwriting an out-of-band change is Web UI / API admin-only; over MCP, run `start_gate_pull` with `what: "residents"` first.
+- **DoorKing 1812 Support** *(added 2026-12-19)*:
   - **Directory:** `upsert_directory_entry` and `get_resident_details` accept device-only keys `dev-51`–`dev-100` alongside `01`–`50`, phone numbers up to 20 characters, entry codes of 5–8 digits, and the device fields `devType` (`card`, `transmitter`, `access_code`, `other`), `deviceNumber`, `timeZones` (`T0`–`T6`, passed as `0`–`6`), and `relayMode` (`momentary` / `hold`). `generate_safe_entry_code` uses the gate's code length (5 digits on 1812) and avoids existing entry codes, directory codes, and access-code device numbers.
   - **Masking:** an `access_code` device number is masked like an entry code. In `get_resident_details` it is shown only with `includeSensitive: true`, and the same applies to the access-code values in that entry's `recentChanges` diffs. `get_change_history` always masks entry codes, access codes, access-code device numbers, and phone numbers in its diffs.
   - **Relays:** `pulse_gate_relay` and `open_my_gate` accept indexes `0`–`7` on 1812 (`0`–`18` on Series 30) and reject anything at or above `capabilities.maxRelays`; relays are Hold Open or Release only. `get_relay_status` is read only when you call it, and an expansion relay that does not answer reports `Unknown` (code `"2"`). Live relays are not available on 1812 gates using `rs232` or `local_serial`, nor `im_server_modem`.
@@ -56,28 +62,28 @@ Available to resident accounts and any user who grants specific gate relays duri
 
 | Tool | Description |
 | --- | --- |
-| `list_my_gate_entrances` | Lists the gate entrances (relays) authorized for this AI client with live availability, status (`Ready`, `Busy`, `Wait <N>s`, `Offline` when a `serial_bridge` device is offline or serial link is not ready, or unsupported notice), cooldown status, connection type (`connType` / `connTypeLabel`), and `liveRelaysSupported` (`false` on `im_server_modem` and `local_serial`) |
-| `open_my_gate` | Momentarily pulses an authorized gate entrance relay (Buzz Me In) by `relayName`, `relay` index, or `gateName` with fail-safe auto-release and 30-second cooldown *(requires `capabilities.liveRelays: true`)* |
+| `list_my_gate_entrances` | Lists authorized gate entrances (relays) with live availability, status (`Ready`, `Busy`, `Wait <N>s`, `Offline`, or a plain unsupported label), cooldown status, `connType` / `connTypeLabel`, `liveRelaysSupported`, and `liveRelaysReason` when unavailable. Never discloses board revision letters or System Settings instructions |
+| `open_my_gate` | Momentarily pulses an authorized gate entrance relay (Buzz Me In) by `relayName`, `relay` index, or `gateName` with fail-safe auto-release and 30-second cooldown *(requires `capabilities.liveRelays: true`; unavailability errors never expose board revision letters or admin instructions)* |
 | `get_my_recent_activity` | Lists recent gate activity strictly for the user's own linked unit *(registered only when the user opts in to activity access during OAuth consent)* |
 
 ### Staff Read-Only (`doorking:read`)
 
 | Tool | Description |
 | --- | --- |
-| `list_gates` | Lists accessible DoorKing gates with metadata, connection type (`connType` / `connTypeLabel` across all 8 types: `DKS Cellular`, `DKS Data over IP`, `DKS VoIP Voice + Data`, `IM Server Modem`, `Network (TCP)`, `RS-232 Direct`, `Serial Bridge`, and `Local RS-232 (Web Serial)`), capabilities (`liveRelays`, `fullImageSync`, `incrementalTransactions`, `serverInitiated`), and working-copy status |
-| `get_job_status` | Returns active or most recent gate sync job status and progress (including `linkOffline: true` when a `serial_bridge` link drops mid-job, and archived snapshots imported via Local RS-232 Web Serial) |
+| `list_gates` | Lists accessible DoorKing gates with `systemFamily` (`series30`, `series4e`, `series1812`), `boardModel`, `boardRevision`, `memPlus`, `boardInfo`, `openableRelays`, connection type (`connType` / `connTypeLabel` across all 8 types), and server-published `capabilities` (including `liveRelays`, `liveRelaysReason`, `fullImageSync`, `incrementalTransactions`, `serverInitiated`) |
+| `get_job_status` | Returns active or most recent gate sync job status, progress, `errorCode` (e.g. `BOARD_CHANGED_OUT_OF_BAND` when programmed from another PC), `linkOffline: true` if a `serial_bridge` link drops mid-job, and log tail |
 | `search_directory` | Searches resident/vendor directory entries (PII masked by default) |
 | `get_resident_details` | Fetches full details for a single directory entry |
 | `generate_safe_entry_code` | Generates a non-colliding keypad entry code that passes complexity rules |
 | `query_transactions` | Queries gate access logs with cursor `before` plus in-batch `offset` and `limit` pagination |
 | `get_access_insights` | Computes traffic summaries, dormant credentials, unknown cards, and anomalies |
 | `get_transaction_media_info` | Returns camera snapshot/clip metadata associated with a transaction |
-| `preview_pending_changes` | Computes a field-by-field diff and `diffHash` between the working copy and last gate pull |
+| `preview_pending_changes` | Computes a field-by-field diff, `diffHash`, and any `profileBlockers` preventing send between the working copy and last gate pull (masked unless `includeSensitive=true`) |
 | `get_board_settings` | Reads controller board settings, facility codes, holidays, and relay configuration |
 | `list_schedules` | Lists scheduled gate pulls/transfers |
 | `get_change_history` | Returns audit events for working-copy and gate changes |
 | `list_past_pulls` | Lists archived pull snapshots available for comparison or restore |
-| `get_relay_status` | Reads live relay state and active timed hold-open status *(not available on `im_server_modem` or `local_serial` gates where `capabilities.liveRelays` is `false`)* |
+| `get_relay_status` | Reads live relay state and active timed hold-open status *(not available when `capabilities.liveRelays` is `false`, whether due to connection, family, or board revision)* |
 | `get_bridge_status` | Reads the gate's `Serial Bridge` (`serial_bridge`) device status (`deviceId`, `name`, `online`, `serialReady`, `boardVariant`, `chipRev`, `keySource`, `radio`, `firmware`, `serialBaud`, `serialBaudWarning`, `features`, and capability-aware `wifiRssi` included only when `"wifi"` is present in `features`). Local provisioning, radio updates, and remote administration are done in the web or native apps |
 | `list_portal_requests` | Lists pending resident portal change requests *(requires user session token, not API key)* |
 
@@ -96,8 +102,8 @@ Available to resident accounts and any user who grants specific gate relays duri
 
 | Tool | Description |
 | --- | --- |
-| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `diffHash` from `preview_pending_changes` and `capabilities.serverInitiated: true`; on `local_serial` gates, returns instructions to push via Web Serial in a desktop Chromium browser)* |
-| `pulse_gate_relay` | Pulses, holds open, or releases a physical gate relay *(requires `capabilities.liveRelays: true`)* |
+| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `expectedDiffHash` from `preview_pending_changes` and `capabilities.serverInitiated: true`)*. Returns 409 while `profileBlockers` is non-empty. Never accepts `forceOverwrite`: if a job fails with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, run `start_gate_pull` with `what: "residents"` first (admin overwrite is Web UI / API only) |
+| `pulse_gate_relay` | Holds open (1–15 min auto-release) or releases a physical gate relay *(requires `capabilities.liveRelays: true` and reports reason-based unavailability messages; when `liveRelaysReason` is `"boardRevision"`, `state: "release"` is still forwarded to the server)* |
 
 ## Requirements
 

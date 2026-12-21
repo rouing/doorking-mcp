@@ -12,6 +12,7 @@ import {
   type ConnType,
   type DoorkingApiClient,
   type GateCapabilities,
+  type LiveRelaysReason,
   type SystemFamily,
 } from '../client.ts';
 import { rethrowLiveRelayError, runTool, type McpPolicy } from './common.ts';
@@ -54,6 +55,7 @@ interface GrantedEntrance {
   connType: ConnType;
   connTypeLabel: string;
   liveRelaysSupported: boolean;
+  liveRelaysReason?: LiveRelaysReason;
   relays: Array<{ relay: number; name: string }>;
 }
 
@@ -123,6 +125,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         connType,
         connTypeLabel: (CONN_TYPE_LABELS as Record<string, string>)[connType] ?? connType,
         liveRelaysSupported,
+        ...(liveRelaysReason ? { liveRelaysReason } : {}),
         relays: allowedRelays,
       };
     }));
@@ -148,7 +151,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
   if (canUseEntrances) {
     server.registerTool('list_my_gate_entrances', {
       title: 'List authorized gate entrances',
-      description: 'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability, cooldown status, connection type, and whether live relays are supported (false for IM Server Modem). Never returns keypad entry codes.',
+      description: 'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability, cooldown status, connection type, and whether live relays are supported (false when capabilities.liveRelays is false). Never returns keypad entry codes.',
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, () => runTool(async () => ({ entrances: await loadGrantedEntrances(true) })));
@@ -198,7 +201,11 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       }
       const target = matched[0]!;
       if (!target.gate.liveRelaysSupported) {
-        throw new Error(liveRelaysUnsupportedMessage(target.gate.connType, target.gate.systemFamily));
+        throw new Error(liveRelaysUnsupportedMessage(
+          target.gate.connType,
+          target.gate.systemFamily,
+          target.gate.liveRelaysReason,
+        ));
       }
       const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(
         'POST',
