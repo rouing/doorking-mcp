@@ -240,7 +240,7 @@ npm test
 | Repository | Description |
 | --- | --- |
 | [`rouing/doorking-api`](https://github.com/rouing/doorking-api) | Headless Fastify REST API, DKS Cloud sync worker, Dahua P2P camera integration, and PostgreSQL backend |
-| [`rouing/doorking-webui`](https://github.com/rouing/doorking-webui) | Standalone React 19 + MUI 9 + Vite 8 Progressive Web App for staff administration and the Resident Self-Service Portal |
+| [`rouing/doorking-webui`](https://github.com/rouing/doorking-webui) | Standalone React 19 + Material 3 + Vite 8 Progressive Web App for staff administration and the Resident Self-Service Portal |
 | [`rouing/doorking-mcp`](https://github.com/rouing/doorking-mcp) | Model Context Protocol (MCP) server for AI assistants (`stdio` and Streamable HTTP with OAuth 2.1 + PKCE) |
 | [`rouing/doorking-android`](https://github.com/rouing/doorking-android) | Native Android & Wear OS companion app (Jetpack Compose, Glance widgets, Quick Settings tiles, Android Auto, FCM) |
 | [`rouing/doorking-win`](https://github.com/rouing/doorking-win) | Native Windows 11 desktop client (WinUI 3, Windows App SDK, .NET 10 for ARM64 & x64) |
