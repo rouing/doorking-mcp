@@ -43,7 +43,7 @@
   - **Series 1812**: allows `dks_cellular`, `im_server_modem`, `network_tcp`, `rs232`, and `local_serial` only.
   - **Discovery & capabilities:** `list_gates` returns `systemFamily`, `systemFamilyLabel`, `boardModel`, `boardRevision`, `memPlus`, `boardInfo` (`boardId`, `fwRev`, `compatSuffix` on 1812), `openableRelays`, and server-published `capabilities` including `liveRelaysReason` (`"connection"`, `"family"`, or `"boardRevision"`), `maxRelays`, `maxDirectorySlots`, `writesEnabled`, `entryCodeDigits`, `allowedConnTypes`, and `supports*` flags.
   - **Relay availability & privacy:** Staff relay tools report the reason live relays are unavailable, including the board revision and System Settings hint when `liveRelaysReason` is `"boardRevision"`. `pulse_gate_relay` still forwards `state: "release"` to the server on `"boardRevision"` profiles so an already-open relay can be closed. Resident tools (`list_my_gate_entrances`, `open_my_gate`) omit board revision letters and System Settings admin instructions, returning a plain message instead (`"Live relay control is not available on this gate."`).
-  - **Out-of-band send blocks:** `preview_pending_changes` and `send_to_gate` surface `profileBlockers`, and `get_job_status` passes through `errorCode` (such as `"BOARD_CHANGED_OUT_OF_BAND"` when a gate was programmed elsewhere since the last pull). MCP never exposes `forceOverwrite`. Overwriting an out-of-band change is Web UI / API admin-only; over MCP, run `start_gate_pull` with `what: "residents"` first.
+  - **Out-of-band send blocks & relay hold records:** `preview_pending_changes` and `send_to_gate` surface `profileBlockers`, and `get_job_status` passes through `errorCode` (such as `"BOARD_CHANGED_OUT_OF_BAND"` when a gate was programmed elsewhere since the last pull). MCP intentionally does not offer `forceOverwrite` (**Overwrite**) or clearing recorded relay holds (**Remove record**). Both actions are available only to a gate admin signed in to the web or native app; API keys and MCP sessions are refused. Over MCP, run `start_gate_pull` with `what: "residents"` first after an out-of-band change.
 - **DoorKing 1812 Support** *(added 2026-12-19)*:
   - **Directory:** `upsert_directory_entry` and `get_resident_details` accept device-only keys `dev-51`–`dev-100` alongside `01`–`50`, phone numbers up to 20 characters, entry codes of 5–8 digits, and the device fields `devType` (`card`, `transmitter`, `access_code`, `other`), `deviceNumber`, `timeZones` (`T0`–`T6`, passed as `0`–`6`), and `relayMode` (`momentary` / `hold`). `generate_safe_entry_code` uses the gate's code length (5 digits on 1812) and avoids existing entry codes, directory codes, and access-code device numbers.
   - **Masking:** an `access_code` device number is masked like an entry code. In `get_resident_details` it is shown only with `includeSensitive: true`, and the same applies to the access-code values in that entry's `recentChanges` diffs. `get_change_history` always masks entry codes, access codes, access-code device numbers, and phone numbers in its diffs.
@@ -91,7 +91,7 @@ Available to resident accounts and any user who grants specific gate relays duri
 
 | Tool | Description |
 | --- | --- |
-| `upsert_directory_entry` | Creates or updates a resident or vendor entry in the local working copy |
+| `upsert_directory_entry` | Creates or updates a resident or vendor entry in the local working copy (Series 30/4E card numbers `00000`–`65405`, zero-padded to 5 digits) |
 | `delete_directory_entry` | Removes a directory entry from the local working copy |
 | `update_board_setting_draft` | Updates controller board settings in the local working copy |
 | `discard_working_copy_changes` | Resets unsent working-copy edits back to the latest pull snapshot |
@@ -102,7 +102,7 @@ Available to resident accounts and any user who grants specific gate relays duri
 
 | Tool | Description |
 | --- | --- |
-| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `expectedDiffHash` from `preview_pending_changes` and `capabilities.serverInitiated: true`)*. Returns 409 while `profileBlockers` is non-empty. Never accepts `forceOverwrite`: if a job fails with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, run `start_gate_pull` with `what: "residents"` first (admin overwrite is Web UI / API only) |
+| `send_to_gate` | Sends staged working-copy changes to the physical gate *(requires matching `expectedDiffHash` from `preview_pending_changes` and `capabilities.serverInitiated: true`)*. Returns 409 while `profileBlockers` is non-empty. Never accepts `forceOverwrite`: if a job fails with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, run `start_gate_pull` with `what: "residents"` first (admin overwrite is available only to a gate admin signed in to the web or native app; API keys and MCP sessions are refused) |
 | `pulse_gate_relay` | Holds open (1–15 min auto-release) or releases a physical gate relay *(requires `capabilities.liveRelays: true` and reports reason-based unavailability messages; when `liveRelaysReason` is `"boardRevision"`, `state: "release"` is still forwarded to the server)* |
 
 ## Requirements
