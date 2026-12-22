@@ -56,6 +56,7 @@ interface GrantedEntrance {
   connTypeLabel: string;
   liveRelaysSupported: boolean;
   liveRelaysReason?: LiveRelaysReason;
+  liveRelaysMessage?: string | null;
   relays: Array<{ relay: number; name: string }>;
 }
 
@@ -81,28 +82,23 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       if (policy.grantedRelays && (!granted || !granted.length)) return null;
       const me = await client.request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`).catch(() => null);
       if (!me) return null;
-      const capable = (me.gate.capabilities?.liveRelays ?? g.capabilities?.liveRelays) !== false;
+      const capable = g.capabilities.liveRelays;
       if (capable && !me.portal.buzzEnabled) return null;
-      const connType = me.gate.connType ?? g.connType ?? 'dks_cellular';
-      const systemFamily: SystemFamily = me.gate.systemFamily
-        ?? me.gate.capabilities?.systemFamily
-        ?? g.systemFamily
-        ?? 'series30';
-      const maxRelays = me.gate.capabilities?.maxRelays
-        ?? g.capabilities?.maxRelays
-        ?? (systemFamily === 'series1812' ? 8 : 19);
+      const connType = g.connType;
+      const systemFamily = g.systemFamily;
+      const maxRelays = g.capabilities.maxRelays;
       const openableRelays = g.openableRelays;
       const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
       const allowedRelays = (granted
         ? allRelays.filter((r) => granted.includes(r.relay))
         : me.portal.buzzRelayLabels)
-        .filter((r) => (Array.isArray(openableRelays) ? openableRelays.includes(r.relay) : r.relay >= 0 && r.relay < maxRelays));
+        .filter((r) => openableRelays.includes(r.relay));
       if (!allowedRelays.length) return null;
       const st = includeStatus && capable
         ? await client.request<PortalStatusLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`).catch(() => null)
         : null;
       const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
-      const liveRelaysReason = me.gate.capabilities?.liveRelaysReason ?? g.capabilities?.liveRelaysReason;
+      const liveRelaysReason = g.capabilities.liveRelaysReason;
       const status = !liveRelaysSupported
         ? liveRelaysUnavailableLabel(connType, systemFamily, liveRelaysReason)
         : st && st.busyReason === 'offline'
@@ -126,6 +122,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         connTypeLabel: (CONN_TYPE_LABELS as Record<string, string>)[connType] ?? connType,
         liveRelaysSupported,
         ...(liveRelaysReason ? { liveRelaysReason } : {}),
+        ...(g.capabilities.liveRelaysMessage !== undefined ? { liveRelaysMessage: g.capabilities.liveRelaysMessage } : {}),
         relays: allowedRelays,
       };
     }));
@@ -161,7 +158,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
       description: 'Momentarily pulses an authorized gate entrance relay (Buzz Me In) with fail-safe auto-release and 30-second cooldown. Specify relayName (e.g. "Entry") or relay index, plus optional gateName when multiple gates are linked.',
       inputSchema: {
         relayName: z.string().optional().describe('Entrance/relay name, e.g. "Entry" or "Exit".'),
-        relay: z.number().int().min(0).max(18).optional().describe('Optional numeric relay index (bounded by gate maxRelays - 1; 0-18 on Series-30, 0-7 on 1812).'),
+        relay: z.number().int().min(0).optional().describe('Optional numeric relay index (bounded by gate capabilities.maxRelays - 1).'),
         gateName: z.string().optional().describe('Optional gate/site name or phone when you have access to multiple gates.'),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -205,6 +202,8 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
           target.gate.connType,
           target.gate.systemFamily,
           target.gate.liveRelaysReason,
+          undefined,
+          target.gate.liveRelaysMessage,
         ));
       }
       const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(

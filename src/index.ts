@@ -14,7 +14,7 @@ import { createDoorkingMcpServer } from './server.ts';
 const cfg = loadStdioConfig();
 
 if (!cfg.token) {
-  logError('stdio', 'Set DOORKING_API_KEY (dkg_...) or DOORKING_BEARER_TOKEN (dks_...)');
+  logError('stdio', 'Set DOORKING_API_KEY (dkg_... or dks_...)');
   process.exit(1);
 }
 

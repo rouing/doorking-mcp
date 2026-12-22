@@ -38,8 +38,11 @@ interface MockApiOptions {
     role: string;
     connType?: string;
     systemFamily?: 'series30' | 'series1812';
+    openableRelays?: number[];
     capabilities?: { systemFamily?: 'series30' | 'series1812'; liveRelays?: boolean; maxRelays?: number };
   }>;
+  sessionExpiresAt?: string | null;
+  keyInfoExpiresAt?: string | null;
   strictSocialMint?: boolean;
   onMintBearer?: (body: Record<string, unknown>) => McpGrantData;
   allowedHosts?: string[];
@@ -74,7 +77,7 @@ async function createMockApi(opts: MockApiOptions = {}) {
 
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
-    req.on('data', (c) => chunks.push(c));
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
@@ -132,6 +135,7 @@ async function createMockApi(opts: MockApiOptions = {}) {
           token: state.validToken,
           user: 'alice',
           mcpGrant: grant,
+          expiresAt: opts.sessionExpiresAt !== undefined ? opts.sessionExpiresAt : new Date(Date.now() + 7200_000).toISOString(),
         });
       }
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -157,6 +161,7 @@ async function createMockApi(opts: MockApiOptions = {}) {
             isResidentOnly: opts.browserIsResidentOnly ?? (opts.browserAuthClass === 'social_resident'),
             authClass: opts.browserAuthClass ?? 'full',
             hasHiddenStaffGates: opts.browserHasHiddenStaffGates ?? false,
+            expiresAt: opts.sessionExpiresAt !== undefined ? opts.sessionExpiresAt : new Date(Date.now() + 7200_000).toISOString(),
             mcpGrant: grant,
           });
         }
@@ -201,10 +206,70 @@ async function createMockApi(opts: MockApiOptions = {}) {
         const isBearer = req.headers.authorization === `Bearer ${state.validToken}`;
         const isCookie = String(req.headers.cookie || '').includes('sid=browser-session');
         if (!isBearer && !isCookie) return send(401, { error: 'Not logged in' });
+        const rawGates = opts.browserGates ?? [
+          { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' },
+        ];
         return send(200, {
-          gates: opts.browserGates ?? [
-            { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin' },
-          ],
+          gates: rawGates.map((g) => {
+            const systemFamily = g.systemFamily ?? g.capabilities?.systemFamily ?? 'series30';
+            const maxRelays = g.capabilities?.maxRelays ?? (systemFamily === 'series1812' ? 8 : 19);
+            const liveRelays = g.capabilities?.liveRelays ?? true;
+            return {
+              phoneNumber: g.phoneNumber,
+              siteName: g.siteName,
+              addedAt: g.addedAt,
+              role: g.role,
+              logoUrl: null,
+              logoDarkUrl: null,
+              bannerUrl: null,
+              bannerDarkUrl: null,
+              logoMode: 'with_name',
+              logoSlug: null,
+              customDomain: null,
+              systemFamily,
+              connType: g.connType ?? 'dks_cellular',
+              openableRelays: g.openableRelays ?? Array.from({ length: maxRelays }, (_, i) => i),
+              boardModel: null,
+              boardRevision: null,
+              memPlus: null,
+              capabilities: {
+                systemFamily,
+                liveRelays,
+                fullImageSync: false,
+                incrementalTransactions: false,
+                serverInitiated: g.connType !== 'local_serial',
+                maxRelays,
+                builtInRelays: systemFamily === 'series1812' ? 2 : 3,
+                maxDirectorySlots: systemFamily === 'series1812' ? 100 : 3000,
+                imageSizeBytes: systemFamily === 'series1812' ? 6144 : 131072,
+                writesEnabled: systemFamily !== 'series1812',
+                supportsTracker: systemFamily !== 'series1812',
+                supportsElevators: systemFamily !== 'series1812',
+                supportsApb: systemFamily === 'series30',
+                supportsAreaCodes: systemFamily !== 'series1812',
+                supportsDirDigits: systemFamily !== 'series1812',
+                supportsHiddenDirectory: systemFamily !== 'series1812',
+                supportsFlashCodes: systemFamily === 'series1812',
+                supportsCallForward: systemFamily === 'series1812',
+                supportsDnd: systemFamily === 'series1812',
+                supportsBoardEmail: systemFamily === 'series1812',
+                supportsDeviceTypes: systemFamily === 'series1812',
+                supportsResidentTimeZones: systemFamily === 'series1812',
+                entryCodeDigits: systemFamily === 'series1812' ? 5 : 4,
+                allowedConnTypes: ['dks_cellular'],
+                areaCodeModes: systemFamily === 'series1812' ? [] : [10, 255],
+                supportsOutsideLineDigit: systemFamily === 'series30',
+                supportsDownloadStamps: systemFamily !== 'series1812',
+                supportsMemPlus: false,
+                supportsRelay0: true,
+                supportsCards: systemFamily !== 'series1812',
+                supportsSecurityLevels: systemFamily !== 'series1812',
+                serialBauds: [9600, 19200],
+                localRelays: systemFamily === 'series30',
+                manualRelayRefreshOnly: false,
+              },
+            };
+          }),
         });
       }
       if (req.method === 'GET' && req.url === '/api/key-info') {
@@ -218,6 +283,7 @@ async function createMockApi(opts: MockApiOptions = {}) {
             name: 'relay-admin',
             role: 'admin',
             scopes: ['gate:read', 'relays:trigger'],
+            expiresAt: opts.keyInfoExpiresAt ?? null,
           });
         }
         if (req.headers.authorization === 'Bearer dkg_editor_key_123') {
@@ -227,12 +293,67 @@ async function createMockApi(opts: MockApiOptions = {}) {
             name: 'auggie-staging',
             role: 'editor',
             scopes: ['gate:read', 'directory:read', 'directory:write', 'transactions:read'],
+            expiresAt: opts.keyInfoExpiresAt ?? null,
           });
         }
         return send(401, { error: 'Invalid or expired API key' });
       }
       if (req.method === 'GET' && req.url === '/api/gates/5550100') {
-        return send(200, { phoneNumber: '5550100', siteName: 'Main Gate', addedAt: '2026-11-01T00:00:00Z', role: 'editor' });
+        return send(200, {
+          phoneNumber: '5550100',
+          siteName: 'Main Gate',
+          addedAt: '2026-11-01T00:00:00Z',
+          role: 'editor',
+          logoUrl: null,
+          logoDarkUrl: null,
+          bannerUrl: null,
+          bannerDarkUrl: null,
+          logoMode: 'with_name',
+          logoSlug: null,
+          customDomain: null,
+          systemFamily: 'series30',
+          connType: 'dks_cellular',
+          openableRelays: Array.from({ length: 19 }, (_, i) => i),
+          boardModel: null,
+          boardRevision: null,
+          memPlus: null,
+          capabilities: {
+            systemFamily: 'series30',
+            liveRelays: true,
+            fullImageSync: false,
+            incrementalTransactions: false,
+            serverInitiated: true,
+            maxRelays: 19,
+            builtInRelays: 3,
+            maxDirectorySlots: 3000,
+            imageSizeBytes: 131072,
+            writesEnabled: true,
+            supportsTracker: true,
+            supportsElevators: true,
+            supportsApb: true,
+            supportsAreaCodes: true,
+            supportsDirDigits: true,
+            supportsHiddenDirectory: true,
+            supportsFlashCodes: false,
+            supportsCallForward: false,
+            supportsDnd: false,
+            supportsBoardEmail: false,
+            supportsDeviceTypes: false,
+            supportsResidentTimeZones: false,
+            entryCodeDigits: 4,
+            allowedConnTypes: ['dks_cellular'],
+            areaCodeModes: [10, 255],
+            supportsOutsideLineDigit: true,
+            supportsDownloadStamps: true,
+            supportsMemPlus: false,
+            supportsRelay0: true,
+            supportsCards: true,
+            supportsSecurityLevels: true,
+            serialBauds: [9600, 19200],
+            localRelays: true,
+            manualRelayRefreshOnly: false,
+          },
+        });
       }
       return send(404, { error: 'Not found' });
     });
@@ -673,6 +794,8 @@ test('Physical-only HTTP mode uses doorking:physical scope; 0.0.0.0 enforces def
     assert.strictEqual(r2.status, 200);
     const r3 = await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: `${flow.consentCookie}; sid=browser-session` } });
     assert.strictEqual(r3.status, 429);
+    assert.ok(r3.headers.get('retry-after'), '429 response includes Retry-After header');
+    assert.deepStrictEqual(await r3.json(), { error: 'Too many requests, please try again later.' });
 
     // Approve with allow_physical=1
     const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
@@ -766,14 +889,14 @@ test('InMemoryClientsStore protects authorized clients during a 205-client unaut
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dkmcp-clients-flood-'));
   const file = path.join(dir, 'oauth-clients.json');
   try {
-    // Seed a legacy pre-existing entry without `authorized` field; loadFromDisk should treat it as protected.
+    // Entries without explicit `authorized: true` are NOT protected from unauthenticated floods.
     fs.writeFileSync(
       file,
       JSON.stringify([
         {
           client_id: 'dkmcp_legacy_client',
           client_id_issued_at: 1,
-          client_name: 'Legacy Authorized Client',
+          client_name: 'Legacy Unflagged Client',
           redirect_uris: ['https://example.com/legacy'],
           grant_types: ['authorization_code'],
           response_types: ['code'],
@@ -811,12 +934,12 @@ test('InMemoryClientsStore protects authorized clients during a 205-client unaut
     const newestUnauth = unauthIds[204];
     assert.ok(oldestUnauth && newestUnauth, 'expected 205 unauthenticated registrations');
 
-    assert.ok(store.getClient('dkmcp_legacy_client'), 'legacy client loaded without authorized flag survives flood');
+    assert.strictEqual(store.getClient('dkmcp_legacy_client'), undefined, 'unflagged client without authorized: true is evicted under flood');
     assert.ok(store.getClient(authorized.client_id), 'explicitly authorized client survives flood');
     assert.strictEqual(store.getClient(oldestUnauth), undefined, 'oldest unauthenticated client is evicted');
 
     const reloaded = new InMemoryClientsStore(file);
-    assert.ok(reloaded.getClient('dkmcp_legacy_client'), 'legacy client reloads after flood');
+    assert.strictEqual(reloaded.getClient('dkmcp_legacy_client'), undefined, 'evicted unflagged client stays absent');
     assert.ok(reloaded.getClient(authorized.client_id), 'authorized client reloads after flood');
     assert.strictEqual(reloaded.getClient(oldestUnauth), undefined, 'evicted unauthenticated client stays absent');
     assert.ok(reloaded.getClient(newestUnauth), 'most recent unauthenticated client reloads');
@@ -2774,8 +2897,7 @@ test('Consent page renders accurate unavailable-relay reason per connType and re
     browserGates: [
       { phoneNumber: '5550201', siteName: 'Modem Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', connType: 'im_server_modem', capabilities: { liveRelays: false } },
       { phoneNumber: '5550202', siteName: 'Serial Gate', addedAt: '2026-11-01T00:00:00Z', role: 'admin', connType: 'local_serial', capabilities: { liveRelays: false } },
-      // systemFamily intentionally only under capabilities to verify oauth.ts reads both places.
-      { phoneNumber: '5550203', siteName: '1812 Direct', addedAt: '2026-11-01T00:00:00Z', role: 'admin', connType: 'rs232', capabilities: { systemFamily: 'series1812', liveRelays: false, maxRelays: 8 } },
+      { phoneNumber: '5550203', siteName: '1812 Direct', addedAt: '2026-11-01T00:00:00Z', role: 'admin', systemFamily: 'series1812', connType: 'rs232', capabilities: { systemFamily: 'series1812', liveRelays: false, maxRelays: 8 } },
     ],
   });
   const mcpServer = http.createServer();
@@ -2915,6 +3037,140 @@ test('Wave 2: HostRegistry, DoorkingOAuthProvider, and createDoorkingHttpApp do 
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
     await api.close();
+  }
+});
+
+test('Wave 2.5: OAuth uses real expiresAt from /api/session and /api/key-info, and HostRegistry accepts array-only gateDomains', async () => {
+  const futureIso = new Date(Date.now() + 900_000).toISOString();
+  const futureSec = Math.floor(Date.parse(futureIso) / 1000);
+  const api = await createMockApi({ sessionExpiresAt: futureIso, keyInfoExpiresAt: null });
+  const mcpServer = http.createServer();
+  const listening = Promise.withResolvers<void>();
+  mcpServer.listen(0, '127.0.0.1', () => listening.resolve());
+  await listening.promise;
+  const mcpPort = (mcpServer.address() as AddressInfo).port;
+  const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
+  const { app, provider, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; token_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const approveRes = await fetch(`${mcpOrigin}/oauth/approve`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: mcpOrigin,
+        Cookie: `${flow.consentCookie}; sid=browser-session`,
+      },
+      body: new URLSearchParams({ consent_id: flow.consentId, use_session: '1', decision: 'approve' }),
+    });
+    const code = new URL(approveRes.headers.get('location')!).searchParams.get('code')!;
+    const tokens = await (await fetch(asMeta.token_endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: flow.clientId,
+        code,
+        redirect_uri: 'http://127.0.0.1:9999/cb',
+        code_verifier: flow.verifier,
+      }),
+    })).json() as { access_token: string; expires_in?: number };
+    assert.ok(typeof tokens.expires_in === 'number' && tokens.expires_in > 800 && tokens.expires_in <= 900);
+
+    const sessionAuth = await provider.runWithRequestOrigin(mcpOrigin, () => provider.verifyAccessToken(tokens.access_token));
+    assert.strictEqual(sessionAuth.expiresAt, futureSec);
+
+    const keyAuth = await provider.verifyAccessToken('dkg_editor_key_123');
+    assert.ok(typeof keyAuth.expiresAt === 'number' && keyAuth.expiresAt > Math.floor(Date.now() / 1000));
+  } finally {
+    stop();
+    const closed = Promise.withResolvers<void>();
+    mcpServer.close(() => closed.resolve());
+    await closed.promise;
+    await api.close();
+  }
+
+  const pastApi = await createMockApi({ sessionExpiresAt: new Date(Date.now() - 60_000).toISOString() });
+  try {
+    const expiredProvider = new DoorkingOAuthProvider({
+      apiBaseUrl: `http://127.0.0.1:${pastApi.port}`,
+      issuerUrl: new URL('http://127.0.0.1:1'),
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    });
+    pastApi.state.grantedByToken.set(pastApi.state.validToken, {
+      clientName: 'Expired',
+      scopes: ['doorking:read'],
+      relays: {},
+      allowActivity: false,
+      origin: 'http://127.0.0.1:1',
+    });
+    await assert.rejects(
+      () => expiredProvider.runWithRequestOrigin('http://127.0.0.1:1', () => expiredProvider.verifyAccessToken(pastApi.state.validToken)),
+      /invalid or expired/i,
+    );
+  } finally {
+    await pastApi.close();
+  }
+
+  const missingExpiryApi = await createMockApi({ sessionExpiresAt: null });
+  try {
+    const missingExpiryProvider = new DoorkingOAuthProvider({
+      apiBaseUrl: `http://127.0.0.1:${missingExpiryApi.port}`,
+      issuerUrl: new URL('http://127.0.0.1:1'),
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    });
+    missingExpiryApi.state.grantedByToken.set(missingExpiryApi.state.validToken, {
+      clientName: 'MissingExpiry',
+      scopes: ['doorking:read'],
+      relays: {},
+      allowActivity: false,
+      origin: 'http://127.0.0.1:1',
+    });
+    await assert.rejects(
+      () => missingExpiryProvider.runWithRequestOrigin('http://127.0.0.1:1', () => missingExpiryProvider.verifyAccessToken(missingExpiryApi.state.validToken)),
+      /invalid or expired/i,
+    );
+  } finally {
+    await missingExpiryApi.close();
+  }
+
+  const legacyHostApi = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      hosts: [],
+      gateDomains: { 'legacy.example.com': { phone: '5550100', slug: 'legacy' } },
+    }));
+  });
+  const legacyListen = Promise.withResolvers<void>();
+  legacyHostApi.listen(0, '127.0.0.1', () => legacyListen.resolve());
+  await legacyListen.promise;
+  const legacyPort = (legacyHostApi.address() as AddressInfo).port;
+  const registry = new HostRegistry({
+    apiBaseUrl: `http://127.0.0.1:${legacyPort}`,
+    issuerUrl: new URL('http://127.0.0.1:1'),
+    staticAllowedHosts: ['127.0.0.1'],
+    disablePoll: true,
+  });
+  try {
+    assert.strictEqual(await registry.refresh(), true);
+    assert.strictEqual(registry.isGateDomain('legacy.example.com'), false);
+    assert.strictEqual(registry.isHostnameAllowed('legacy.example.com'), false);
+  } finally {
+    registry.stop();
+    const legacyClose = Promise.withResolvers<void>();
+    legacyHostApi.close(() => legacyClose.resolve());
+    await legacyClose.promise;
   }
 });
 

@@ -236,16 +236,6 @@ export class HostRegistry {
             nextGateDomains.set(parsed.hostname, { phone: rec.phone, slug });
             nextDynamicHosts.add(parsed.hostname);
           }
-        } else if (data.gateDomains && typeof data.gateDomains === 'object') {
-          for (const [rawDomain, entry] of Object.entries(data.gateDomains as Record<string, unknown>)) {
-            const parsed = normalizeHostHeader(rawDomain);
-            if (!parsed || !entry || typeof entry !== 'object') continue;
-            const rec = entry as { phone?: unknown; slug?: unknown };
-            if (typeof rec.phone !== 'string' || !rec.phone) continue;
-            const slug = typeof rec.slug === 'string' && rec.slug ? rec.slug : null;
-            nextGateDomains.set(parsed.hostname, { phone: rec.phone, slug });
-            nextDynamicHosts.add(parsed.hostname);
-          }
         }
 
         if (this.stopped) return false;

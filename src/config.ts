@@ -9,9 +9,9 @@ import type { McpPolicy } from './tools/common.ts';
 
 const pkgJson = JSON.parse(
   fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-) as { version?: string };
+) as { version: string };
 
-export const PACKAGE_VERSION: string = pkgJson.version || '1.0.12';
+export const PACKAGE_VERSION: string = pkgJson.version;
 
 export function boolEnv(name: string, fallback = false): boolean {
   const raw = (process.env[name] || '').trim().toLowerCase();
@@ -46,7 +46,7 @@ export interface StdioConfig {
 
 export function loadStdioConfig(): Readonly<StdioConfig> {
   const baseUrl = process.env.DOORKING_API_URL || 'http://127.0.0.1:8080';
-  const token = process.env.DOORKING_API_KEY || process.env.DOORKING_BEARER_TOKEN || '';
+  const token = process.env.DOORKING_API_KEY || '';
   const defaultGate = process.env.DOORKING_DEFAULT_GATE || '';
   const policy: Readonly<McpPolicy> = Object.freeze({
     allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),

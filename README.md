@@ -136,6 +136,14 @@ docker pull ghcr.io/rouing/doorking-mcp:latest
 
 ### From Source
 
+Before running `npm install`, add a GitHub personal access token (classic) with `read:packages` to `~/.npmrc` so npm can download the dev dependency `@rouing/doorking-protocol`:
+
+```ini
+//npm.pkg.github.com/:_authToken=<TOKEN>
+```
+
+Run `chmod 600 ~/.npmrc`. The repo-local `.npmrc` already sets `@rouing:registry=https://npm.pkg.github.com` and contains no token.
+
 ```bash
 git clone https://github.com/rouing/doorking-mcp.git
 cd doorking-mcp
@@ -193,7 +201,7 @@ docker run -d --name doorking-mcp \
   ghcr.io/rouing/doorking-mcp:latest
 ```
 
-Or build the image locally from source:
+Or build the image locally from source. The MCP Dockerfile runs `npm ci --omit=dev`, so it skips `@rouing/doorking-protocol` and doesn't need a BuildKit secret mount:
 
 ```bash
 docker build -t doorking-mcp .
@@ -206,7 +214,7 @@ Verified against [`src/config.ts`](src/config.ts):
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DOORKING_API_URL` | `http://127.0.0.1:8080` | Base URL of `doorking-api` |
-| `DOORKING_API_KEY` | *(empty)* | Scoped gate API key (`dkg_...`) for `stdio` mode (fallback alias: `DOORKING_BEARER_TOKEN`) |
+| `DOORKING_API_KEY` | *(empty)* | Scoped gate API key (`dkg_...`) for `stdio` mode |
 | `DOORKING_DEFAULT_GATE` | *(empty)* | Default gate phone digits when callers omit `phone` |
 | `DOORKING_ALLOW_WRITES` | `false` | Enable working-copy write & pull tools (`doorking:stage`) |
 | `DOORKING_ALLOW_PHYSICAL` | `false` | Enable physical gate hardware tools (`send_to_gate`, `pulse_gate_relay`) |

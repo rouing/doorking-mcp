@@ -15,7 +15,6 @@ export interface PortalGateRelays {
   liveRelaysReason?: LiveRelaysReason;
   connType?: ConnType;
   systemFamily?: SystemFamily;
-  maxRelays?: number;
   openableRelays?: number[];
 }
 
@@ -149,20 +148,17 @@ export function renderConsentPage(params: ConsentPageParams): string {
   const relaySection = portalRelays.length
     ? `<div class="box"><div class="box-title">Gate entrances this AI client can open</div>${portalRelays.map((g) => {
         const is1812 = g.systemFamily === 'series1812';
-        const maxRelays = typeof g.maxRelays === 'number' && g.maxRelays > 0
-          ? Math.floor(g.maxRelays)
-          : (is1812 ? 8 : 19);
         const badge = is1812 ? ' <span class="badge">1812</span>' : '';
-        const countLabel = is1812 ? ` <span class="hint" style="display:inline;margin:0">(${maxRelays} relays)</span>` : '';
+        const countLabel = is1812 && Array.isArray(g.openableRelays) ? ` <span class="hint" style="display:inline;margin:0">(${g.openableRelays.length} relays)</span>` : '';
         const showHeader = portalRelays.length > 1 || is1812;
-        const visibleRelays = Array.isArray(g.openableRelays)
-          ? g.relays.filter((r) => g.openableRelays!.includes(r.relay))
-          : g.relays.filter((r) => r.relay >= 0 && r.relay < maxRelays);
+        const unavailableText = g.systemFamily
+          ? liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason)
+          : 'Live relay control is unavailable';
         return `
           ${showHeader ? `<div class="gate-lbl">${escapeHtml(g.siteName || g.phone)}${badge}${countLabel}</div>` : ''}
           ${g.liveRelays === false
-            ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason))}</p>`
-            : visibleRelays.map((r) => `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`).join('')}
+            ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(unavailableText)}</p>`
+            : g.relays.map((r) => `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`).join('')}
         `;
       }).join('')}
         <label class="check compact" style="margin-top:8px;padding-top:8px;border-top:1px solid #334155"><input type="checkbox" name="allow_activity" value="1"><span>Allow viewing my recent gate activity</span></label>

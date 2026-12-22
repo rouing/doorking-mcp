@@ -20,7 +20,7 @@ import {
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
-import { resolveSystemFamily, type GateInfo, type LiveRelaysReason, type SystemFamily } from './client.ts';
+import type { GateInfo, KeyInfoReply, LiveRelaysReason, SessionInfoReply, SystemFamily } from './client.ts';
 import { renderConsentErrorPage, renderConsentPage, type PortalGateRelays, type SocialProviderInfo } from './consent-html.ts';
 import { logError } from './logger.ts';
 
@@ -48,6 +48,7 @@ interface IssuedCode {
   origin: string;
   host: string;
   expiresAt: number;
+  tokenExpiresAt?: number;
 }
 
 export interface McpGrantData {
@@ -70,7 +71,6 @@ interface BrowserSessionInfo {
   eligibleResidentPhones?: string[];
   /** Gates whose connection type/family/board revision has no live relays; relay grants for them are dropped. */
   noLiveRelayPhones?: string[];
-  maxRelaysByPhone?: Record<string, number>;
   openableRelaysByPhone?: Record<string, number[]>;
   siteName?: string;
   unreachable?: boolean;
@@ -79,9 +79,14 @@ interface BrowserSessionInfo {
 const MAX_CLIENTS = 200;
 const MAX_PENDING = 500;
 const MAX_CODES = 500;
-const DEFAULT_MAX_RELAYS = 19;
-const SERIES1812_MAX_RELAYS = 8;
 const CONSENT_TTL_MS = 10 * 60_000;
+
+function parseExpiresAtSeconds(expiresAt: string | null | undefined): number | undefined {
+  if (typeof expiresAt !== 'string' || !expiresAt) return undefined;
+  const ms = Date.parse(expiresAt);
+  if (!Number.isFinite(ms)) return undefined;
+  return Math.floor(ms / 1000);
+}
 const CODE_TTL_MS = 5 * 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
 const CONSENT_COOKIE_NAME = 'dk_mcp_consent';
@@ -170,8 +175,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
         if (item && typeof item === 'object' && typeof (item as { client_id?: unknown }).client_id === 'string') {
           const { authorized, ...client } = item as PersistedClient;
           this.clients.set(client.client_id, client);
-          // Pre-existing entries without the flag stay protected from unauthenticated registration floods.
-          if (authorized !== false) {
+          if (authorized === true) {
             this.authorizedIds.add(client.client_id);
           }
         }
@@ -367,7 +371,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     return constantTimeEquals(cookieVal, expectedBinding);
   }
 
-  async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+  authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
     this.sweep();
     evictOldestIfFull(this.pending, MAX_PENDING);
     const consentId = crypto.randomBytes(16).toString('hex');
@@ -392,6 +396,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     applyConsentSecurityHeaders(res);
     res.setHeader('Set-Cookie', this.consentCookieHeader(binding, Math.floor(CONSENT_TTL_MS / 1000), origin));
     res.redirect(302, `/oauth/consent/${consentId}`);
+    return Promise.resolve();
   }
 
   private async fetchBrowserSession(cookieHeader: string | undefined, gateDomainHost?: string): Promise<BrowserSessionInfo> {
@@ -407,16 +412,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         headers,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-      const data = await res.json().catch(() => ({})) as {
-        loggedIn?: boolean;
-        user?: string;
-        isResidentOnly?: boolean;
-        authClass?: string;
-        hasHiddenStaffGates?: boolean;
-        sso?: Array<{ id: string; name: string }>;
-        social?: SocialProviderInfo[];
-        branding?: { siteName?: string } | null;
-      };
+      const data = await res.json().catch(() => ({})) as SessionInfoReply;
       const loggedIn = Boolean(res.ok && data.loggedIn && data.user);
       const authClass: 'full' | 'social_resident' =
         loggedIn && data.authClass === 'social_resident' ? 'social_resident' : 'full';
@@ -424,7 +420,6 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       let portalRelays: PortalGateRelays[] = [];
       let eligibleResidentPhones: string[] | undefined;
       let noLiveRelayPhones: string[] = [];
-      const maxRelaysByPhone: Record<string, number> = {};
       const openableRelaysByPhone: Record<string, number[]> = {};
       if (loggedIn) {
         const [meRes, gatesRes] = await Promise.all([
@@ -453,43 +448,26 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           if (!g || typeof g.phoneNumber !== 'string') continue;
           const phoneKey = g.phoneNumber.replace(/\D/g, '');
           if (!phoneKey) continue;
-          if (g.capabilities?.liveRelays === false) unsupported.add(phoneKey);
-          if (g.capabilities?.liveRelaysReason) liveRelaysReasonByPhone[phoneKey] = g.capabilities.liveRelaysReason;
-          const family = resolveSystemFamily(g.systemFamily, g.capabilities?.systemFamily);
-          familyByPhone[phoneKey] = family;
-          if (g.connType) connTypeByPhone[phoneKey] = g.connType;
-          const rawMax = g.capabilities?.maxRelays;
-          maxRelaysByPhone[phoneKey] = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0
-            ? Math.floor(rawMax)
-            : (family === 'series1812' ? SERIES1812_MAX_RELAYS : DEFAULT_MAX_RELAYS);
-          if (Array.isArray(g.openableRelays)) {
-            openableRelaysByPhone[phoneKey] = [...g.openableRelays];
-          }
+          if (!g.capabilities.liveRelays) unsupported.add(phoneKey);
+          if (g.capabilities.liveRelaysReason) liveRelaysReasonByPhone[phoneKey] = g.capabilities.liveRelaysReason;
+          familyByPhone[phoneKey] = g.systemFamily;
+          connTypeByPhone[phoneKey] = g.connType;
+          openableRelaysByPhone[phoneKey] = [...g.openableRelays];
         }
         noLiveRelayPhones = [...unsupported];
         portalRelays = portalRelays.map((g) => {
           const phoneKey = String(g.phone || '').replace(/\D/g, '');
-          const family = familyByPhone[phoneKey] ?? resolveSystemFamily(g.systemFamily);
+          const family = familyByPhone[phoneKey] ?? g.systemFamily;
           const connType = connTypeByPhone[phoneKey] ?? g.connType;
           const liveRelaysReason = liveRelaysReasonByPhone[phoneKey] ?? g.liveRelaysReason;
-          const maxRelays = maxRelaysByPhone[phoneKey]
-            ?? (typeof g.maxRelays === 'number' && Number.isFinite(g.maxRelays) && g.maxRelays > 0
-              ? Math.floor(g.maxRelays)
-              : (family === 'series1812' ? SERIES1812_MAX_RELAYS : DEFAULT_MAX_RELAYS));
-          if (phoneKey && !(phoneKey in maxRelaysByPhone)) maxRelaysByPhone[phoneKey] = maxRelays;
-          const openableRelays = openableRelaysByPhone[phoneKey]
-            ?? (Array.isArray(g.openableRelays) ? [...g.openableRelays] : undefined);
-          if (phoneKey && openableRelays && !(phoneKey in openableRelaysByPhone)) {
-            openableRelaysByPhone[phoneKey] = openableRelays;
-          }
-          const relays = Array.isArray(g.relays)
-            ? g.relays.filter((r) => (openableRelays ? openableRelays.includes(r.relay) : r.relay >= 0 && r.relay < maxRelays))
+          const openableRelays = openableRelaysByPhone[phoneKey] ?? g.openableRelays;
+          const relays = Array.isArray(g.relays) && Array.isArray(openableRelays)
+            ? g.relays.filter((r) => openableRelays.includes(r.relay))
             : [];
           return {
             ...g,
             relays,
-            systemFamily: family,
-            maxRelays,
+            ...(family ? { systemFamily: family } : {}),
             ...(openableRelays ? { openableRelays } : {}),
             ...(connType ? { connType } : {}),
             ...(liveRelaysReason ? { liveRelaysReason } : {}),
@@ -501,7 +479,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
             const allowed = new Set(
               gateList
                 .filter((g) => g && g.role === 'resident' && typeof g.phoneNumber === 'string' && g.phoneNumber.trim())
-                .map((g) => g.phoneNumber!.replace(/\D/g, '')),
+                .map((g) => g.phoneNumber.replace(/\D/g, '')),
             );
             eligibleResidentPhones = [...allowed];
             portalRelays = portalRelays.filter((g) => allowed.has(String(g.phone || '').replace(/\D/g, '')));
@@ -537,7 +515,6 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         portalRelays,
         eligibleResidentPhones,
         noLiveRelayPhones,
-        maxRelaysByPhone,
         openableRelaysByPhone,
         siteName,
       };
@@ -608,7 +585,6 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
   private parseGrantedRelays(
     raw: unknown,
-    maxRelaysByPhone?: Record<string, number>,
     openableRelaysByPhone?: Record<string, number[]>,
   ): Record<string, number[]> {
     const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
@@ -619,12 +595,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       const phone = m[1];
       const relay = Number(m[2]);
       const openable = openableRelaysByPhone?.[phone];
-      if (Array.isArray(openable)) {
-        if (!openable.includes(relay)) continue;
-      } else {
-        const maxRelays = maxRelaysByPhone?.[phone] ?? DEFAULT_MAX_RELAYS;
-        if (relay < 0 || relay >= maxRelays) continue;
-      }
+      if (!Array.isArray(openable) || !openable.includes(relay)) continue;
       out[phone] = [...new Set([...(out[phone] || []), relay])].sort((a, b) => a - b);
     }
     return out;
@@ -723,7 +694,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
     const isSocialResident = browserSession.authClass === 'social_resident';
     const allowActivity = body.allow_activity === '1';
-    const rawGrantedRelays = this.parseGrantedRelays(body.relay, browserSession.maxRelaysByPhone, browserSession.openableRelaysByPhone);
+    const rawGrantedRelays = this.parseGrantedRelays(body.relay, browserSession.openableRelaysByPhone);
     for (const phone of browserSession.noLiveRelayPhones ?? []) delete rawGrantedRelays[phone];
     let grantedRelays = rawGrantedRelays;
     let requestedScopes: string[];
@@ -796,7 +767,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     }
 
     const data = await mintRes.json().catch(() => ({})) as {
-      error?: string; stepUp?: boolean; token?: string; user?: string; mcpGrant?: McpGrantData;
+      error?: string; stepUp?: boolean; token?: string; user?: string; mcpGrant?: McpGrantData; expiresAt?: string | null;
     };
     if (mintRes.status === 403 && data.stepUp) {
       const session = await this.fetchBrowserSession(undefined, gateDomainHost);
@@ -847,6 +818,8 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    const tokenExpiresAt = parseExpiresAtSeconds(data.expiresAt);
+
     this.pending.delete(consentId);
     evictOldestIfFull(this.codes, MAX_CODES, (evicted) => this.revokeDksTokenBestEffort(evicted.dksToken));
     const code = crypto.randomBytes(24).toString('base64url');
@@ -860,6 +833,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       origin: consent.origin,
       host: consent.host,
       expiresAt: Date.now() + CODE_TTL_MS,
+      ...(tokenExpiresAt !== undefined ? { tokenExpiresAt } : {}),
     });
     this.clientsStore.markAuthorized(consent.clientId);
 
@@ -870,16 +844,16 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     res.redirect(302, redirect.toString());
   }
 
-  async challengeForAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string): Promise<string> {
+  challengeForAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string): Promise<string> {
     this.sweep();
     const entry = this.codes.get(authorizationCode);
     if (!entry || entry.clientId !== client.client_id) {
-      throw new InvalidGrantError('Invalid or expired authorization code');
+      return Promise.reject(new InvalidGrantError('Invalid or expired authorization code'));
     }
-    return entry.codeChallenge;
+    return Promise.resolve(entry.codeChallenge);
   }
 
-  async exchangeAuthorizationCode(
+  exchangeAuthorizationCode(
     client: OAuthClientInformationFull,
     authorizationCode: string,
     _codeVerifier?: string,
@@ -888,13 +862,13 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     this.sweep();
     const entry = this.codes.get(authorizationCode);
     if (!entry || entry.clientId !== client.client_id) {
-      throw new InvalidGrantError('Invalid or expired authorization code');
+      return Promise.reject(new InvalidGrantError('Invalid or expired authorization code'));
     }
     this.codes.delete(authorizationCode);
     const currentTokenOrigin = this.requestOriginContext.getStore() ?? this.issuerUrl.origin;
     if (currentTokenOrigin !== entry.origin) {
       this.revokeDksTokenBestEffort(entry.dksToken);
-      throw new InvalidGrantError('Authorization code was issued for a different host');
+      return Promise.reject(new InvalidGrantError('Authorization code was issued for a different host'));
     }
     const singleRegisteredMatches =
       redirectUri === undefined
@@ -903,19 +877,22 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       && client.redirect_uris[0] === entry.redirectUri;
     if (!singleRegisteredMatches && redirectUri !== entry.redirectUri) {
       this.revokeDksTokenBestEffort(entry.dksToken);
-      throw new InvalidGrantError('redirect_uri does not match authorization request');
+      return Promise.reject(new InvalidGrantError('redirect_uri does not match authorization request'));
     }
     this.clientsStore.markAuthorized(client.client_id);
-    return {
+    const expiresIn = entry.tokenExpiresAt !== undefined
+      ? Math.max(0, entry.tokenExpiresAt - Math.floor(Date.now() / 1000))
+      : undefined;
+    return Promise.resolve({
       access_token: entry.dksToken,
       token_type: 'bearer',
-      expires_in: 3600,
+      ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
       scope: entry.scopes.join(' '),
-    };
+    });
   }
 
-  async exchangeRefreshToken(): Promise<OAuthTokens> {
-    throw new UnsupportedGrantTypeError('Refresh tokens are not enabled; re-authorize to obtain a new session token.');
+  exchangeRefreshToken(): Promise<OAuthTokens> {
+    return Promise.reject(new UnsupportedGrantTypeError('Refresh tokens are not enabled; re-authorize to obtain a new session token.'));
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -929,14 +906,12 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (res.status >= 500) {
         throw new ServerError('Upstream DoorKing API unavailable');
       }
-      const data = await res.json().catch(() => ({})) as {
-        loggedIn?: boolean;
-        user?: string;
-        isResidentOnly?: boolean;
-        authClass?: string;
-        mcpGrant?: McpGrantData | null;
-      };
+      const data = await res.json().catch(() => ({})) as SessionInfoReply;
       if (!res.ok || !data.loggedIn || !data.user) {
+        throw new InvalidTokenError('Session token is invalid or expired');
+      }
+      const expiresAt = parseExpiresAtSeconds(data.expiresAt);
+      if (expiresAt === undefined || expiresAt <= Math.floor(Date.now() / 1000)) {
         throw new InvalidTokenError('Session token is invalid or expired');
       }
       // Fail closed: OAuth session tokens MUST carry a persisted mcpGrant from /api/session/mint-bearer.
@@ -958,7 +933,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         token,
         clientId: data.mcpGrant.clientName ? `mcp:${data.mcpGrant.clientName}` : `user:${data.user}`,
         scopes,
-        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        expiresAt,
         extra: {
           user: data.user,
           isResidentOnly: Boolean(data.isResidentOnly) || isSocialResident,
@@ -976,10 +951,13 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (res.status >= 500) {
         throw new ServerError('Upstream DoorKing API unavailable');
       }
-      const data = await res.json().catch(() => ({})) as {
-        id?: string; name?: string; phone?: string; role?: string; scopes?: string[] | null;
-      };
+      const data = await res.json().catch(() => ({})) as KeyInfoReply;
       if (!res.ok || !data.phone || !data.role) {
+        throw new InvalidTokenError('API key is invalid or expired');
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      const parsedExpiresAt = parseExpiresAtSeconds(data.expiresAt);
+      if (parsedExpiresAt !== undefined && parsedExpiresAt <= nowSec) {
         throw new InvalidTokenError('API key is invalid or expired');
       }
       const hasWriteScope = !data.scopes || data.scopes.some((s) => s === 'directory:write' || s === 'settings:write' || s === 'gate:pull');
@@ -991,11 +969,12 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (data.role === 'admin' && this.allowPhysical && hasPhysicalScope) {
         scopes.push('doorking:physical');
       }
+      // MCP SDK requireBearerAuth rejects tokens without a numeric expiresAt; non-expiring API keys (expiresAt: null) get a short re-check horizon.
       return {
         token,
         clientId: `apikey:${data.id || data.phone}`,
         scopes,
-        expiresAt: Math.floor(Date.now() / 1000) + 1800,
+        expiresAt: parsedExpiresAt ?? nowSec + 1800,
         extra: { role: data.role, gatePhone: data.phone, keyName: data.name || '' },
       };
     }

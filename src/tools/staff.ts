@@ -10,8 +10,6 @@ import {
   DoorkingApiError,
   WRITES_1812_DISABLED,
   hashSendPreview,
-  type BridgeGateReply,
-  type DataReply,
   type HistoryEvent,
   type Job,
   type Relay,
@@ -21,7 +19,15 @@ import {
   type SendPreview,
   type SettingsReply,
 } from '../client.ts';
-import { formatSensitiveResident, maskEntryCode, maskHistoryEvent, maskPhone, maskResident, type HistoryFieldDiff } from '../masking.ts';
+import {
+  formatSensitiveResident,
+  maskEntryCode,
+  maskHistoryEvent,
+  maskPhone,
+  maskPortalRequestPayload,
+  maskResident,
+  type HistoryFieldDiff,
+} from '../masking.ts';
 import {
   DEFAULT_LIMIT,
   MAX_LIMIT,
@@ -151,90 +157,66 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
 
   server.registerTool('query_transactions', {
     title: 'Query gate transactions',
-    description: 'Queries gate access transactions with filters (search, eventType, access, directoryCode, date range) and strict pagination.',
+    description: 'Queries gate access transactions using server-side filters (eventType, cardNumber, directoryCode, from, to, query) and cursor pagination.',
     inputSchema: {
       phone: phoneField,
-      search: z.string().optional().describe('Substring match against name, directory code, number, or event type.'),
-      eventType: z.string().optional().describe('Exact or partial eventType filter (e.g. "Cards", "Entry Code", "Directory").'),
-      access: z.string().optional().describe('Access result filter (e.g. "Admit", "Deny").'),
+      eventType: z.string().optional().describe('Exact eventType filter (e.g. "Cards", "Entry Code", "Directory").'),
+      cardNumber: z.string().optional().describe('Filter transactions for a specific card number.'),
       directoryCode: z.string().optional().describe('Filter transactions for a specific directory code.'),
-      dateFrom: z.string().optional().describe('Inclusive start date YYYY-MM-DD.'),
-      dateTo: z.string().optional().describe('Inclusive end date YYYY-MM-DD.'),
-      before: z.number().int().optional().describe('Cursor timestamp (`next` from previous response) for older server pages.'),
-      offset: z.number().int().min(0).optional().describe('In-batch pagination offset for slicing matched rows within a fetched page (default 0).'),
+      from: z.string().optional().describe('Inclusive start ISO timestamp or epoch milliseconds.'),
+      to: z.string().optional().describe('Inclusive end ISO timestamp or epoch milliseconds.'),
+      query: z.string().optional().describe('Substring match against visible event fields (name, directory code, event type, or non-secret number).'),
+      before: z.number().int().positive().optional().describe('Cursor (`nextCursor` from previous response) for older server pages.'),
       limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe(`Max rows returned (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}).`),
     },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-  }, ({ phone, search, eventType, access, directoryCode, dateFrom, dateTo, before, offset, limit }) => runTool(async () => {
+  }, ({ phone, eventType, cardNumber, directoryCode, from, to, query, before, limit }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const hasFilter = Boolean(search || eventType || access || directoryCode || dateFrom || dateTo);
-    const start = offset ?? 0;
     const cap = Math.min(limit ?? DEFAULT_LIMIT, MAX_LIMIT);
-    const params = new URLSearchParams();
-    params.set('limit', String(hasFilter || start > 0 ? 2000 : cap));
-    if (before) params.set('before', String(before));
-    const data = await client.request<DataReply>('GET', client.gatePath(p, `/data?${params.toString()}`));
+    const trimmedQuery = query?.trim();
+    const data = await client.getData(p, {
+      limit: cap,
+      before,
+      eventType: eventType?.trim(),
+      cardNumber: cardNumber?.trim(),
+      directoryCode: directoryCode?.trim(),
+      from: from?.trim(),
+      to: to?.trim(),
+      query: trimmedQuery,
+    });
     const tx = data.transactions;
     if (!tx) {
       return {
         phone: p,
         updated: null,
-        totalMatches: 0,
-        offset: start,
         limit: cap,
         hasMore: false,
-        nextOffset: null,
         nextCursor: null,
         rows: [],
       };
     }
-    const q = (search || '').trim().toLowerCase();
-    const ev = (eventType || '').trim().toLowerCase();
-    const acc = (access || '').trim().toLowerCase();
-    const dc = (directoryCode || '').trim().replace(/^0+/, '');
-    const filtered = (tx.rows || []).filter((r) => {
-      if (ev && !(r.eventType || '').toLowerCase().includes(ev)) return false;
-      if (acc && !(r.access || '').toLowerCase().includes(acc)) return false;
-      if (dc && (r.directoryCode || '').replace(/^0+/, '') !== dc) return false;
-      if (dateFrom && (r.date || '') < dateFrom) return false;
-      if (dateTo && (r.date || '') > dateTo) return false;
-      if (q) {
-        const visibleNumber = r.lookup === 'entryCode' ? maskEntryCode(String(r.number ?? '')) : String(r.number ?? '');
-        if (!(
-          (r.name || '').toLowerCase().includes(q)
-          || (r.directoryCode || '').toLowerCase().includes(q)
-          || visibleNumber.toLowerCase().includes(q)
-          || (r.eventType || '').toLowerCase().includes(q)
-        )) return false;
-      }
-      return true;
-    });
-    const pageRows = filtered.slice(start, start + cap);
-    const hasMoreInBatch = start + cap < filtered.length;
+    const rows = (tx.rows || []).map((r) => ({
+      ts: r.ts,
+      date: r.date,
+      time: r.time,
+      minute: r.minute,
+      eventType: r.eventType,
+      access: r.access,
+      name: r.name,
+      directoryCode: r.directoryCode,
+      relay: r.relay,
+      number: r.lookup === 'entryCode' ? maskEntryCode(String(r.number ?? '')) : r.number,
+      hasCameraEligibility: r.camera,
+      ...(r.emailSent !== undefined ? { emailSent: r.emailSent } : {}),
+    }));
     const nextCursor = tx.next ?? null;
     return {
       phone: p,
       updated: tx.updated,
-      totalMatches: filtered.length,
-      offset: start,
       limit: cap,
-      hasMore: hasMoreInBatch || nextCursor !== null,
-      nextOffset: hasMoreInBatch ? start + cap : null,
+      hasMore: nextCursor !== null,
       nextCursor,
-      rows: pageRows.map((r) => ({
-        ts: r.ts,
-        date: r.date,
-        time: r.time,
-        minute: r.minute,
-        eventType: r.eventType,
-        access: r.access,
-        name: r.name,
-        directoryCode: r.directoryCode,
-        relay: r.relay,
-        number: r.lookup === 'entryCode' ? maskEntryCode(String(r.number ?? '')) : r.number,
-        hasCameraEligibility: r.camera,
-        ...(r.emailSent !== undefined ? { emailSent: r.emailSent } : {}),
-      })),
+      rows,
     };
   }));
 
@@ -267,7 +249,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       unknownCardsCount: audit.unknownCards.length,
       unknownCards: audit.unknownCards.slice(0, cap),
       entryCodesCount: audit.entryCodes.length,
-      entryCodes: audit.entryCodes.slice(0, cap).map((c) => ({ ...c, entryCode: maskEntryCode(typeof c.entryCode === 'string' && c.entryCode ? c.entryCode : '0000') })),
+      entryCodes: audit.entryCodes.slice(0, cap).map((c) => ({ ...c, entryCode: maskEntryCode(c.entryCode as string | undefined) })),
     };
   }));
 
@@ -357,8 +339,8 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
         key: f.key,
         group: f.group,
         name: f.name,
-        value: f.secret ? '••••' : f.value,
-        gate: f.secret ? '••••' : f.gate,
+        value: f.secret ? maskEntryCode(f.value) : f.value,
+        gate: f.secret ? maskEntryCode(f.gate) : f.gate,
         modified: f.value !== f.gate,
         editable: f.editable,
         ...(f.kind !== undefined ? { kind: f.kind } : {}),
@@ -420,7 +402,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
     annotations: { readOnlyHint: true, openWorldHint: true },
   }, ({ phone }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const gate = await client.getGate(p).catch(() => null);
+    const gate = await client.getGate(p);
     assertLiveRelays(gate);
     const [data, prefs] = await Promise.all([
       client.request<{ checkedAt?: string; relays: Relay[]; timers?: unknown[] }>('GET', client.gatePath(p, '/relays')).catch(rethrowLiveRelayError),
@@ -442,13 +424,13 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, ({ phone }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const data = await client.request<BridgeGateReply>('GET', client.gatePath(p, '/bridge')).catch((err: unknown) => {
+    const data = await client.getBridgeStatus(p).catch((err: unknown) => {
       if (err instanceof DoorkingApiError && err.status === 403) {
         throw new Error('Not available to this AI client');
       }
       throw err;
     });
-    const b = data.bridge;
+    const b = data.bridges.find((bridge) => bridge.active) ?? null;
     if (!b) {
       return {
         phone: p,
@@ -497,20 +479,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
       const sliced = rows.slice(0, MAX_LIMIT);
       const requests = includeSensitive ? sliced : sliced.map((r) => {
         if (!r.payload || typeof r.payload !== 'object' || Array.isArray(r.payload)) return r;
-        const payload: Record<string, unknown> = { ...r.payload };
-        const hasPhone = typeof payload.phone === 'string' || typeof payload.phone === 'number';
-        const hasAreaCode = typeof payload.areaCode === 'string' || typeof payload.areaCode === 'number';
-        if (hasPhone || hasAreaCode) {
-          payload.phone = maskPhone(
-            hasAreaCode ? String(payload.areaCode) : '',
-            hasPhone ? String(payload.phone) : '',
-          );
-          delete payload.areaCode;
-        }
-        if (typeof payload.entryCode === 'string' || typeof payload.entryCode === 'number') {
-          payload.entryCode = maskEntryCode(String(payload.entryCode));
-        }
-        return { ...r, payload };
+        return { ...r, payload: maskPortalRequestPayload(r.payload) };
       });
       return { phone: p, status: want, count: rows.length, requests };
     }));
@@ -542,7 +511,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   }, ({ phone, mode, directoryCode, phoneNumber, type, note, ...fields }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const gate = await client.getGate(p).catch(() => null);
+    const gate = await client.getGate(p);
     const code = directoryCode;
     const payload: Record<string, unknown> = { ...fields };
     if (phoneNumber !== undefined) payload.phone = phoneNumber;
@@ -570,7 +539,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       'GET',
       client.gatePath(p, `/residents/${encodeURIComponent(code)}`),
     ).catch(() => null);
-    const writesEnabled = gate?.capabilities.writesEnabled ?? true;
+    const writesEnabled = gate.capabilities.writesEnabled;
     return {
       phone: p,
       staged: true,
@@ -610,11 +579,9 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, ({ phone, changes }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const [gate, res] = await Promise.all([
-      client.getGate(p).catch(() => null),
-      client.request<Record<string, unknown>>('PUT', client.gatePath(p, '/settings'), changes),
-    ]);
-    const writesEnabled = gate?.capabilities.writesEnabled ?? true;
+    const gate = await client.getGate(p);
+    const res = await client.request<Record<string, unknown>>('PUT', client.gatePath(p, '/settings'), changes);
+    const writesEnabled = gate.capabilities.writesEnabled;
     return {
       phone: p,
       staged: true,
@@ -646,7 +613,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, ({ phone, what }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    assertServerInitiated(await client.getGate(p).catch(() => null));
+    assertServerInitiated(await client.getGate(p));
     const res = await client.request<Record<string, unknown>>('POST', client.gatePath(p, '/pull'), { what });
     return { phone: p, started: true, what, response: res };
   }));
@@ -690,9 +657,9 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, ({ phone, expectedDiffHash }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const gate = await client.getGate(p).catch(() => null);
+    const gate = await client.getGate(p);
     assertServerInitiated(gate);
-    if (gate?.capabilities.writesEnabled === false) {
+    if (!gate.capabilities.writesEnabled) {
       throw new Error(WRITES_1812_DISABLED);
     }
     const preview = await client.request<SendPreview>('GET', client.gatePath(p, '/send'));
@@ -709,7 +676,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     description: 'PHYSICAL ACTION: Opens a gate relay with a mandatory short auto-release timer (1-15 min; indefinite hold is disallowed over MCP) or releases it immediately. Requires an audit reason. Not available when `capabilities.liveRelays` is false (except `state="release"` when `liveRelaysReason` is `"boardRevision"`, which is forwarded to the server). Relay index is bounded by the gate capabilities.maxRelays (0-18 on Series-30, 0-7 on DoorKing 1812).',
     inputSchema: {
       phone: phoneField,
-      relay: z.number().int().min(0).max(18).describe('Relay index (0 = main entry gate; bounded by gate maxRelays - 1).'),
+      relay: z.number().int().min(0).describe('Relay index (0 = main entry gate; bounded by gate capabilities.maxRelays - 1).'),
       state: z.enum(['open', 'release']).optional().describe('"open" holds open with auto-release timer; "release" closes immediately (default: "open").'),
       holdMinutes: z.number().int().min(1).max(15).optional().describe('Auto-release timer in minutes when state="open" (1-15, default 1).'),
       reason: z.string().min(3).max(200).describe('Human-readable reason for the relay action.'),
@@ -717,24 +684,17 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, ({ phone, relay, state, holdMinutes, reason }) => runTool(async () => {
     const p = await client.resolveGate(phone);
-    const gate = await client.getGate(p).catch(() => null);
+    const gate = await client.getGate(p);
     const isRelease = state === 'release';
-    if (!(isRelease && gate?.capabilities.liveRelaysReason === 'boardRevision')) {
+    if (!(isRelease && gate.capabilities.liveRelaysReason === 'boardRevision')) {
       assertLiveRelays(gate);
     }
-    if (!isRelease) {
-      const openable = gate?.openableRelays;
-      if (Array.isArray(openable)) {
-        if (!openable.includes(relay)) {
-          const allowed = openable.length ? openable.join(', ') : 'none';
-          throw new Error(`Relay index ${relay} is not openable for this gate (allowed: ${allowed}).`);
-        }
-      } else {
-        const maxRelays = gate?.capabilities.maxRelays ?? 19;
-        if (relay >= maxRelays) {
-          throw new Error(`Relay index ${relay} is out of range for this gate (allowed: 0-${maxRelays - 1}).`);
-        }
-      }
+    if (relay >= gate.capabilities.maxRelays) {
+      throw new Error(`Relay index ${relay} is out of range for this gate (allowed: 0-${gate.capabilities.maxRelays - 1}).`);
+    }
+    if (!isRelease && !gate.openableRelays.includes(relay)) {
+      const allowed = gate.openableRelays.length ? gate.openableRelays.join(', ') : 'none';
+      throw new Error(`Relay index ${relay} is not openable for this gate (allowed: ${allowed}).`);
     }
     const trimmedReason = reason.trim();
     const payload: Record<string, unknown> = { [String(relay)]: !isRelease, reason: trimmedReason };

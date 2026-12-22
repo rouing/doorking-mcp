@@ -7,12 +7,7 @@ import * as z from 'zod';
 import {
   DoorkingApiClient,
   DoorkingApiError,
-  LIVE_RELAYS_UNSUPPORTED,
-  LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED,
-  LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
-  RS232_1812_LIVE_RELAYS_UNSUPPORTED,
-  SERIES4E_LIVE_RELAYS_UNSUPPORTED,
   hashSendPreview,
   liveRelaysUnsupportedMessage,
   type BoardInfo,
@@ -76,70 +71,38 @@ export async function runTool<T>(fn: () => Promise<T>) {
   }
 }
 
-/**
- * Refuses server-initiated sync (`start_gate_pull`, `send_to_gate`) for client-bridged gates (`local_serial`).
- * Missing `serverInitiated` is treated as `true` for backward compatibility with older servers.
- */
-export function assertServerInitiated(gate: GateInfo | null | undefined): void {
-  if (!gate) return;
-  const serverInitiated = gate.capabilities?.serverInitiated ?? (gate.connType !== 'local_serial');
-  if (!serverInitiated) {
+/** Refuses server-initiated sync (`start_gate_pull`, `send_to_gate`) when `capabilities.serverInitiated` is false. */
+export function assertServerInitiated(gate: GateInfo): void {
+  if (!gate.capabilities.serverInitiated) {
     throw new Error(LOCAL_SERIAL_SYNC_UNSUPPORTED);
   }
 }
 
 /** Refuses live relay operations when `capabilities.liveRelays` is false, including boardRevision guidance for staff. */
-export function assertLiveRelays(gate: GateInfo | null | undefined): void {
-  if (gate?.capabilities?.liveRelays === false) {
+export function assertLiveRelays(gate: GateInfo): void {
+  if (!gate.capabilities.liveRelays) {
     throw new Error(liveRelaysUnsupportedMessage(
       gate.connType,
       gate.systemFamily,
       gate.capabilities.liveRelaysReason,
       gate.boardRevision,
+      gate.capabilities.liveRelaysMessage,
     ));
   }
 }
 
-/** Maps the API's 409 "no live relays" refusal to the plain tool error message; rethrows anything else. */
-const LIVE_RELAY_REFUSAL_MESSAGES: Record<string, true> = {
-  [LIVE_RELAYS_UNSUPPORTED]: true,
-  [LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED]: true,
-  [SERIES4E_LIVE_RELAYS_UNSUPPORTED]: true,
-  [RS232_1812_LIVE_RELAYS_UNSUPPORTED]: true,
-  [LOCAL_SERIAL_1812_LIVE_RELAYS_UNSUPPORTED]: true,
-};
-
-const LIVE_RELAY_REFUSAL_PATTERN = /live relay|board revision \S+ or later/i;
-
+/** Maps the API's 409 `LIVE_RELAYS_UNAVAILABLE` refusal to a plain tool error message; rethrows anything else. */
 export function rethrowLiveRelayError(err: unknown): never {
-  if (
-    err instanceof DoorkingApiError
-    && err.status === 409
-    && (
-      err.code === 'LIVE_RELAYS_UNAVAILABLE'
-      || Object.hasOwn(LIVE_RELAY_REFUSAL_MESSAGES, err.message)
-      || LIVE_RELAY_REFUSAL_PATTERN.test(err.message)
-    )
-  ) {
+  if (err instanceof DoorkingApiError && err.status === 409 && err.code === 'LIVE_RELAYS_UNAVAILABLE') {
     throw new Error(err.message);
   }
   throw err;
 }
 
-/** Returns plain-English firmware compatibility notices for DoorKing 1812 board info. */
+/** Returns server-provided firmware compatibility notices from `boardInfo.notices`. */
 export function boardFirmwareHints(boardInfo?: BoardInfo | null): string[] {
-  if (!boardInfo) return [];
-  const hints: string[] = [];
-  if (boardInfo.fwRev <= 5) {
-    hints.push(`Firmware rev ${boardInfo.fwRev} (<= 5): SMTP port is limited to 25.`);
-  }
-  if (boardInfo.fwRev < 12) {
-    hints.push(`Firmware rev ${boardInfo.fwRev} (< 12): Speaker / AllowTT cannot be disabled.`);
-  }
-  if (boardInfo.fwRev > 20) {
-    hints.push(`Firmware rev ${boardInfo.fwRev} (> 20): Newer firmware than the verified range (<= 20); double-check board settings.`);
-  }
-  return hints;
+  if (!boardInfo?.notices?.length) return [];
+  return boardInfo.notices.map((notice) => notice.message);
 }
 
 export interface PendingDiffResult {
@@ -180,7 +143,7 @@ export async function fetchPendingDiff(
     };
   } catch (err) {
     if (err instanceof DoorkingApiError && err.status === 409) {
-      if (err.code === 'NO_PENDING_CHANGES' || (!err.code && err.message === 'The working copy has no changes to send.')) {
+      if (err.code === 'NO_PENDING_CHANGES') {
         return {
           hasPendingChanges: false,
           diffHash: null,

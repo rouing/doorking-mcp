@@ -5,222 +5,38 @@
  * Never touches PostgreSQL, config files, DKS Cloud, or direct gate links — every operation is an authenticated HTTP call.
  */
 import crypto from 'node:crypto';
+import type {
+  ApiKeyScope,
+  BoardInfo,
+  BoardRevision,
+  ConnType,
+  GateCapabilities,
+  GateInfo,
+  GateRole,
+  GateSettingKind,
+  GateSettingOption,
+  Job,
+  LiveRelaysReason,
+  SendChange,
+  SendDiffField,
+  SystemFamily,
+} from '@rouing/doorking-protocol';
+
+export type {
+  BoardInfo,
+  ConnType,
+  GateCapabilities,
+  GateInfo,
+  Job,
+  LiveRelaysReason,
+  SendChange,
+  SendDiffField,
+  SystemFamily,
+};
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
-export type KnownConnType =
-  | 'dks_cellular'
-  | 'dks_data_ip'
-  | 'dks_voip'
-  | 'im_server_modem'
-  | 'network_tcp'
-  | 'rs232'
-  | 'serial_bridge'
-  | 'local_serial';
-
-export type ConnType = KnownConnType | (string & {});
-
-export type SystemFamily = 'series30' | 'series4e' | 'series1812';
-
-export type BoardModel = '1833' | '1834' | '1835' | '1837' | '1838' | '1803PC' | '1815' | '1817' | '1818';
-export type BoardRevision = 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' | 'Q'
-  | 'R' | 'S' | 'T' | 'U' | 'V' | 'W' | 'X' | 'Y' | 'Z';
-export type MemPlus = 'Y' | 'N';
-export type LiveRelaysReason = 'connection' | 'family' | 'boardRevision';
-export type JobErrorCode = 'BOARD_CHANGED_OUT_OF_BAND';
-
-export interface BoardInfo {
-  boardId: number;
-  fwRev: number;
-  compatSuffix: string;
-}
-
-export type GateSettingKind =
-  | 'text'
-  | 'number'
-  | 'bool'
-  | 'enum'
-  | 'timeRange'
-  | 'dayMask'
-  | 'relayMask'
-  | 'date'
-  | 'device';
-
-export interface GateSettingOption {
-  value: string;
-  label: string;
-}
-
-export interface GateCapabilities {
-  systemFamily: SystemFamily;
-  liveRelays: boolean;
-  fullImageSync: boolean;
-  incrementalTransactions: boolean;
-  serverInitiated: boolean;
-  maxRelays: number;
-  builtInRelays: number;
-  maxDirectorySlots: number;
-  imageSizeBytes: number;
-  writesEnabled: boolean;
-  supportsTracker: boolean;
-  supportsElevators: boolean;
-  supportsApb: boolean;
-  supportsAreaCodes: boolean;
-  supportsDirDigits: boolean;
-  supportsHiddenDirectory: boolean;
-  supportsFlashCodes: boolean;
-  supportsCallForward: boolean;
-  supportsDnd: boolean;
-  supportsBoardEmail: boolean;
-  supportsDeviceTypes: boolean;
-  supportsResidentTimeZones: boolean;
-  entryCodeDigits: number;
-  allowedConnTypes: ConnType[];
-  areaCodeModes?: Array<10 | 255>;
-  supportsOutsideLineDigit?: boolean;
-  supportsDownloadStamps?: boolean;
-  supportsMemPlus?: boolean;
-  supportsRelay0?: boolean;
-  supportsCards?: boolean;
-  supportsSecurityLevels?: boolean;
-  serialBauds?: number[];
-  localRelays?: boolean;
-  liveRelaysReason?: LiveRelaysReason;
-}
-
-export const SERIES30_ALLOWED_CONN_TYPES: readonly ConnType[] = [
-  'dks_cellular',
-  'dks_data_ip',
-  'dks_voip',
-  'im_server_modem',
-  'network_tcp',
-  'rs232',
-  'serial_bridge',
-  'local_serial',
-];
-
-export const SERIES4E_ALLOWED_CONN_TYPES: readonly ConnType[] = [
-  'im_server_modem',
-  'rs232',
-  'local_serial',
-];
-
-export const SERIES1812_ALLOWED_CONN_TYPES: readonly ConnType[] = [
-  'dks_cellular',
-  'im_server_modem',
-  'network_tcp',
-  'rs232',
-  'local_serial',
-];
-
-function baseCapabilities() {
-  return {
-    maxRelays: 19,
-    builtInRelays: 3,
-    maxDirectorySlots: 3000,
-    imageSizeBytes: 131072,
-    writesEnabled: true,
-    supportsTracker: true,
-    supportsElevators: true,
-    supportsApb: false,
-    supportsAreaCodes: true,
-    supportsDirDigits: true,
-    supportsHiddenDirectory: true,
-    supportsFlashCodes: false,
-    supportsCallForward: false,
-    supportsDnd: false,
-    supportsBoardEmail: false,
-    supportsDeviceTypes: false,
-    supportsResidentTimeZones: false,
-    entryCodeDigits: 4,
-    supportsOutsideLineDigit: false,
-    supportsDownloadStamps: true,
-    supportsMemPlus: false,
-    supportsRelay0: true,
-    supportsCards: true,
-    supportsSecurityLevels: true,
-    serialBauds: [9600, 19200],
-    localRelays: false,
-  };
-}
-
-function series30CapabilityDefaults(
-  flags: Pick<GateCapabilities, 'liveRelays' | 'fullImageSync' | 'incrementalTransactions' | 'serverInitiated'>,
-): GateCapabilities {
-  return {
-    ...baseCapabilities(),
-    systemFamily: 'series30',
-    ...flags,
-    supportsApb: true,
-    allowedConnTypes: [...SERIES30_ALLOWED_CONN_TYPES],
-    areaCodeModes: [10, 255],
-    supportsOutsideLineDigit: true,
-    localRelays: true,
-  };
-}
-
-function series4eCapabilityDefaults(connType: ConnType): GateCapabilities {
-  return {
-    ...baseCapabilities(),
-    systemFamily: 'series4e',
-    liveRelays: false,
-    liveRelaysReason: 'family',
-    fullImageSync: connType !== 'im_server_modem',
-    incrementalTransactions: connType === 'im_server_modem',
-    serverInitiated: connType !== 'local_serial',
-    allowedConnTypes: [...SERIES4E_ALLOWED_CONN_TYPES],
-    areaCodeModes: [10],
-    supportsMemPlus: true,
-  };
-}
-
-function series1812CapabilityDefaults(connType: ConnType): GateCapabilities {
-  return {
-    ...baseCapabilities(),
-    systemFamily: 'series1812',
-    liveRelays: connType === 'dks_cellular' || connType === 'network_tcp',
-    fullImageSync: true,
-    incrementalTransactions: false,
-    serverInitiated: connType !== 'local_serial',
-    maxRelays: 8,
-    builtInRelays: 2,
-    maxDirectorySlots: 100,
-    imageSizeBytes: 6144,
-    writesEnabled: false,
-    supportsTracker: false,
-    supportsElevators: false,
-    supportsAreaCodes: false,
-    supportsDirDigits: false,
-    supportsHiddenDirectory: false,
-    supportsFlashCodes: true,
-    supportsCallForward: true,
-    supportsDnd: true,
-    supportsBoardEmail: true,
-    supportsDeviceTypes: true,
-    supportsResidentTimeZones: true,
-    entryCodeDigits: 5,
-    allowedConnTypes: [...SERIES1812_ALLOWED_CONN_TYPES],
-    areaCodeModes: [],
-    supportsDownloadStamps: false,
-    supportsCards: false,
-    supportsSecurityLevels: false,
-  };
-}
-
-/** Mirrors `api/src/gate-pull.ts` Series-30 connection metadata; used when an older API omits `capabilities`. */
-export const CONN_TYPE_CAPABILITIES: Record<KnownConnType, GateCapabilities> = {
-  dks_cellular: series30CapabilityDefaults({ liveRelays: true, fullImageSync: false, incrementalTransactions: false, serverInitiated: true }),
-  dks_data_ip: series30CapabilityDefaults({ liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true }),
-  dks_voip: series30CapabilityDefaults({ liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true }),
-  im_server_modem: series30CapabilityDefaults({ liveRelays: false, fullImageSync: false, incrementalTransactions: true, serverInitiated: true }),
-  network_tcp: series30CapabilityDefaults({ liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true }),
-  rs232: series30CapabilityDefaults({ liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true }),
-  serial_bridge: series30CapabilityDefaults({ liveRelays: true, fullImageSync: true, incrementalTransactions: false, serverInitiated: true }),
-  local_serial: series30CapabilityDefaults({ liveRelays: false, fullImageSync: true, incrementalTransactions: false, serverInitiated: false }),
-};
-
-/** Display labels, mirroring `api/src/gate-pull.ts`. */
-export const CONN_TYPE_LABELS: Record<KnownConnType, string> = {
+export const CONN_TYPE_LABELS: Record<ConnType, string> = {
   dks_cellular: 'DKS Cellular',
   dks_data_ip: 'DKS Data over IP',
   dks_voip: 'DKS VoIP Voice + Data',
@@ -273,24 +89,20 @@ export const LOCAL_SERIAL_SYNC_UNSUPPORTED =
 export const WRITES_1812_DISABLED =
   'DoorKing 1812 flash writes are currently disabled (server setting dks.enable1812Writes is off). Pulls and live relays still work, but sending changes is blocked.';
 
-export function resolveSystemFamily(family?: unknown, capsFamily?: unknown): SystemFamily {
-  if (family === 'series1812' || capsFamily === 'series1812') return 'series1812';
-  if (family === 'series4e' || capsFamily === 'series4e') return 'series4e';
-  return 'series30';
-}
-
 export function liveRelaysUnsupportedMessage(
-  connType?: ConnType,
-  systemFamily: SystemFamily = 'series30',
+  connType: ConnType,
+  systemFamily: SystemFamily,
   liveRelaysReason?: LiveRelaysReason,
   boardRevision?: BoardRevision | null,
+  liveRelaysMessage?: string | null,
 ): string {
   if (liveRelaysReason === 'boardRevision') {
     if (boardRevision) {
-      return `Live relay control is unavailable for board revision ${boardRevision}. Update the board revision under Gate connection in System Settings if the hardware was upgraded.`;
+      return liveRelaysMessage || `Live relay control is unavailable for board revision ${boardRevision}. Update the board revision under Gate connection in System Settings if the hardware was upgraded.`;
     }
     return BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT;
   }
+  if (liveRelaysMessage) return liveRelaysMessage;
   if (liveRelaysReason === 'family' || (!liveRelaysReason && systemFamily === 'series4e')) {
     return `Live relay control is not supported on ${SYSTEM_FAMILY_BADGES[systemFamily]} gates.`;
   }
@@ -303,8 +115,8 @@ export function liveRelaysUnsupportedMessage(
 }
 
 export function liveRelaysUnavailableLabel(
-  connType?: ConnType,
-  systemFamily: SystemFamily = 'series30',
+  connType: ConnType | undefined,
+  systemFamily: SystemFamily,
   liveRelaysReason?: LiveRelaysReason,
 ): string {
   if (liveRelaysReason === 'boardRevision') {
@@ -318,75 +130,23 @@ export function liveRelaysUnavailableLabel(
   return 'Not supported on IM Server Modem';
 }
 
-export interface GateInfo {
-  phoneNumber?: string;
-  siteName?: string;
-  addedAt?: string;
-  role?: string;
-  systemFamily?: SystemFamily;
-  boardInfo?: BoardInfo | null;
-  boardModel?: BoardModel | null;
-  boardRevision?: BoardRevision | null;
-  memPlus?: MemPlus | null;
-  connType?: ConnType;
-  capabilities?: Partial<GateCapabilities>;
-  openableRelays?: number[];
-}
-
 export type NormalizedGateInfo = GateInfo & {
-  systemFamily: SystemFamily;
   systemFamilyLabel: string;
-  connType: ConnType;
   connTypeLabel: string;
-  capabilities: GateCapabilities;
 };
 
-/** Computes default capabilities for a connection type and system family when an older API omits fields. */
-export function defaultCapabilitiesFor(connType: ConnType, systemFamily: SystemFamily = 'series30'): GateCapabilities {
-  if (systemFamily === 'series1812') return series1812CapabilityDefaults(connType);
-  if (systemFamily === 'series4e') return series4eCapabilityDefaults(connType);
-  const knownType = Object.hasOwn(CONN_TYPE_CAPABILITIES, connType) ? (connType as KnownConnType) : null;
-  const base = knownType ? CONN_TYPE_CAPABILITIES[knownType] : CONN_TYPE_CAPABILITIES.dks_cellular;
-  return { ...base, allowedConnTypes: [...base.allowedConnTypes] };
-}
-
-/** Merges an incoming partial capabilities object with defaults so sent `false`/`0` values win and missing `supportsMemPlus` stays `false`. */
-function mergeCapabilities(defaults: GateCapabilities, caps: Partial<GateCapabilities>, systemFamily: SystemFamily): GateCapabilities {
-  const definedCaps = Object.fromEntries(
-    Object.entries(caps).filter(([, value]) => value !== undefined),
-  ) as Partial<GateCapabilities>;
-  const merged: GateCapabilities = {
-    ...defaults,
-    ...definedCaps,
-    systemFamily,
-    allowedConnTypes: Array.isArray(caps.allowedConnTypes) ? [...caps.allowedConnTypes] : [...defaults.allowedConnTypes],
-    areaCodeModes: Array.isArray(caps.areaCodeModes) ? [...caps.areaCodeModes] : [...(defaults.areaCodeModes ?? [])],
-    serialBauds: Array.isArray(caps.serialBauds) ? [...caps.serialBauds] : [...(defaults.serialBauds ?? [])],
-    supportsMemPlus: caps.supportsMemPlus ?? false,
-  };
-  if (merged.liveRelays) {
-    delete merged.liveRelaysReason;
-  }
-  return merged;
-}
-
-/** Fills `systemFamily`, `systemFamilyLabel`, `connType` (default `dks_cellular`), `connTypeLabel`, and `capabilities`, and drops direct-link target fields. */
+/** Strips direct-link target fields and attaches display labels while preserving server-published capabilities as-is. */
 export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
-  const rawType = typeof gate.connType === 'string' && gate.connType.trim() ? gate.connType : 'dks_cellular';
-  const knownType = Object.hasOwn(CONN_TYPE_CAPABILITIES, rawType) ? (rawType as KnownConnType) : null;
-  const systemFamily = resolveSystemFamily(gate.systemFamily, gate.capabilities?.systemFamily);
   const safe: Record<string, unknown> = { ...gate };
   for (const field of LINK_TARGET_FIELDS) delete safe[field];
-  const defaults = defaultCapabilitiesFor(rawType, systemFamily);
-  const caps = gate.capabilities;
+  const connTypeLabel = Object.hasOwn(CONN_TYPE_LABELS, gate.connType)
+    ? CONN_TYPE_LABELS[gate.connType]
+    : gate.connType;
   return {
-    ...(safe as GateInfo),
-    ...(Array.isArray(gate.openableRelays) ? { openableRelays: [...gate.openableRelays] } : {}),
-    systemFamily,
-    systemFamilyLabel: systemFamilyLabel(systemFamily),
-    connType: rawType,
-    connTypeLabel: knownType ? CONN_TYPE_LABELS[knownType] : rawType,
-    capabilities: caps ? mergeCapabilities(defaults, caps, systemFamily) : defaults,
+    ...(safe as unknown as GateInfo),
+    openableRelays: [...gate.openableRelays],
+    systemFamilyLabel: systemFamilyLabel(gate.systemFamily),
+    connTypeLabel,
   };
 }
 
@@ -454,6 +214,17 @@ export interface TransactionRow {
   emailSent?: boolean;
 }
 
+export interface DataQueryParams {
+  limit?: number;
+  before?: number;
+  eventType?: string;
+  cardNumber?: string;
+  directoryCode?: string;
+  from?: string;
+  to?: string;
+  query?: string;
+}
+
 export interface DataReply {
   transactions: { updated: string; rows: TransactionRow[]; next?: number | null } | null;
   apbEnabled?: boolean;
@@ -488,20 +259,6 @@ export interface SettingsReply {
   cache?: { exists?: boolean; edited?: boolean };
 }
 
-export interface Job {
-  state: string;
-  what?: string;
-  phoneNumber?: string;
-  user?: string;
-  startedAt?: string;
-  finishedAt?: string;
-  log: string[];
-  error?: string;
-  errorCode?: JobErrorCode;
-  busyElsewhere?: boolean;
-  linkOffline?: true;
-}
-
 export interface BridgeDeviceInfo {
   id: string;
   displayId?: string;
@@ -531,9 +288,37 @@ export interface BridgeDeviceInfo {
   stickUpdate?: Record<string, unknown> | null;
 }
 
-export interface BridgeGateReply {
-  bridge: BridgeDeviceInfo | null;
+export interface BridgesGateReply {
+  bridges: BridgeDeviceInfo[];
   serialBaudWarning?: string;
+}
+
+export interface SessionInfoReply {
+  loggedIn?: boolean;
+  user?: string;
+  isResidentOnly?: boolean;
+  authClass?: string;
+  hasHiddenStaffGates?: boolean;
+  expiresAt?: string | null;
+  sso?: Array<{ id: string; name: string }>;
+  social?: Array<{ id: string; kind: string; name: string; googleClientId?: string }>;
+  branding?: { siteName?: string } | null;
+  mcpGrant?: {
+    clientName: string;
+    scopes: string[];
+    relays: Record<string, number[]>;
+    allowActivity: boolean;
+    origin?: string;
+  } | null;
+}
+
+export interface KeyInfoReply {
+  id?: string;
+  name?: string;
+  phone?: string;
+  role?: GateRole;
+  scopes?: ApiKeyScope[] | null;
+  expiresAt?: string | null;
 }
 
 export interface Relay {
@@ -572,17 +357,10 @@ export interface HistoryEvent {
     key?: string;
     label?: string;
     change?: string;
-    fields?: Array<{ field?: string; from?: string; to?: string }>;
+    fields?: SendDiffField[];
   }>;
   revertible?: boolean;
   revertedBy?: Record<string, unknown> | null;
-}
-
-export interface SendChange {
-  key: string;
-  label: string;
-  change: 'added' | 'removed' | 'changed';
-  fields: Array<{ field: string; from: string; to: string }>;
 }
 
 export interface SendPreview {
@@ -638,7 +416,7 @@ export class DoorkingApiClient {
     this.defaultGate = cleanPhone(opts.defaultGate || '');
     this.timeoutMs = opts.timeoutMs ?? 20_000;
     if (!this.baseUrl) throw new Error('DOORKING_API_URL is required');
-    if (!this.token) throw new Error('DOORKING_API_KEY or DOORKING_BEARER_TOKEN is required');
+    if (!this.token) throw new Error('DOORKING_API_KEY is required');
   }
 
   get isGateApiKey(): boolean {
@@ -678,7 +456,7 @@ export class DoorkingApiClient {
   private async resolveApiKeyGate(): Promise<string> {
     if (this.defaultGate) return this.defaultGate;
     if (this.resolvedKeyGate) return this.resolvedKeyGate;
-    const info = await this.request<{ phone?: string }>('GET', '/api/key-info');
+    const info = await this.request<KeyInfoReply>('GET', '/api/key-info');
     if (info.phone) {
       this.resolvedKeyGate = cleanPhone(info.phone);
       return this.resolvedKeyGate;
@@ -717,5 +495,19 @@ export class DoorkingApiClient {
 
   async getGate(phone: string): Promise<NormalizedGateInfo> {
     return normalizeGateInfo(await this.request<GateInfo>('GET', this.gatePath(phone)));
+  }
+
+  getBridgeStatus(phone: string): Promise<BridgesGateReply> {
+    return this.request<BridgesGateReply>('GET', this.gatePath(phone, '/bridges'));
+  }
+
+  getData(phone: string, params: DataQueryParams = {}): Promise<DataReply> {
+    const qs = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === '') continue;
+      qs.set(key, String(value));
+    }
+    const suffix = qs.size ? `/data?${qs.toString()}` : '/data';
+    return this.request<DataReply>('GET', this.gatePath(phone, suffix));
   }
 }

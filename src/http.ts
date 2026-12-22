@@ -14,7 +14,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { MemoryStore } from 'express-rate-limit';
+import { MemoryStore, ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
@@ -23,7 +23,6 @@ import { loadHttpConfig } from './config.ts';
 import { HostRegistry, normalizeHostHeader } from './hosts.ts';
 import { createRequestLogger, logError, logInfo } from './logger.ts';
 import { DoorkingOAuthProvider, type McpGrantData } from './oauth.ts';
-import { createRateLimiter } from './rate-limit.ts';
 import { createDoorkingMcpServer, type McpPolicy } from './server.ts';
 
 export interface HttpMcpServerOptions {
@@ -133,12 +132,33 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     clientsFile: opts.clientsFile,
   });
 
-  const consentLimiter = createRateLimiter(opts.consentRateLimit ?? { windowMs: 15 * 60_000, max: 60 });
-  const approveLimiter = createRateLimiter(opts.approveRateLimit ?? { windowMs: 15 * 60_000, max: 30 });
+  const lazyRateLimit = { validate: { creationStack: false } };
+  const limiterStores: MemoryStore[] = [];
+  let consentLimiter: express.RequestHandler | null = null;
+  let approveLimiter: express.RequestHandler | null = null;
+  const createEndpointLimiter = (cfg: { windowMs: number; max: number }): express.RequestHandler => {
+    const store = new MemoryStore();
+    limiterStores.push(store);
+    return rateLimit({
+      windowMs: cfg.windowMs,
+      limit: cfg.max,
+      store,
+      standardHeaders: 'draft-8',
+      legacyHeaders: false,
+      ...lazyRateLimit,
+      keyGenerator: (req) => ipKeyGenerator(req.ip || req.socket.remoteAddress || 'unknown'),
+      message: { error: 'Too many requests, please try again later.' },
+    });
+  };
+  const getConsentLimiter = (): express.RequestHandler => (
+    consentLimiter ??= createEndpointLimiter(opts.consentRateLimit ?? { windowMs: 15 * 60_000, max: 60 })
+  );
+  const getApproveLimiter = (): express.RequestHandler => (
+    approveLimiter ??= createEndpointLimiter(opts.approveRateLimit ?? { windowMs: 15 * 60_000, max: 30 })
+  );
 
   // Bounded LRU cache of per-origin OAuth 2.1 routers + Bearer auth middlewares sharing the single provider.
   const originHandlersCache = new Map<string, OriginHandlers>();
-  const lazyRateLimit = { validate: { creationStack: false } };
 
   const getOriginHandlers = (origin: string): OriginHandlers => {
     const cached = originHandlersCache.get(origin);
@@ -192,10 +212,10 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   });
 
   // Consent page (checks existing same-origin DoorKing session cookie + offers Passkey & SSO) and form submission.
-  app.get('/oauth/consent/:id', consentLimiter.middleware, (req, res) => provider.renderConsentRequest(req, res));
+  app.get('/oauth/consent/:id', (req, res, next) => getConsentLimiter()(req, res, next), (req, res) => provider.renderConsentRequest(req, res));
   app.post(
     '/oauth/approve',
-    approveLimiter.middleware,
+    (req, res, next) => getApproveLimiter()(req, res, next),
     express.urlencoded({ extended: false }),
     (req, res) => provider.handleConsentSubmit(req, res),
   );
@@ -271,15 +291,19 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   const start = (): void => {
     hostRegistry.start();
     provider.start();
-    consentLimiter.start();
-    approveLimiter.start();
+    getConsentLimiter();
+    getApproveLimiter();
   };
 
   const stop = (): void => {
     hostRegistry.stop();
     provider.stop();
-    consentLimiter.stop();
-    approveLimiter.stop();
+    for (const store of limiterStores) {
+      store.shutdown();
+    }
+    limiterStores.length = 0;
+    consentLimiter = null;
+    approveLimiter = null;
     for (const handlers of originHandlersCache.values()) {
       shutdownOriginHandlers(handlers);
     }

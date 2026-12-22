@@ -3,7 +3,7 @@
  *
  * PII masking and sensitive resident formatting for LLM tool responses.
  */
-import type { ResidentRow } from './client.ts';
+import type { ResidentRow, SendDiffField } from './client.ts';
 
 export function maskEntryCode(code: string | undefined | null): string {
   const clean = String(code ?? '').trim();
@@ -50,11 +50,9 @@ export function maskResident(row: ResidentRow): Record<string, unknown> {
     entryCodeMasked: maskEntryCode(effectiveCode),
   };
   if (row.deviceNumber !== undefined) {
-    if (isAccessCode) {
-      out.deviceNumberMasked = maskEntryCode(row.deviceNumber);
-    } else {
-      out.deviceNumber = row.deviceNumber;
-    }
+    out[isAccessCode ? 'deviceNumberMasked' : 'deviceNumber'] = isAccessCode
+      ? maskEntryCode(row.deviceNumber)
+      : row.deviceNumber;
   }
   return out;
 }
@@ -72,11 +70,25 @@ export function formatSensitiveResident(row: ResidentRow): Record<string, unknow
   return out;
 }
 
-export interface HistoryFieldDiff {
-  field?: string;
-  from?: string;
-  to?: string;
+/** Returns a shallow copy of a portal request payload with phone, areaCode, and entryCode masked. */
+export function maskPortalRequestPayload(rawPayload: Record<string, unknown>): Record<string, unknown> {
+  const payload: Record<string, unknown> = { ...rawPayload };
+  const hasPhone = typeof payload.phone === 'string' || typeof payload.phone === 'number';
+  const hasAreaCode = typeof payload.areaCode === 'string' || typeof payload.areaCode === 'number';
+  if (hasPhone || hasAreaCode) {
+    payload.phone = maskPhone(
+      hasAreaCode ? String(payload.areaCode) : '',
+      hasPhone ? String(payload.phone) : '',
+    );
+    delete payload.areaCode;
+  }
+  if (typeof payload.entryCode === 'string' || typeof payload.entryCode === 'number') {
+    payload.entryCode = maskEntryCode(String(payload.entryCode));
+  }
+  return payload;
 }
+
+export type HistoryFieldDiff = Partial<SendDiffField>;
 
 export interface MaskHistoryOptions {
   devType?: string;
@@ -87,24 +99,27 @@ function maskDeviceString(val: string | undefined): string | undefined {
   return val.startsWith('access_code:') ? `access_code:${maskEntryCode(val.slice('access_code:'.length))}` : val;
 }
 
-/** Masks sensitive `Entry code`, `Access code`, `access_code` `Device number`, and `Phone` values inside history field diffs. */
+/** Masks sensitive fields inside history/diff arrays strictly by API `secret` flag and structured `fieldKey`. */
 export function maskHistoryFields<T extends HistoryFieldDiff>(
   fields: T[] | undefined,
   opts?: MaskHistoryOptions,
 ): T[] | undefined {
   if (!fields) return fields;
   const isAccessCodeDiff = opts?.devType === 'access_code'
-    || fields.some((f) => f.field === 'Device type' && (f.from === 'access_code' || f.to === 'access_code'))
-    || fields.some((f) => (f.field === 'Entry code' || f.field === 'Access code') && (Boolean(f.from) || Boolean(f.to)));
+    || fields.some((f) => f.fieldKey === 'devType' && (f.from === 'access_code' || f.to === 'access_code'))
+    || fields.some((f) => f.fieldKey === 'entryCode' && (Boolean(f.from) || Boolean(f.to)));
   return fields.map((f) => {
-    if (f.field === 'Entry code' || f.field === 'Access code' || (f.field === 'Device number' && isAccessCodeDiff)) {
+    const isSecretEntry = f.secret === true
+      || f.fieldKey === 'entryCode'
+      || (f.fieldKey === 'deviceNumber' && isAccessCodeDiff);
+    if (isSecretEntry) {
       return {
         ...f,
         ...(f.from !== undefined ? { from: maskEntryCode(f.from) } : {}),
         ...(f.to !== undefined ? { to: maskEntryCode(f.to) } : {}),
       };
     }
-    if (f.field === 'Phone') {
+    if (f.fieldKey === 'phone') {
       return {
         ...f,
         ...(f.from !== undefined ? { from: maskPhone('', f.from) } : {}),

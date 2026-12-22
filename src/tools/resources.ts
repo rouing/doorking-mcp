@@ -91,8 +91,8 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       key: f.key,
       group: f.group,
       name: f.name,
-      value: f.secret ? '••••' : f.value,
-      gate: f.secret ? '••••' : f.gate,
+      value: f.secret ? maskEntryCode(f.value) : f.value,
+      gate: f.secret ? maskEntryCode(f.gate) : f.gate,
       modified: f.value !== f.gate,
     }));
     return { pulled: data.pulled, fields };
