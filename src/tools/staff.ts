@@ -343,7 +343,7 @@ function registerReadOnlyStaffTools(server: McpServer, client: DoorkingApiClient
         gate: f.secret ? maskEntryCode(f.gate) : f.gate,
         modified: f.value !== f.gate,
         editable: f.editable,
-        ...(f.kind !== undefined ? { kind: f.kind } : {}),
+        kind: f.kind,
         ...(f.min !== undefined ? { min: f.min } : {}),
         ...(f.max !== undefined ? { max: f.max } : {}),
         ...(f.options !== undefined ? { options: f.options } : {}),

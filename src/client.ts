@@ -242,7 +242,7 @@ export interface GateSettingRow {
   secret?: boolean;
   note?: string | null;
   maxLength?: number | null;
-  kind?: GateSettingKind;
+  kind: GateSettingKind;
   min?: number;
   max?: number;
   options?: GateSettingOption[];
