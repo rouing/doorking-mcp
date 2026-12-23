@@ -13,6 +13,7 @@ export interface PortalGateRelays {
   // False when the gate's connection type/family/board revision has no live relays.
   liveRelays?: boolean;
   liveRelaysReason?: LiveRelaysReason;
+  liveRelaysMessage?: string | null;
   connType?: ConnType;
   systemFamily?: SystemFamily;
   openableRelays?: number[];
@@ -147,13 +148,18 @@ export function renderConsentPage(params: ConsentPageParams): string {
 
   const relaySection = portalRelays.length
     ? `<div class="box"><div class="box-title">Gate entrances this AI client can open</div>${portalRelays.map((g) => {
-        const is1812 = g.systemFamily === 'series1812';
-        const badge = is1812 ? ' <span class="badge">1812</span>' : '';
-        const countLabel = is1812 && Array.isArray(g.openableRelays) ? ` <span class="hint" style="display:inline;margin:0">(${g.openableRelays.length} relays)</span>` : '';
-        const showHeader = portalRelays.length > 1 || is1812;
-        const unavailableText = g.systemFamily
-          ? liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason)
-          : 'Live relay control is unavailable';
+        const familyBadgeText = g.systemFamily === 'series1812'
+          ? '1812'
+          : (g.systemFamily === 'series4e' ? '4E' : '');
+        const badge = familyBadgeText ? ` <span class="badge">${familyBadgeText}</span>` : '';
+        const countLabel = g.systemFamily === 'series1812' && Array.isArray(g.openableRelays)
+          ? ` <span class="hint" style="display:inline;margin:0">(${g.openableRelays.length} relays)</span>`
+          : '';
+        const showHeader = portalRelays.length > 1 || Boolean(badge);
+        const unavailableText = g.liveRelaysMessage?.trim()
+          || (g.systemFamily
+            ? liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason)
+            : 'Live relay control is unavailable');
         return `
           ${showHeader ? `<div class="gate-lbl">${escapeHtml(g.siteName || g.phone)}${badge}${countLabel}</div>` : ''}
           ${g.liveRelays === false

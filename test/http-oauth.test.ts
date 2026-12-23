@@ -37,9 +37,15 @@ interface MockApiOptions {
     addedAt: string;
     role: string;
     connType?: string;
-    systemFamily?: 'series30' | 'series1812';
+    systemFamily?: 'series30' | 'series4e' | 'series1812';
     openableRelays?: number[];
-    capabilities?: { systemFamily?: 'series30' | 'series1812'; liveRelays?: boolean; maxRelays?: number };
+    capabilities?: {
+      systemFamily?: 'series30' | 'series4e' | 'series1812';
+      liveRelays?: boolean;
+      liveRelaysReason?: 'connection' | 'family' | 'boardRevision';
+      liveRelaysMessage?: string | null;
+      maxRelays?: number;
+    };
   }>;
   sessionExpiresAt?: string | null;
   keyInfoExpiresAt?: string | null;
@@ -235,6 +241,8 @@ async function createMockApi(opts: MockApiOptions = {}) {
               capabilities: {
                 systemFamily,
                 liveRelays,
+                ...(g.capabilities?.liveRelaysReason ? { liveRelaysReason: g.capabilities.liveRelaysReason } : {}),
+                ...(g.capabilities?.liveRelaysMessage !== undefined ? { liveRelaysMessage: g.capabilities.liveRelaysMessage } : {}),
                 fullImageSync: false,
                 incrementalTransactions: false,
                 serverInitiated: g.connType !== 'local_serial',
@@ -2926,6 +2934,277 @@ test('Consent page renders accurate unavailable-relay reason per connType and re
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
     await api.close();
+  }
+});
+
+test('Single Series 4E gate consent page renders 4E badge, header, and fallback label', async () => {
+  const api = await createMockApi({
+    browserPortalRelays: [
+      { phone: '5550401', siteName: 'Solo 4E', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+    ],
+    browserGates: [
+      {
+        phoneNumber: '5550401',
+        siteName: 'Solo 4E',
+        addedAt: '2026-11-01T00:00:00Z',
+        role: 'admin',
+        systemFamily: 'series4e',
+        connType: 'im_server_modem',
+        capabilities: { systemFamily: 'series4e', liveRelays: false, liveRelaysReason: 'family' },
+      },
+    ],
+  });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const cookie = `${flow.consentCookie}; sid=browser-session`;
+    const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+
+    assert.match(step2Html, /Solo 4E <span class="badge">4E<\/span>/, 'renders header with 4E badge for a single Series 4E gate');
+    assert.match(step2Html, /Not supported on Series 4E/, 'falls back to local Series 4E unavailable label');
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Consent page forwards server liveRelaysMessage for series4e, series1812, and boardRevision refusals', async () => {
+  const api = await createMockApi({
+    browserPortalRelays: [
+      { phone: '5550501', siteName: 'S4E Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      { phone: '5550502', siteName: 'S1812 Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      { phone: '5550503', siteName: 'Rev Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+    ],
+    browserGates: [
+      {
+        phoneNumber: '5550501',
+        siteName: 'S4E Gate',
+        addedAt: '2026-11-01T00:00:00Z',
+        role: 'admin',
+        systemFamily: 'series4e',
+        connType: 'im_server_modem',
+        capabilities: {
+          systemFamily: 'series4e',
+          liveRelays: false,
+          liveRelaysReason: 'family',
+          liveRelaysMessage: 'Server says Series 4E has no live relays.',
+        },
+      },
+      {
+        phoneNumber: '5550502',
+        siteName: 'S1812 Gate',
+        addedAt: '2026-11-01T00:00:00Z',
+        role: 'admin',
+        systemFamily: 'series1812',
+        connType: 'rs232',
+        capabilities: {
+          systemFamily: 'series1812',
+          liveRelays: false,
+          liveRelaysReason: 'connection',
+          liveRelaysMessage: 'Server says 1812 RS-232 cannot pulse live relays.',
+          maxRelays: 8,
+        },
+      },
+      {
+        phoneNumber: '5550503',
+        siteName: 'Rev Gate',
+        addedAt: '2026-11-01T00:00:00Z',
+        role: 'admin',
+        systemFamily: 'series30',
+        connType: 'dks_cellular',
+        capabilities: {
+          systemFamily: 'series30',
+          liveRelays: false,
+          liveRelaysReason: 'boardRevision',
+          liveRelaysMessage: 'Server says board revision blocks live relays.',
+        },
+      },
+    ],
+  });
+  const mcpServer = http.createServer();
+  await new Promise<void>((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+  const { app, stop } = createDoorkingHttpApp({
+    apiBaseUrl: `http://127.0.0.1:${api.port}`,
+    publicIssuerUrl: mcpOrigin,
+    host: '127.0.0.1',
+    policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+  });
+  mcpServer.on('request', app);
+  try {
+    const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+      authorization_endpoint: string; registration_endpoint: string;
+    };
+    const flow = await startConsentFlow(asMeta);
+    const cookie = `${flow.consentCookie}; sid=browser-session`;
+    const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+
+    assert.match(step2Html, /S4E Gate <span class="badge">4E<\/span>/);
+    assert.match(step2Html, /Server says Series 4E has no live relays\./);
+    assert.doesNotMatch(step2Html, /Not supported on Series 4E/);
+
+    assert.match(step2Html, /S1812 Gate <span class="badge">1812<\/span>/);
+    assert.match(step2Html, /Server says 1812 RS-232 cannot pulse live relays\./);
+    assert.doesNotMatch(step2Html, /Not supported on RS-232 Direct \(1812\)/);
+
+    assert.match(step2Html, /Server says board revision blocks live relays\./);
+    assert.doesNotMatch(step2Html, /Not supported on this board revision/);
+  } finally {
+    stop();
+    await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    await api.close();
+  }
+});
+
+test('Consent page hides staff liveRelaysMessage on resident gates and escapes it on staff gates', async () => {
+  const cases = [
+    {
+      name: 'resident-only session',
+      browserAuthClass: 'full' as const,
+      browserIsResidentOnly: true,
+      portalRelays: [
+        { phone: '5550601', siteName: 'Res Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      ],
+      gates: [
+        {
+          phoneNumber: '5550601',
+          siteName: 'Res Gate',
+          addedAt: '2026-11-01T00:00:00Z',
+          role: 'resident' as const,
+          systemFamily: 'series30' as const,
+          connType: 'network_tcp' as const,
+          capabilities: {
+            systemFamily: 'series30' as const,
+            liveRelays: false,
+            liveRelaysReason: 'boardRevision' as const,
+            liveRelaysMessage: 'Board revision B requires Gate login to update.',
+          },
+        },
+      ],
+      expectEscapedStaff: false,
+    },
+    {
+      name: 'social_resident session',
+      browserAuthClass: 'social_resident' as const,
+      browserIsResidentOnly: true,
+      portalRelays: [
+        { phone: '5550602', siteName: 'Social Res Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      ],
+      gates: [
+        {
+          phoneNumber: '5550602',
+          siteName: 'Social Res Gate',
+          addedAt: '2026-11-01T00:00:00Z',
+          role: 'resident' as const,
+          systemFamily: 'series30' as const,
+          connType: 'network_tcp' as const,
+          capabilities: {
+            systemFamily: 'series30' as const,
+            liveRelays: false,
+            liveRelaysReason: 'boardRevision' as const,
+            liveRelaysMessage: 'Board revision B requires Gate login to update.',
+          },
+        },
+      ],
+      expectEscapedStaff: false,
+    },
+    {
+      name: 'mixed-role account',
+      browserAuthClass: 'full' as const,
+      browserIsResidentOnly: false,
+      portalRelays: [
+        { phone: '5550603', siteName: 'Staff Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+        { phone: '5550604', siteName: 'Resident Gate', relays: [{ relay: 0, name: 'R0', hidden: false }] },
+      ],
+      gates: [
+        {
+          phoneNumber: '5550603',
+          siteName: 'Staff Gate',
+          addedAt: '2026-11-01T00:00:00Z',
+          role: 'admin' as const,
+          systemFamily: 'series30' as const,
+          connType: 'network_tcp' as const,
+          capabilities: {
+            systemFamily: 'series30' as const,
+            liveRelays: false,
+            liveRelaysReason: 'boardRevision' as const,
+            liveRelaysMessage: 'Staff rev C & <script>alert(1)</script> via Gate login.',
+          },
+        },
+        {
+          phoneNumber: '5550604',
+          siteName: 'Resident Gate',
+          addedAt: '2026-11-01T00:00:00Z',
+          role: 'resident' as const,
+          systemFamily: 'series30' as const,
+          connType: 'network_tcp' as const,
+          capabilities: {
+            systemFamily: 'series30' as const,
+            liveRelays: false,
+            liveRelaysReason: 'boardRevision' as const,
+            liveRelaysMessage: 'Board revision B requires Gate login to update.',
+          },
+        },
+      ],
+      expectEscapedStaff: true,
+    },
+  ];
+
+  for (const tc of cases) {
+    const api = await createMockApi({
+      browserAuthClass: tc.browserAuthClass,
+      browserIsResidentOnly: tc.browserIsResidentOnly,
+      browserPortalRelays: tc.portalRelays,
+      browserGates: tc.gates,
+    });
+    const mcpServer = http.createServer();
+    const listenDone = Promise.withResolvers<void>();
+    mcpServer.listen(0, '127.0.0.1', () => listenDone.resolve());
+    await listenDone.promise;
+    const mcpOrigin = `http://127.0.0.1:${(mcpServer.address() as AddressInfo).port}`;
+    const { app, stop } = createDoorkingHttpApp({
+      apiBaseUrl: `http://127.0.0.1:${api.port}`,
+      publicIssuerUrl: mcpOrigin,
+      host: '127.0.0.1',
+      policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+    });
+    mcpServer.on('request', app);
+    try {
+      const asMeta = await (await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`)).json() as {
+        authorization_endpoint: string; registration_endpoint: string;
+      };
+      const flow = await startConsentFlow(asMeta);
+      const cookie = `${flow.consentCookie}; sid=browser-session`;
+      const step2Html = await (await fetch(`${mcpOrigin}${flow.consentPath}`, { headers: { Cookie: cookie } })).text();
+
+      assert.doesNotMatch(step2Html, /Board revision B/, tc.name);
+      assert.match(step2Html, /Not supported on this board revision/, tc.name);
+      if (tc.expectEscapedStaff) {
+        assert.match(step2Html, /Staff rev C &amp; &lt;script&gt;alert\(1\)&lt;\/script&gt; via Gate login\./, tc.name);
+        assert.doesNotMatch(step2Html, /<script>alert\(1\)<\/script>/, tc.name);
+      } else {
+        assert.doesNotMatch(step2Html, /Gate login/, tc.name);
+      }
+    } finally {
+      stop();
+      const closeDone = Promise.withResolvers<void>();
+      mcpServer.close(() => closeDone.resolve());
+      await closeDone.promise;
+      await api.close();
+    }
   }
 });
 

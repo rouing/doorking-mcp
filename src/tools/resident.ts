@@ -56,7 +56,6 @@ interface GrantedEntrance {
   connTypeLabel: string;
   liveRelaysSupported: boolean;
   liveRelaysReason?: LiveRelaysReason;
-  liveRelaysMessage?: string | null;
   relays: Array<{ relay: number; name: string }>;
 }
 
@@ -122,7 +121,6 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         connTypeLabel: (CONN_TYPE_LABELS as Record<string, string>)[connType] ?? connType,
         liveRelaysSupported,
         ...(liveRelaysReason ? { liveRelaysReason } : {}),
-        ...(g.capabilities.liveRelaysMessage !== undefined ? { liveRelaysMessage: g.capabilities.liveRelaysMessage } : {}),
         relays: allowedRelays,
       };
     }));
@@ -202,8 +200,6 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
           target.gate.connType,
           target.gate.systemFamily,
           target.gate.liveRelaysReason,
-          undefined,
-          target.gate.liveRelaysMessage,
         ));
       }
       const res = await client.request<{ ok: boolean; alreadyOpen?: boolean }>(

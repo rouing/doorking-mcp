@@ -443,6 +443,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         const familyByPhone: Record<string, SystemFamily> = {};
         const connTypeByPhone: Record<string, GateInfo['connType']> = {};
         const liveRelaysReasonByPhone: Record<string, LiveRelaysReason> = {};
+        const liveRelaysMessageByPhone: Record<string, string> = {};
         const unsupported = new Set<string>();
         for (const g of gateList || []) {
           if (!g || typeof g.phoneNumber !== 'string') continue;
@@ -450,6 +451,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           if (!phoneKey) continue;
           if (!g.capabilities.liveRelays) unsupported.add(phoneKey);
           if (g.capabilities.liveRelaysReason) liveRelaysReasonByPhone[phoneKey] = g.capabilities.liveRelaysReason;
+          const msg = g.role !== 'resident' && typeof g.capabilities.liveRelaysMessage === 'string'
+            ? g.capabilities.liveRelaysMessage.trim()
+            : '';
+          if (msg) liveRelaysMessageByPhone[phoneKey] = msg;
           familyByPhone[phoneKey] = g.systemFamily;
           connTypeByPhone[phoneKey] = g.connType;
           openableRelaysByPhone[phoneKey] = [...g.openableRelays];
@@ -460,6 +465,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           const family = familyByPhone[phoneKey] ?? g.systemFamily;
           const connType = connTypeByPhone[phoneKey] ?? g.connType;
           const liveRelaysReason = liveRelaysReasonByPhone[phoneKey] ?? g.liveRelaysReason;
+          const liveRelaysMessage = liveRelaysMessageByPhone[phoneKey] ?? '';
           const openableRelays = openableRelaysByPhone[phoneKey] ?? g.openableRelays;
           const relays = Array.isArray(g.relays) && Array.isArray(openableRelays)
             ? g.relays.filter((r) => openableRelays.includes(r.relay))
@@ -471,6 +477,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
             ...(openableRelays ? { openableRelays } : {}),
             ...(connType ? { connType } : {}),
             ...(liveRelaysReason ? { liveRelaysReason } : {}),
+            ...(liveRelaysMessage ? { liveRelaysMessage } : {}),
             ...(unsupported.has(phoneKey) ? { liveRelays: false } : {}),
           };
         });

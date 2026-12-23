@@ -2629,7 +2629,13 @@ test('list_my_gate_entrances omits boardRevision letter and System Settings guid
           boardModel: '1834',
           boardRevision: 'B',
           connType: 'network_tcp',
-          capabilities: { systemFamily: 'series30', liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 3 },
+          capabilities: {
+            systemFamily: 'series30',
+            liveRelays: false,
+            liveRelaysReason: 'boardRevision',
+            liveRelaysMessage: 'Board revision B requires Gate login or Web Serial.',
+            maxRelays: 3,
+          },
         })],
       }));
       return;
@@ -2643,7 +2649,13 @@ test('list_my_gate_entrances omits boardRevision letter and System Settings guid
           boardModel: '1834',
           boardRevision: 'B',
           connType: 'network_tcp',
-          capabilities: { systemFamily: 'series30', liveRelays: false, liveRelaysReason: 'boardRevision', maxRelays: 3 },
+          capabilities: {
+            systemFamily: 'series30',
+            liveRelays: false,
+            liveRelaysReason: 'boardRevision',
+            liveRelaysMessage: 'Board revision B requires Gate login or Web Serial.',
+            maxRelays: 3,
+          },
         },
         unit: { directoryCode: '101', name: 'Ada' },
         portal: {
@@ -2674,11 +2686,15 @@ test('list_my_gate_entrances omits boardRevision letter and System Settings guid
     const listText = getToolText(listRes);
     assert.doesNotMatch(listText, /\bB\b/);
     assert.doesNotMatch(listText, /System Settings/i);
+    assert.doesNotMatch(listText, /liveRelaysMessage/i);
+    assert.doesNotMatch(listText, /Gate login/i);
+    assert.doesNotMatch(listText, /Web Serial/i);
     const listJson = JSON.parse(listText) as {
-      entrances: Array<{ liveRelaysSupported: boolean; liveRelaysReason?: string; status: string }>;
+      entrances: Array<{ liveRelaysSupported: boolean; liveRelaysReason?: string; liveRelaysMessage?: string; status: string }>;
     };
     assert.strictEqual(listJson.entrances[0]?.liveRelaysSupported, false);
     assert.strictEqual(listJson.entrances[0]?.liveRelaysReason, 'boardRevision');
+    assert.strictEqual(listJson.entrances[0]?.liveRelaysMessage, undefined);
     assert.strictEqual(listJson.entrances[0]?.status, 'Not supported on this board revision');
 
     const openRes = await mcp.callTool({ name: 'open_my_gate', arguments: { relay: 0 } });
@@ -2686,6 +2702,8 @@ test('list_my_gate_entrances omits boardRevision letter and System Settings guid
     const openText = getToolText(openRes);
     assert.doesNotMatch(openText, /\bB\b/);
     assert.doesNotMatch(openText, /System Settings/i);
+    assert.doesNotMatch(openText, /Gate login/i);
+    assert.doesNotMatch(openText, /Web Serial/i);
   } finally {
     await Promise.all([mcp.close(), mcpServer.close()]);
     const closeDone = Promise.withResolvers<void>();
