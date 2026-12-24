@@ -228,11 +228,19 @@ Verified against [`src/config.ts`](src/config.ts):
 
 ## Development & Tests
 
-Run TypeScript typechecking and the Node test suite:
+Run formatting, linting, TypeScript typechecking, and the Node test suite:
 
 ```bash
+npm run format:check
+npm run lint
 npm run typecheck
 npm test
+```
+
+Run `npm run format` to apply Prettier formatting. To skip the initial formatting commit in `git blame`:
+
+```bash
+git config blame.ignoreRevsFile .git-blame-ignore-revs
 ```
 
 ## Related Repositories
@@ -250,7 +258,7 @@ npm test
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request, verify that typechecking (`npm run typecheck`) and all tests (`npm test`) pass and that no site-specific hostnames, phone numbers, or credentials are included.
+Issues and pull requests are welcome. Before opening a pull request, verify that formatting (`npm run format:check`), linting (`npm run lint`), typechecking (`npm run typecheck`), and all tests (`npm test`) pass and that no site-specific hostnames, phone numbers, or credentials are included.
 
 ## Disclaimer
 
@@ -260,4 +268,4 @@ DoorKing Gate Manager is an independent open-source project and is not affiliate
 
 Licensed under the [MIT License](LICENSE).
 
-_Last reviewed: 2026-12-22_
+_Last reviewed: 2026-12-23_
