@@ -168,7 +168,9 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   private loadFromDisk(): void {
     if (!this.filePath) return;
     try {
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- Operator-configured MCP_CLIENTS_FILE persistence path.
       if (!fs.existsSync(this.filePath)) return;
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- Operator-configured MCP_CLIENTS_FILE persistence path.
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown;
       if (!Array.isArray(raw)) return;
       for (const item of raw) {
@@ -223,8 +225,11 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
             const payload = `${JSON.stringify(serialized, null, 2)}\n`;
             const dir = path.dirname(filePath);
             tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+            // eslint-disable-next-line security/detect-non-literal-fs-filename -- Operator-configured MCP_CLIENTS_FILE directory.
             await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+            // eslint-disable-next-line security/detect-non-literal-fs-filename -- Atomic temp file adjacent to MCP_CLIENTS_FILE.
             await fs.promises.writeFile(tmp, payload, { mode: 0o600 });
+            // eslint-disable-next-line security/detect-non-literal-fs-filename -- Atomic rename into operator-configured MCP_CLIENTS_FILE.
             await fs.promises.rename(tmp, filePath);
           } catch (err) {
             if (tmp) {

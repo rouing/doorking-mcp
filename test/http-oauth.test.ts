@@ -14,11 +14,17 @@ import { createDoorkingHttpApp, createDoorkingHttpServer } from '../src/http.ts'
 import { HostRegistry, normalizeHostHeader, type GateDomainEntry } from '../src/hosts.ts';
 import { DoorkingOAuthProvider, InMemoryClientsStore, type McpGrantData } from '../src/oauth.ts';
 
+function must<T>(value: T | null | undefined, msg = 'expected value to be defined'): T {
+  assert.ok(value !== null && value !== undefined, msg);
+  return value;
+}
+
 function extractCookiePair(setCookie: string | null, name: string): string | null {
   if (!setCookie) return null;
-  const re = new RegExp(`(?:^|,\\s*)${name}=([^;]+)`);
-  const m = re.exec(setCookie);
-  return m?.[1] ? `${name}=${m[1]}` : null;
+  for (const m of setCookie.matchAll(/(?:^|,\s*)([^=;\s]+)=([^;]+)/g)) {
+    if (m[1] === name && m[2]) return `${name}=${m[2]}`;
+  }
+  return null;
 }
 
 interface MockApiOptions {
@@ -97,7 +103,7 @@ async function createMockApi(opts: MockApiOptions = {}) {
         return send(200, { ok: true, token: state.validToken });
       }
       if (req.method === 'POST' && req.url === '/api/social/start') {
-        const provider = String(body.provider || '');
+        const provider = typeof body.provider === 'string' ? body.provider : '';
         const available = opts.socialProviders ?? [];
         if (!available.some((p) => p.id === provider)) {
           return send(404, { error: 'That social sign-in provider is not available.' });
@@ -129,7 +135,10 @@ async function createMockApi(opts: MockApiOptions = {}) {
         const grant: McpGrantData = opts.onMintBearer
           ? opts.onMintBearer(body)
           : {
-              clientName: String(body.clientName || 'Test MCP Client'),
+              clientName:
+                typeof body.clientName === 'string' && body.clientName
+                  ? body.clientName
+                  : 'Test MCP Client',
               scopes: Array.isArray(body.scopes) ? (body.scopes as string[]) : ['doorking:read'],
               relays: (body.relays as Record<string, number[]>) || {},
               allowActivity: Boolean(body.allowActivity),
@@ -398,7 +407,7 @@ async function startConsentFlow(
   const authUrl = new URL(asMeta.authorization_endpoint);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('client_id', reg.client_id);
-  authUrl.searchParams.set('redirect_uri', redirectUris[0]!);
+  authUrl.searchParams.set('redirect_uri', must(redirectUris[0], 'redirect_uri'));
   authUrl.searchParams.set('code_challenge', challenge);
   authUrl.searchParams.set('code_challenge_method', 'S256');
   authUrl.searchParams.set('state', 'xyz123');
@@ -406,10 +415,10 @@ async function startConsentFlow(
 
   const authRes = await fetch(authUrl, { redirect: 'manual' });
   assert.strictEqual(authRes.status, 302);
-  const consentPath = authRes.headers.get('location')!;
+  const consentPath = must(authRes.headers.get('location'), 'authorize location');
   const consentCookie = extractCookiePair(authRes.headers.get('set-cookie'), 'dk_mcp_consent');
   assert.ok(consentCookie, 'authorize sets dk_mcp_consent cookie');
-  const consentId = consentPath.split('/').pop()!;
+  const consentId = must(consentPath.split('/').pop(), 'consent id');
   return { clientId: reg.client_id, verifier, consentPath, consentId, consentCookie, authRes };
 }
 
@@ -511,10 +520,9 @@ test('Streamable HTTP MCP: 2-step use_session=1 mint-bearer flow, security heade
     assert.strictEqual(approveRes.status, 302);
     assert.ok(api.state.lastMintBody, 'mint-bearer was called');
     assert.strictEqual(api.state.passwordPostCalls, 0, 'legacy password POST /api/session is never called');
-    const loc = new URL(approveRes.headers.get('location')!);
+    const loc = new URL(must(approveRes.headers.get('location'), 'approve location'));
     assert.strictEqual(loc.searchParams.get('state'), 'xyz123');
-    const authCode = loc.searchParams.get('code')!;
-    assert.ok(authCode);
+    const authCode = must(loc.searchParams.get('code'), 'auth code');
 
     // Token exchange
     const tokenRes = await (await fetch(asMeta.token_endpoint, {
@@ -682,7 +690,7 @@ test('OAuth 2.1 security: CSRF cookie, Origin check, legacy password rejection, 
       body: new URLSearchParams({ consent_id: flow.consentId, decision: 'deny' }),
     });
     assert.strictEqual(denyRes.status, 302);
-    const denyLoc = new URL(denyRes.headers.get('location')!);
+    const denyLoc = new URL(must(denyRes.headers.get('location'), 'deny location'));
     assert.strictEqual(denyLoc.searchParams.get('error'), 'access_denied');
     assert.strictEqual(denyLoc.searchParams.get('state'), 'xyz123');
 
@@ -698,7 +706,7 @@ test('OAuth 2.1 security: CSRF cookie, Origin check, legacy password rejection, 
       },
       body: new URLSearchParams({ consent_id: flow2.consentId, use_session: '1', decision: 'approve' }),
     });
-    const code2 = new URL(approve2.headers.get('location')!).searchParams.get('code')!;
+    const code2 = must(new URL(must(approve2.headers.get('location'), 'approve2 location')).searchParams.get('code'), 'code2');
 
     const mismatchTokenRes = await fetch(asMeta.token_endpoint, {
       method: 'POST',
@@ -823,7 +831,7 @@ test('Physical-only HTTP mode uses doorking:physical scope; 0.0.0.0 enforces def
     });
     assert.strictEqual(approveRes.status, 302);
     assert.deepStrictEqual(api.state.lastMintBody?.scopes, ['doorking:read', 'doorking:physical']);
-    const authCode = new URL(approveRes.headers.get('location')!).searchParams.get('code')!;
+    const authCode = must(new URL(must(approveRes.headers.get('location'), 'approve location')).searchParams.get('code'), 'auth code');
 
     const tokenRes = await (await fetch(asMeta.token_endpoint, {
       method: 'POST',
@@ -1205,7 +1213,7 @@ test('Upstream 503 returns 500 server_error (not 401), dkg_ relays:trigger unloc
       },
       body: new URLSearchParams({ consent_id: singleFlow.consentId, use_session: '1', decision: 'approve' }),
     });
-    const singleCode = new URL(singleApprove.headers.get('location')!).searchParams.get('code')!;
+    const singleCode = must(new URL(must(singleApprove.headers.get('location'), 'singleApprove location')).searchParams.get('code'), 'singleCode');
     const singleTokenRes = await fetch(asMeta.token_endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1236,7 +1244,7 @@ test('Upstream 503 returns 500 server_error (not 401), dkg_ relays:trigger unloc
       },
       body: new URLSearchParams({ consent_id: multiFlow.consentId, use_session: '1', decision: 'approve' }),
     });
-    const multiCode = new URL(multiApprove.headers.get('location')!).searchParams.get('code')!;
+    const multiCode = must(new URL(must(multiApprove.headers.get('location'), 'multiApprove location')).searchParams.get('code'), 'multiCode');
     const multiTokenRes = await fetch(asMeta.token_endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1370,7 +1378,7 @@ function runConsentScript(
     cookie: '',
     getElementById: (id: string) => elements[id] ?? null,
     querySelectorAll: (sel: string) => {
-      if (sel === '[data-sso]') return [...staticSsoBtns, ...elements.dynSso!.children];
+      if (sel === '[data-sso]') return [...staticSsoBtns, ...must(elements.dynSso, 'dynSso').children];
       if (sel === '[data-social]') return [...staticSocialBtns];
       return [];
     },
@@ -1470,12 +1478,13 @@ test('OAuth consent Step 1 supports email-first /api/auth/lookup dynamic SSO rev
         const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
         calls.push({ url, body });
         if (url === '/api/sso/start') {
+          const provider = typeof body.provider === 'string' ? body.provider : '';
           return Promise.resolve({
             ok: true,
-            json: async () => ({ url: `https://idp.example/start?p=${String(body.provider)}` }),
+            json: () => Promise.resolve({ url: `https://idp.example/start?p=${provider}` }),
           });
         }
-        const id = String(body.identifier || '');
+        const id = typeof body.identifier === 'string' ? body.identifier : '';
         if (id.startsWith('deferred-')) {
           return new Promise((resolve) => {
             lookupResolvers.set(id, resolve);
@@ -1484,44 +1493,56 @@ test('OAuth consent Step 1 supports email-first /api/auth/lookup dynamic SSO rev
         if (id === 'optional@hoa.example') {
           return Promise.resolve({
             ok: true,
-            json: async () => ({
-              providers: [
-                { id: 'google', name: 'Google' },
-                { id: 'g_okta', name: 'Okta <img src=x onerror=alert(1)>' },
-              ],
-              ssoRequired: false,
-            }),
+            json: () =>
+              Promise.resolve({
+                providers: [
+                  { id: 'google', name: 'Google' },
+                  { id: 'g_okta', name: 'Okta <img src=x onerror=alert(1)>' },
+                ],
+                ssoRequired: false,
+              }),
           });
         }
         if (id === 'required@hoa.example') {
           return Promise.resolve({
             ok: true,
-            json: async () => ({
-              providers: [{ id: 'g_entra', name: 'Microsoft Entra' }],
-              ssoRequired: true,
-            }),
+            json: () =>
+              Promise.resolve({
+                providers: [{ id: 'g_entra', name: 'Microsoft Entra' }],
+                ssoRequired: true,
+              }),
           });
         }
-        return Promise.resolve({ ok: true, json: async () => ({ providers: [], ssoRequired: false }) });
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ providers: [], ssoRequired: false }),
+        });
       },
     });
 
+    const elU = must(ctx.elements.u, 'elements.u');
+    const elDynSso = must(ctx.elements.dynSso, 'elements.dynSso');
+    const elPwWrap = must(ctx.elements.pwWrap, 'elements.pwWrap');
+    const elPwNextBtn = must(ctx.elements.pwNextBtn, 'elements.pwNextBtn');
+    const elP = must(ctx.elements.p, 'elements.p');
+    const elSsoReqNote = must(ctx.elements.ssoReqNote, 'elements.ssoReqNote');
+
     // 1. Debounced input (300ms) -> deduplicates static 'google' and renders dynamic button safely via textContent
-    ctx.elements.u!.value = 'optional@hoa.example';
-    await ctx.elements.u!.trigger('input');
+    elU.value = 'optional@hoa.example';
+    await elU.trigger('input');
     assert.strictEqual(ctx.timers.size, 1);
     assert.strictEqual([...ctx.timers.values()][0]?.ms, 300);
     await ctx.flushTimers();
 
-    assert.strictEqual(ctx.elements.dynSso!.children.length, 1, 'static google provider is deduplicated');
-    const dynBtn = ctx.elements.dynSso!.children[0]!;
+    assert.strictEqual(elDynSso.children.length, 1, 'static google provider is deduplicated');
+    const dynBtn = must(elDynSso.children[0], 'dynBtn');
     assert.strictEqual(dynBtn.dataset.sso, 'g_okta');
     assert.strictEqual(dynBtn.className, 'alt');
     assert.strictEqual(dynBtn.textContent, 'Sign in with Okta <img src=x onerror=alert(1)>');
-    assert.strictEqual(ctx.elements.pwWrap!.style.display, '');
-    assert.strictEqual(ctx.elements.pwNextBtn!.style.display, '');
-    assert.strictEqual(ctx.elements.p!.required, true);
-    assert.strictEqual(ctx.elements.ssoReqNote!.style.display, 'none');
+    assert.strictEqual(elPwWrap.style.display, '');
+    assert.strictEqual(elPwNextBtn.style.display, '');
+    assert.strictEqual(elP.required, true);
+    assert.strictEqual(elSsoReqNote.style.display, 'none');
 
     // Clicking dynamically revealed button uses shared bindSsoButton handler -> POST /api/sso/start
     await dynBtn.trigger('click');
@@ -1529,60 +1550,68 @@ test('OAuth consent Step 1 supports email-first /api/auth/lookup dynamic SSO rev
     assert.ok(calls.some((c) => c.url === '/api/sso/start' && c.body.provider === 'g_okta'));
 
     // 2. ssoRequired: true hides password + Continue, sets required=false, shows note, styles button 'ok'
-    ctx.elements.u!.value = 'required@hoa.example';
-    await ctx.elements.u!.trigger('blur');
+    elU.value = 'required@hoa.example';
+    await elU.trigger('blur');
     await new Promise((r) => setImmediate(r));
 
-    assert.strictEqual(ctx.elements.dynSso!.children.length, 1);
-    assert.strictEqual(ctx.elements.dynSso!.children[0]!.dataset.sso, 'g_entra');
-    assert.strictEqual(ctx.elements.dynSso!.children[0]!.className, 'ok');
-    assert.strictEqual(ctx.elements.pwWrap!.style.display, 'none');
-    assert.strictEqual(ctx.elements.pwNextBtn!.style.display, 'none');
-    assert.strictEqual(ctx.elements.p!.required, false);
-    assert.strictEqual(ctx.elements.ssoReqNote!.style.display, 'block');
+    assert.strictEqual(elDynSso.children.length, 1);
+    const entraBtn = must(elDynSso.children[0], 'entraBtn');
+    assert.strictEqual(entraBtn.dataset.sso, 'g_entra');
+    assert.strictEqual(entraBtn.className, 'ok');
+    assert.strictEqual(elPwWrap.style.display, 'none');
+    assert.strictEqual(elPwNextBtn.style.display, 'none');
+    assert.strictEqual(elP.required, false);
+    assert.strictEqual(elSsoReqNote.style.display, 'block');
 
     // 3. Stale out-of-order response is ignored
-    ctx.elements.u!.value = 'deferred-stale@hoa.example';
-    await ctx.elements.u!.trigger('blur');
-    ctx.elements.u!.value = 'deferred-fresh@hoa.example';
-    await ctx.elements.u!.trigger('blur');
+    elU.value = 'deferred-stale@hoa.example';
+    await elU.trigger('blur');
+    elU.value = 'deferred-fresh@hoa.example';
+    await elU.trigger('blur');
 
-    lookupResolvers.get('deferred-fresh@hoa.example')!({
+    must(lookupResolvers.get('deferred-fresh@hoa.example'), 'fresh resolver')({
       ok: true,
-      json: async () => ({ providers: [{ id: 'g_fresh', name: 'Fresh IdP' }], ssoRequired: false }),
+      json: () =>
+        Promise.resolve({ providers: [{ id: 'g_fresh', name: 'Fresh IdP' }], ssoRequired: false }),
     });
     await new Promise((r) => setImmediate(r));
-    lookupResolvers.get('deferred-stale@hoa.example')!({
+    must(lookupResolvers.get('deferred-stale@hoa.example'), 'stale resolver')({
       ok: true,
-      json: async () => ({ providers: [{ id: 'g_stale', name: 'Stale IdP' }], ssoRequired: true }),
+      json: () =>
+        Promise.resolve({ providers: [{ id: 'g_stale', name: 'Stale IdP' }], ssoRequired: true }),
     });
     await new Promise((r) => setImmediate(r));
 
-    assert.strictEqual(ctx.elements.dynSso!.children.length, 1);
-    assert.strictEqual(ctx.elements.dynSso!.children[0]!.dataset.sso, 'g_fresh');
-    assert.strictEqual(ctx.elements.pwWrap!.style.display, '', 'stale ssoRequired response is ignored');
+    assert.strictEqual(elDynSso.children.length, 1);
+    assert.strictEqual(must(elDynSso.children[0], 'fresh btn').dataset.sso, 'g_fresh');
+    assert.strictEqual(elPwWrap.style.display, '', 'stale ssoRequired response is ignored');
 
     // 4. Clearing #u restores password UI and removes dynamic SSO buttons
-    ctx.elements.u!.value = '   ';
-    await ctx.elements.u!.trigger('input');
-    assert.strictEqual(ctx.elements.dynSso!.children.length, 0);
-    assert.strictEqual(ctx.elements.pwWrap!.style.display, '');
-    assert.strictEqual(ctx.elements.pwNextBtn!.style.display, '');
-    assert.strictEqual(ctx.elements.p!.required, true);
-    assert.strictEqual(ctx.elements.ssoReqNote!.style.display, 'none');
+    elU.value = '   ';
+    await elU.trigger('input');
+    assert.strictEqual(elDynSso.children.length, 0);
+    assert.strictEqual(elPwWrap.style.display, '');
+    assert.strictEqual(elPwNextBtn.style.display, '');
+    assert.strictEqual(elP.required, true);
+    assert.strictEqual(elSsoReqNote.style.display, 'none');
 
     // 5. ssoRequired: true with zero static or dynamic SSO buttons never hides password login
     const noStaticCtx = runConsentScript(step1Html, {
       staticSsoIds: [],
-      fetchImpl: async () => ({ ok: true, json: async () => ({ providers: [], ssoRequired: true }) }),
+      fetchImpl: () =>
+        Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ providers: [], ssoRequired: true }),
+        }),
     });
-    noStaticCtx.elements.u!.value = 'nobody@hoa.example';
-    await noStaticCtx.elements.u!.trigger('blur');
+    const noStaticU = must(noStaticCtx.elements.u, 'noStatic u');
+    noStaticU.value = 'nobody@hoa.example';
+    await noStaticU.trigger('blur');
     await new Promise((r) => setImmediate(r));
-    assert.strictEqual(noStaticCtx.elements.pwWrap!.style.display, '');
-    assert.strictEqual(noStaticCtx.elements.pwNextBtn!.style.display, '');
-    assert.strictEqual(noStaticCtx.elements.p!.required, true);
-    assert.strictEqual(noStaticCtx.elements.ssoReqNote!.style.display, 'none');
+    assert.strictEqual(must(noStaticCtx.elements.pwWrap, 'noStatic pwWrap').style.display, '');
+    assert.strictEqual(must(noStaticCtx.elements.pwNextBtn, 'noStatic pwNextBtn').style.display, '');
+    assert.strictEqual(must(noStaticCtx.elements.p, 'noStatic p').required, true);
+    assert.strictEqual(must(noStaticCtx.elements.ssoReqNote, 'noStatic ssoReqNote').style.display, 'none');
   } finally {
     stop();
     await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
@@ -1657,6 +1686,7 @@ test('normalizeHostHeader parses domains, ports, and IPv6 while rejecting malfor
     hostname: '[::1]',
     port: '8081',
   });
+  assert.strictEqual(normalizeHostHeader('evil.example\x00'), null);
   assert.deepStrictEqual(normalizeHostHeader('[::1]'), {
     host: '[::1]',
     hostname: '[::1]',
@@ -1738,7 +1768,7 @@ test('Dynamic custom domain: per-origin OAuth metadata, ?domain= branding/SSO, f
     assert.strictEqual(prmRes.status, 200);
     const prm = prmRes.json<{ resource: string; authorization_servers: string[] }>();
     assert.strictEqual(prm.resource, `${customOrigin}/mcp`);
-    assert.strictEqual(new URL(prm.authorization_servers[0]!).origin, customOrigin);
+    assert.strictEqual(new URL(must(prm.authorization_servers[0], 'authorization_server')).origin, customOrigin);
 
     const unauthCustom = await rawHttpRequest(mcpPort, {
       method: 'POST',
@@ -1789,7 +1819,7 @@ test('Dynamic custom domain: per-origin OAuth metadata, ?domain= branding/SSO, f
       const setCookie = firstSetCookie(authRes.headers);
       const consentCookie = extractCookiePair(setCookie, 'dk_mcp_consent');
       assert.ok(consentCookie);
-      const consentId = consentPath.split('/').pop()!;
+      const consentId = must(consentPath.split('/').pop(), 'consentId');
       return { verifier, consentPath, consentId, consentCookie, setCookie };
     };
 
@@ -1870,8 +1900,7 @@ test('Dynamic custom domain: per-origin OAuth metadata, ?domain= branding/SSO, f
       }).toString(),
     });
     assert.strictEqual(approveRes.status, 302);
-    const customCode = new URL(String(approveRes.headers.location)).searchParams.get('code')!;
-    assert.ok(customCode);
+    const customCode = must(new URL(String(approveRes.headers.location)).searchParams.get('code'), 'customCode');
 
     // Legitimate token exchange on custom domain succeeds
     const tokenRes = await rawHttpRequest(mcpPort, {
@@ -1940,7 +1969,7 @@ test('Dynamic custom domain: per-origin OAuth metadata, ?domain= branding/SSO, f
       }).toString(),
     });
     assert.strictEqual(mixupApprove1.status, 302);
-    const mixupCode1 = new URL(String(mixupApprove1.headers.location)).searchParams.get('code')!;
+    const mixupCode1 = must(new URL(String(mixupApprove1.headers.location)).searchParams.get('code'), 'mixupCode1');
     const revokeBefore = api.state.revokeCalls.length;
 
     const mixupToken1 = await rawHttpRequest(mcpPort, {
@@ -1985,7 +2014,7 @@ test('Dynamic custom domain: per-origin OAuth metadata, ?domain= branding/SSO, f
       }).toString(),
     });
     assert.strictEqual(mixupApprove2.status, 302);
-    const mixupCode2 = new URL(String(mixupApprove2.headers.location)).searchParams.get('code')!;
+    const mixupCode2 = must(new URL(String(mixupApprove2.headers.location)).searchParams.get('code'), 'mixupCode2');
 
     const mixupToken2 = await rawHttpRequest(mcpPort, {
       method: 'POST',
@@ -2207,7 +2236,7 @@ test('OAuth bearer tokens are origin-bound on /mcp and fail closed when mcpGrant
     });
     assert.strictEqual(authRes.status, 302);
     const consentPath = String(authRes.headers.location || '');
-    const consentId = consentPath.split('/').pop()!;
+    const consentId = must(consentPath.split('/').pop(), 'consentId');
     const consentCookie = extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent');
     assert.ok(consentCookie);
 
@@ -2228,8 +2257,7 @@ test('OAuth bearer tokens are origin-bound on /mcp and fail closed when mcpGrant
     });
     assert.strictEqual(approveRes.status, 302);
     assert.strictEqual(api.state.lastMintBody?.origin, gateOrigin, 'mint-bearer sends normalized consent origin');
-    const code = new URL(String(approveRes.headers.location)).searchParams.get('code')!;
-    assert.ok(code);
+    const code = must(new URL(String(approveRes.headers.location)).searchParams.get('code'), 'code');
 
     const tokenRes = await rawHttpRequest(mcpPort, {
       method: 'POST',
@@ -2384,8 +2412,11 @@ test('OAuth consent Step 1 renders Resident Social Sign-In providers (with custo
       });
       assert.strictEqual(authRes.status, 302);
       const consentPath = String(authRes.headers.location || '');
-      const consentCookie = extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent')!;
-      return { consentPath, consentId: consentPath.split('/').pop()!, consentCookie };
+      const consentCookie = must(
+        extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent'),
+        'dk_mcp_consent cookie',
+      );
+      return { consentPath, consentId: must(consentPath.split('/').pop(), 'consentId'), consentCookie };
     };
 
     // 1. Hub renders both enabled social providers separately from Staff SSO
@@ -2442,20 +2473,20 @@ test('OAuth consent Step 1 renders Resident Social Sign-In providers (with custo
           });
           observedInitCookie = upstream.headers.get('set-cookie') || '';
           const payload = await upstream.json();
-          return { ok: upstream.ok, json: async () => payload };
+          return { ok: upstream.ok, json: () => Promise.resolve(payload) };
         }
-        return { ok: true, json: async () => ({ loggedIn: false }) };
+        return { ok: true, json: () => Promise.resolve({ loggedIn: false }) };
       },
     });
-    await harness.staticSocialBtns[0]!.trigger('click');
+    await must(harness.staticSocialBtns[0], 'staticSocialBtn').trigger('click');
     const startCall = socialCalls.find((c) => c.url === '/api/social/start');
     assert.ok(startCall, 'clicking social button calls POST /api/social/start');
     assert.strictEqual(startCall.init?.method, 'POST');
     assert.strictEqual(startCall.init?.credentials, 'same-origin');
     assert.deepStrictEqual(JSON.parse(startCall.init?.body || '{}'), { provider: 'google' });
-    assert.match(
+    assert.strictEqual(
       harness.documentObj.cookie,
-      new RegExp(`^dk_return_to=${encodeURIComponent(hubFlow.consentPath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; Path=/; Max-Age=600; SameSite=Lax; Secure$`),
+      `dk_return_to=${encodeURIComponent(hubFlow.consentPath)}; Path=/; Max-Age=600; SameSite=Lax; Secure`,
       'sets dk_return_to cookie pointing back to consent page',
     );
     assert.match(observedInitCookie, /dk_social_init=mock-init-binding/, 'same-origin /api/social/start delivers dk_social_init Set-Cookie');
@@ -2468,14 +2499,15 @@ test('OAuth consent Step 1 renders Resident Social Sign-In providers (with custo
       locationSearch: '',
       locationHash: '#social-error=Social%20sign-in%20is%20disabled%20for%20this%20gate.',
       locationPathname: hubFlow.consentPath,
-      fetchImpl: async (url) => {
+      fetchImpl: (url) => {
         errFetches.push(url);
-        return { ok: true, json: async () => ({ loggedIn: false }) };
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ loggedIn: false }) });
       },
     });
     await new Promise((r) => setImmediate(r));
-    assert.strictEqual(errHarness.elements.errBox!.style.display, 'block');
-    assert.strictEqual(errHarness.elements.errBox!.textContent, 'Social sign-in is disabled for this gate.');
+    const errBox = must(errHarness.elements.errBox, 'errBox');
+    assert.strictEqual(errBox.style.display, 'block');
+    assert.strictEqual(errBox.textContent, 'Social sign-in is disabled for this gate.');
     assert.deepStrictEqual(errHarness.replaceStateCalls, [hubFlow.consentPath]);
     assert.strictEqual(errFetches.includes('/api/session'), false, 'auto-probe skipped when #social-error= is present');
   } finally {
@@ -2559,8 +2591,11 @@ test('Authenticated social_resident session caps consent & mint-bearer to doorki
     });
     assert.strictEqual(authRes.status, 302);
     const consentPath = String(authRes.headers.location || '');
-    const consentId = consentPath.split('/').pop()!;
-    const consentCookie = extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent')!;
+    const consentId = must(consentPath.split('/').pop(), 'consentId');
+    const consentCookie = must(
+      extractCookiePair(firstSetCookie(authRes.headers), 'dk_mcp_consent'),
+      'dk_mcp_consent cookie',
+    );
 
     // 1. Step 2 consent page hides staff scopes & non-resident gates and shows hasHiddenStaffGates notice
     const step2Res = await rawHttpRequest(mcpPort, {
@@ -2570,7 +2605,7 @@ test('Authenticated social_resident session caps consent & mint-bearer to doorki
     assert.strictEqual(step2Res.status, 200);
     assert.match(step2Res.text, /Resident &middot; Social/, 'shows Resident Social badge');
     assert.match(step2Res.text, /Staff or admin gates on your account are hidden/, 'shows hasHiddenStaffGates banner');
-    assert.match(step2Res.text, new RegExp(`/oauth/consent/${consentId}\\?switch=1`), 'banner links to Switch account');
+    assert.ok(step2Res.text.includes(`/oauth/consent/${consentId}?switch=1`), 'banner links to Switch account');
     assert.doesNotMatch(step2Res.text, /name="allow_stage"/, 'never offers allow_stage checkbox');
     assert.doesNotMatch(step2Res.text, /name="allow_physical"/, 'never offers allow_physical checkbox');
     assert.match(step2Res.text, /value="5550100:0"/, 'shows eligible resident gate relay');
@@ -2604,7 +2639,7 @@ test('Authenticated social_resident session caps consent & mint-bearer to doorki
     assert.strictEqual(api.state.lastMintBody?.allowActivity, true);
     assert.strictEqual(api.state.lastMintBody?.origin, gateOrigin);
 
-    const code = new URL(String(approveRes.headers.location)).searchParams.get('code')!;
+    const code = must(new URL(String(approveRes.headers.location)).searchParams.get('code'), 'code');
     const tokenRes = await rawHttpRequest(mcpPort, {
       method: 'POST',
       path: '/token',
@@ -2807,7 +2842,7 @@ test('Consent page shows 1812 badge with 8-relay picker and clamps submitted rel
     assert.match(step2Html, /<span class="badge">1812<\/span>/, 'renders 1812 badge');
     assert.match(step2Html, /\(8 relays\)/, 'renders 1812 relay count');
     for (let r = 0; r < 8; r++) {
-      assert.match(step2Html, new RegExp(`value="5551812:${r}"`), `shows 1812 relay ${r}`);
+      assert.ok(step2Html.includes(`value="5551812:${r}"`), `shows 1812 relay ${r}`);
     }
     assert.doesNotMatch(step2Html, /value="5551812:8"/, 'hides 1812 relay 8');
     assert.doesNotMatch(step2Html, /value="5551812:9"/, 'hides 1812 relay 9');
@@ -3351,7 +3386,7 @@ test('Wave 2.5: OAuth uses real expiresAt from /api/session and /api/key-info, a
       },
       body: new URLSearchParams({ consent_id: flow.consentId, use_session: '1', decision: 'approve' }),
     });
-    const code = new URL(approveRes.headers.get('location')!).searchParams.get('code')!;
+    const code = must(new URL(must(approveRes.headers.get('location'), 'approve location')).searchParams.get('code'), 'code');
     const tokens = await (await fetch(asMeta.token_endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },

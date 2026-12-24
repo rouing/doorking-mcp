@@ -2022,7 +2022,9 @@ test('Wave 2: search_directory matches only masked phone/entryCode values; query
     const txJson = JSON.parse(getToolText(txRes)) as {
       hasMore: boolean; nextCursor: number | null; rows: Array<{ number: string }>;
     };
-    assert.strictEqual(new URL(seenDataUrls[0]!, 'http://127.0.0.1').searchParams.get('query'), '4321');
+    const firstDataUrl = seenDataUrls[0];
+    assert.ok(firstDataUrl);
+    assert.strictEqual(new URL(firstDataUrl, 'http://127.0.0.1').searchParams.get('query'), '4321');
     assert.strictEqual(txJson.rows.length, 1);
     assert.strictEqual(txJson.rows[0]?.number, '••••');
     assert.strictEqual(txJson.hasMore, true);

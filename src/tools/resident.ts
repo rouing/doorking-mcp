@@ -103,7 +103,7 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
         : st && st.busyReason === 'offline'
           ? 'Offline'
           : st && !st.available
-            ? `Busy${st.percent != null ? ` ${st.percent}%` : ''}`
+            ? `Busy${st.percent !== null ? ` ${st.percent}%` : ''}`
             : st && st.cooldownSeconds > 0
               ? `Wait ${st.cooldownSeconds}s`
               : 'Ready';
@@ -188,13 +188,13 @@ export function registerResidentTools(server: McpServer, client: DoorkingApiClie
           ? exact
           : candidates.filter((c) => c.relay.name.toLowerCase().includes(wantedRelay) || wantedRelay.includes(c.relay.name.toLowerCase()));
       }
-      if (!matched.length) {
+      const [target, ...others] = matched;
+      if (!target) {
         throw new Error(`No authorized entrance matched. Available: ${candidates.map((c) => `${c.relay.name} (${c.gate.gateName})`).join(', ')}`);
       }
-      if (matched.length > 1) {
+      if (others.length) {
         throw new Error(`Multiple entrances match; please specify gateName and relayName. Matches: ${matched.map((c) => `${c.relay.name} at ${c.gate.gateName}`).join(', ')}`);
       }
-      const target = matched[0]!;
       if (!target.gate.liveRelaysSupported) {
         throw new Error(liveRelaysUnsupportedMessage(
           target.gate.connType,

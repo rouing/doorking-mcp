@@ -8,6 +8,7 @@ import path from 'node:path';
 import type { McpPolicy } from './tools/common.ts';
 
 const pkgJson = JSON.parse(
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Static package.json path resolved relative to import.meta.url.
   fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 ) as { version: string };
 

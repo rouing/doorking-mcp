@@ -23,6 +23,9 @@
   "scripts": {
     "start": "node src/index.ts",
     "start:http": "node src/http.ts",
+    "lint": "eslint . --max-warnings=0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test"
   },
@@ -33,10 +36,17 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@rouing/doorking-protocol": "^1.2.0",
     "@types/express": "^5.0.6",
     "@types/node": "^24.19.2",
-    "typescript": "^7.0.2"
+    "@typescript/native": "npm:typescript@^7.0.2",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-security": "^4.2.1",
+    "prettier": "^3.10.3",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "^8.77.0"
   },
   "license": "MIT"
 }

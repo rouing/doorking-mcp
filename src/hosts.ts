@@ -52,7 +52,7 @@ const FETCH_TIMEOUT_MS = 5_000;
 export function normalizeHostHeader(raw: string | undefined): NormalizedHost | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 260 || /[\s/\\@?#,\x00-\x1f\x7f]/.test(trimmed)) {
+  if (!trimmed || trimmed.length > 260 || /[\s/\\@?#,\p{Cc}]/u.test(trimmed)) {
     return null;
   }
 

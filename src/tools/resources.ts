@@ -22,7 +22,7 @@ async function runResource<T>(uri: URL, fn: () => Promise<T>) {
       contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }],
     };
   } catch (err) {
-    throw new Error(formatErrorMessage(err));
+    throw new Error(formatErrorMessage(err), { cause: err });
   }
 }
 

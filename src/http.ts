@@ -360,6 +360,7 @@ function isDirectExecution(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Checks process.argv[1] to detect direct CLI execution.
     return import.meta.url === pathToFileURL(fs.realpathSync(entry)).href;
   } catch {
     return false;
