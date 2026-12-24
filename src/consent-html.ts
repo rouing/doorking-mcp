@@ -4,7 +4,12 @@
  * HTML templates for the two-step OAuth 2.1 consent UI (Step 1: DoorKing Sign-In, Step 2: Permissions & Relays).
  */
 
-import { liveRelaysUnavailableLabel, type ConnType, type LiveRelaysReason, type SystemFamily } from './client.ts';
+import {
+  liveRelaysUnavailableLabel,
+  type ConnType,
+  type LiveRelaysReason,
+  type SystemFamily,
+} from './client.ts';
 
 export interface PortalGateRelays {
   phone: string;
@@ -46,7 +51,10 @@ export interface ConsentPageParams {
 }
 
 export function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c));
+  return s.replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c,
+  );
 }
 
 function formatRedirectHost(redirectUri: string): string {
@@ -113,69 +121,94 @@ export function renderConsentPage(params: ConsentPageParams): string {
   const isSocialResident = authClass === 'social_resident';
   const effectiveResidentOnly = isResidentOnly || isSocialResident;
   const redirectHost = formatRedirectHost(redirectUri);
-  const stageChecked = !effectiveResidentOnly && allowWorkingCopyWrites && requestedScopes.includes('doorking:stage');
-  const physicalChecked = !effectiveResidentOnly && allowPhysical && requestedScopes.includes('doorking:physical');
+  const stageChecked =
+    !effectiveResidentOnly && allowWorkingCopyWrites && requestedScopes.includes('doorking:stage');
+  const physicalChecked =
+    !effectiveResidentOnly && allowPhysical && requestedScopes.includes('doorking:physical');
 
-  const stageBox = !effectiveResidentOnly && allowWorkingCopyWrites
-    ? `<label class="check"><input type="checkbox" name="allow_stage" value="1"${stageChecked ? ' checked' : ''}><span>Allow staging working-copy edits &amp; pulls (Admin/Editor)</span></label>`
-    : '';
-  const physicalBox = !effectiveResidentOnly && allowPhysical
-    ? `<label class="check"><input type="checkbox" name="allow_physical" value="1"${physicalChecked ? ' checked' : ''}><span>Allow physical gate Send &amp; timed relay control (Admin)</span></label>`
-    : '';
+  const stageBox =
+    !effectiveResidentOnly && allowWorkingCopyWrites
+      ? `<label class="check"><input type="checkbox" name="allow_stage" value="1"${stageChecked ? ' checked' : ''}><span>Allow staging working-copy edits &amp; pulls (Admin/Editor)</span></label>`
+      : '';
+  const physicalBox =
+    !effectiveResidentOnly && allowPhysical
+      ? `<label class="check"><input type="checkbox" name="allow_physical" value="1"${physicalChecked ? ' checked' : ''}><span>Allow physical gate Send &amp; timed relay control (Admin)</span></label>`
+      : '';
 
-  const ssoButtons = ssoProviders.map((p) => (
-    `<button type="button" class="alt" data-sso="${escapeHtml(p.id)}">Sign in with ${escapeHtml(p.name)}</button>`
-  )).join('');
+  const ssoButtons = ssoProviders
+    .map(
+      (p) =>
+        `<button type="button" class="alt" data-sso="${escapeHtml(p.id)}">Sign in with ${escapeHtml(p.name)}</button>`,
+    )
+    .join('');
 
   const socialSection = socialProviders.length
     ? `<div class="sep"><span>Resident Portal sign-in</span></div>
   <p class="hint">For residents only — grants Resident Portal access only.</p>
-  <div id="socialStack" class="stack">${socialProviders.map((p) => (
-      `<button type="button" class="social-btn" data-social="${escapeHtml(p.id)}" data-social-kind="${escapeHtml(p.kind)}" aria-label="Continue with ${escapeHtml(p.name)} (Resident Portal)">${renderSocialBadge(p.kind, p.name)}<span>Continue with ${escapeHtml(p.name)}</span></button>`
-    )).join('')}</div>`
+  <div id="socialStack" class="stack">${socialProviders
+    .map(
+      (p) =>
+        `<button type="button" class="social-btn" data-social="${escapeHtml(p.id)}" data-social-kind="${escapeHtml(p.kind)}" aria-label="Continue with ${escapeHtml(p.name)} (Resident Portal)">${renderSocialBadge(p.kind, p.name)}<span>Continue with ${escapeHtml(p.name)}</span></button>`,
+    )
+    .join('')}</div>`
     : '';
 
   const switchHref = `/oauth/consent/${escapeHtml(consentId)}?switch=1`;
-  const hiddenStaffNotice = isSocialResident && hasHiddenStaffGates
-    ? `<div class="notice" role="status"><strong>Resident Portal access only.</strong> Staff or admin gates on your account are hidden while signed in with a social provider. <a href="${switchHref}">Switch account</a> and sign in with your password, passkey, or staff SSO to grant staff gate permissions.</div>`
-    : (isSocialResident && requestedScopes.some((s) => s === 'doorking:stage' || s === 'doorking:physical')
-      ? `<div class="notice" role="status"><strong>Resident Portal access only.</strong> Social sign-in can only grant Resident Portal permissions (<code>doorking:portal</code>). <a href="${switchHref}">Switch account</a> for staff access.</div>`
-      : '');
+  const hiddenStaffNotice =
+    isSocialResident && hasHiddenStaffGates
+      ? `<div class="notice" role="status"><strong>Resident Portal access only.</strong> Staff or admin gates on your account are hidden while signed in with a social provider. <a href="${switchHref}">Switch account</a> and sign in with your password, passkey, or staff SSO to grant staff gate permissions.</div>`
+      : isSocialResident &&
+          requestedScopes.some((s) => s === 'doorking:stage' || s === 'doorking:physical')
+        ? `<div class="notice" role="status"><strong>Resident Portal access only.</strong> Social sign-in can only grant Resident Portal permissions (<code>doorking:portal</code>). <a href="${switchHref}">Switch account</a> for staff access.</div>`
+        : '';
 
-  const noEligibleResidentNotice = isSocialResident && !hasEligibleResidentGates
-    ? `<div class="notice" role="status">No Resident Portal gates are eligible for social sign-in on this account. <a href="${switchHref}">Switch account</a> to sign in with your password, passkey, or staff SSO.</div>`
-    : '';
+  const noEligibleResidentNotice =
+    isSocialResident && !hasEligibleResidentGates
+      ? `<div class="notice" role="status">No Resident Portal gates are eligible for social sign-in on this account. <a href="${switchHref}">Switch account</a> to sign in with your password, passkey, or staff SSO.</div>`
+      : '';
 
   const relaySection = portalRelays.length
-    ? `<div class="box"><div class="box-title">Gate entrances this AI client can open</div>${portalRelays.map((g) => {
-        const familyBadgeText = g.systemFamily === 'series1812'
-          ? '1812'
-          : (g.systemFamily === 'series4e' ? '4E' : '');
-        const badge = familyBadgeText ? ` <span class="badge">${familyBadgeText}</span>` : '';
-        const countLabel = g.systemFamily === 'series1812' && Array.isArray(g.openableRelays)
-          ? ` <span class="hint" style="display:inline;margin:0">(${g.openableRelays.length} relays)</span>`
-          : '';
-        const showHeader = portalRelays.length > 1 || Boolean(badge);
-        const unavailableText = g.liveRelaysMessage?.trim()
-          || (g.systemFamily
-            ? liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason)
-            : 'Live relay control is unavailable');
-        return `
+    ? `<div class="box"><div class="box-title">Gate entrances this AI client can open</div>${portalRelays
+        .map((g) => {
+          const familyBadgeText =
+            g.systemFamily === 'series1812' ? '1812' : g.systemFamily === 'series4e' ? '4E' : '';
+          const badge = familyBadgeText ? ` <span class="badge">${familyBadgeText}</span>` : '';
+          const countLabel =
+            g.systemFamily === 'series1812' && Array.isArray(g.openableRelays)
+              ? ` <span class="hint" style="display:inline;margin:0">(${g.openableRelays.length} relays)</span>`
+              : '';
+          const showHeader = portalRelays.length > 1 || Boolean(badge);
+          const unavailableText =
+            g.liveRelaysMessage?.trim() ||
+            (g.systemFamily
+              ? liveRelaysUnavailableLabel(g.connType, g.systemFamily, g.liveRelaysReason)
+              : 'Live relay control is unavailable');
+          return `
           ${showHeader ? `<div class="gate-lbl">${escapeHtml(g.siteName || g.phone)}${badge}${countLabel}</div>` : ''}
-          ${g.liveRelays === false
-            ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(unavailableText)}</p>`
-            : g.relays.map((r) => `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`).join('')}
+          ${
+            g.liveRelays === false
+              ? `<p class="hint">${showHeader ? '' : `${escapeHtml(g.siteName || g.phone)}: `}${escapeHtml(unavailableText)}</p>`
+              : g.relays
+                  .map(
+                    (r) =>
+                      `<label class="check compact"><input type="checkbox" name="relay" value="${escapeHtml(`${g.phone}:${r.relay}`)}"${!r.hidden ? ' checked' : ''}><span>${escapeHtml(r.name || `Relay ${r.relay}`)}</span></label>`,
+                  )
+                  .join('')
+          }
         `;
-      }).join('')}
+        })
+        .join('')}
         <label class="check compact" style="margin-top:8px;padding-top:8px;border-top:1px solid #334155"><input type="checkbox" name="allow_activity" value="1"><span>Allow viewing my recent gate activity</span></label>
       </div>`
-    : (isSocialResident && hasEligibleResidentGates
+    : isSocialResident && hasEligibleResidentGates
       ? `<div class="box"><div class="box-title">Resident Portal access</div><p class="hint" style="margin:0 0 8px">No gate entrances are currently enabled for remote opening on your resident gates.</p><label class="check compact"><input type="checkbox" name="allow_activity" value="1"><span>Allow viewing my recent gate activity</span></label></div>`
-      : '');
+      : '';
 
   const badgeHtml = isSocialResident
     ? ' <span class="badge">Resident &middot; Social</span>'
-    : (effectiveResidentOnly ? ' <span class="badge">Resident</span>' : '');
+    : effectiveResidentOnly
+      ? ' <span class="badge">Resident</span>'
+      : '';
   const approveDisabled = isSocialResident && !hasEligibleResidentGates ? ' disabled' : '';
 
   // Primary submit button is always FIRST in DOM order so pressing Enter triggers Authorize/Continue,

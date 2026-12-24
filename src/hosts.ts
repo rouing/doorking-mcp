@@ -88,7 +88,13 @@ export function normalizeHostHeader(raw: string | undefined): NormalizedHost | n
   } catch {
     return null;
   }
-  if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== '/' ||
+    parsed.search ||
+    parsed.hash
+  ) {
     return null;
   }
 
@@ -131,9 +137,12 @@ export class HostRegistry {
     const staticSet = new Set<string>();
     for (const raw of opts.staticAllowedHosts) {
       const trimmed = raw.trim();
-      const candidate = trimmed.includes(':') && !trimmed.startsWith('[') && trimmed.indexOf(':') !== trimmed.lastIndexOf(':')
-        ? `[${trimmed}]`
-        : trimmed;
+      const candidate =
+        trimmed.includes(':') &&
+        !trimmed.startsWith('[') &&
+        trimmed.indexOf(':') !== trimmed.lastIndexOf(':')
+          ? `[${trimmed}]`
+          : trimmed;
       const normalized = normalizeHostHeader(candidate);
       if (normalized) staticSet.add(normalized.hostname);
     }
@@ -173,13 +182,15 @@ export class HostRegistry {
 
   deriveOrigin(normalized: NormalizedHost): string {
     const matchesIssuerOrLoopback =
-      normalized.hostname === this.issuerHostname
-      || normalized.hostname === '127.0.0.1'
-      || normalized.hostname === 'localhost'
-      || normalized.hostname === '[::1]';
+      normalized.hostname === this.issuerHostname ||
+      normalized.hostname === '127.0.0.1' ||
+      normalized.hostname === 'localhost' ||
+      normalized.hostname === '[::1]';
     if (matchesIssuerOrLoopback) {
       const omitPort = !normalized.port || normalized.port === '443' || normalized.port === '80';
-      const authority = omitPort ? normalized.hostname : `${normalized.hostname}:${normalized.port}`;
+      const authority = omitPort
+        ? normalized.hostname
+        : `${normalized.hostname}:${normalized.port}`;
       return `${this.issuerUrl.protocol}//${authority}`;
     }
     return `https://${normalized.hostname}`;
@@ -205,14 +216,20 @@ export class HostRegistry {
         });
         if (!res.ok) {
           if (!this.stopped) {
-            logWarn('hosts', `Failed to refresh allowed hosts (HTTP ${res.status}); keeping last-known hosts`);
+            logWarn(
+              'hosts',
+              `Failed to refresh allowed hosts (HTTP ${res.status}); keeping last-known hosts`,
+            );
           }
           return false;
         }
         const data = (await res.json()) as { hosts?: unknown; gateDomains?: unknown };
         if (!data || typeof data !== 'object' || !Array.isArray(data.hosts)) {
           if (!this.stopped) {
-            logWarn('hosts', 'Invalid payload from /internal/allowed-hosts; keeping last-known hosts');
+            logWarn(
+              'hosts',
+              'Invalid payload from /internal/allowed-hosts; keeping last-known hosts',
+            );
           }
           return false;
         }
@@ -229,7 +246,8 @@ export class HostRegistry {
           for (const entry of data.gateDomains) {
             if (!entry || typeof entry !== 'object') continue;
             const rec = entry as { phone?: unknown; domain?: unknown; slug?: unknown };
-            if (typeof rec.domain !== 'string' || typeof rec.phone !== 'string' || !rec.phone) continue;
+            if (typeof rec.domain !== 'string' || typeof rec.phone !== 'string' || !rec.phone)
+              continue;
             const parsed = normalizeHostHeader(rec.domain);
             if (!parsed) continue;
             const slug = typeof rec.slug === 'string' && rec.slug ? rec.slug : null;

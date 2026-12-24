@@ -10,7 +10,10 @@ export function maskEntryCode(code: string | undefined | null): string {
   return clean ? '••••' : '';
 }
 
-export function maskPhone(areaCode: string | undefined | null, phone: string | undefined | null): string {
+export function maskPhone(
+  areaCode: string | undefined | null,
+  phone: string | undefined | null,
+): string {
   const digits = `${areaCode || ''}${phone || ''}`.replace(/\D/g, '');
   if (!digits) return '';
   if (digits.length <= 4) return '••••';
@@ -71,7 +74,9 @@ export function formatSensitiveResident(row: ResidentRow): Record<string, unknow
 }
 
 /** Returns a shallow copy of a portal request payload with phone, areaCode, and entryCode masked. */
-export function maskPortalRequestPayload(rawPayload: Record<string, unknown>): Record<string, unknown> {
+export function maskPortalRequestPayload(
+  rawPayload: Record<string, unknown>,
+): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...rawPayload };
   const hasPhone = typeof payload.phone === 'string' || typeof payload.phone === 'number';
   const hasAreaCode = typeof payload.areaCode === 'string' || typeof payload.areaCode === 'number';
@@ -96,7 +101,9 @@ export interface MaskHistoryOptions {
 
 function maskDeviceString(val: string | undefined): string | undefined {
   if (val === undefined) return undefined;
-  return val.startsWith('access_code:') ? `access_code:${maskEntryCode(val.slice('access_code:'.length))}` : val;
+  return val.startsWith('access_code:')
+    ? `access_code:${maskEntryCode(val.slice('access_code:'.length))}`
+    : val;
 }
 
 /** Masks sensitive fields inside history/diff arrays strictly by API `secret` flag and structured `fieldKey`. */
@@ -105,13 +112,17 @@ export function maskHistoryFields<T extends HistoryFieldDiff>(
   opts?: MaskHistoryOptions,
 ): T[] | undefined {
   if (!fields) return fields;
-  const isAccessCodeDiff = opts?.devType === 'access_code'
-    || fields.some((f) => f.fieldKey === 'devType' && (f.from === 'access_code' || f.to === 'access_code'))
-    || fields.some((f) => f.fieldKey === 'entryCode' && (Boolean(f.from) || Boolean(f.to)));
+  const isAccessCodeDiff =
+    opts?.devType === 'access_code' ||
+    fields.some(
+      (f) => f.fieldKey === 'devType' && (f.from === 'access_code' || f.to === 'access_code'),
+    ) ||
+    fields.some((f) => f.fieldKey === 'entryCode' && (Boolean(f.from) || Boolean(f.to)));
   return fields.map((f) => {
-    const isSecretEntry = f.secret === true
-      || f.fieldKey === 'entryCode'
-      || (f.fieldKey === 'deviceNumber' && isAccessCodeDiff);
+    const isSecretEntry =
+      f.secret === true ||
+      f.fieldKey === 'entryCode' ||
+      (f.fieldKey === 'deviceNumber' && isAccessCodeDiff);
     if (isSecretEntry) {
       return {
         ...f,
@@ -151,7 +162,9 @@ export function maskHistoryEvent<
     out.fields = maskHistoryFields(out.fields, opts);
   }
   if (Array.isArray(out.details)) {
-    out.details = out.details.map((d) => (Array.isArray(d.fields) ? { ...d, fields: maskHistoryFields(d.fields, opts) } : d));
+    out.details = out.details.map((d) =>
+      Array.isArray(d.fields) ? { ...d, fields: maskHistoryFields(d.fields, opts) } : d,
+    );
   }
   return out;
 }

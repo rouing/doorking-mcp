@@ -11,7 +11,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
-import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
+import type {
+  AuthorizationParams,
+  OAuthServerProvider,
+} from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import {
   InvalidGrantError,
   InvalidTokenError,
@@ -19,9 +22,24 @@ import {
   UnsupportedGrantTypeError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
-import type { GateInfo, KeyInfoReply, LiveRelaysReason, SessionInfoReply, SystemFamily } from './client.ts';
-import { renderConsentErrorPage, renderConsentPage, type PortalGateRelays, type SocialProviderInfo } from './consent-html.ts';
+import type {
+  OAuthClientInformationFull,
+  OAuthTokenRevocationRequest,
+  OAuthTokens,
+} from '@modelcontextprotocol/sdk/shared/auth.js';
+import type {
+  GateInfo,
+  KeyInfoReply,
+  LiveRelaysReason,
+  SessionInfoReply,
+  SystemFamily,
+} from './client.ts';
+import {
+  renderConsentErrorPage,
+  renderConsentPage,
+  type PortalGateRelays,
+  type SocialProviderInfo,
+} from './consent-html.ts';
 import { logError } from './logger.ts';
 
 interface PendingConsent {
@@ -174,7 +192,11 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown;
       if (!Array.isArray(raw)) return;
       for (const item of raw) {
-        if (item && typeof item === 'object' && typeof (item as { client_id?: unknown }).client_id === 'string') {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { client_id?: unknown }).client_id === 'string'
+        ) {
           const { authorized, ...client } = item as PersistedClient;
           this.clients.set(client.client_id, client);
           if (authorized === true) {
@@ -268,7 +290,9 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
     this.saveToDisk();
   }
 
-  registerClient(client: Omit<OAuthClientInformationFull, 'client_id' | 'client_id_issued_at'>): OAuthClientInformationFull {
+  registerClient(
+    client: Omit<OAuthClientInformationFull, 'client_id' | 'client_id_issued_at'>,
+  ): OAuthClientInformationFull {
     this.load();
     this.evictIfFull(MAX_CLIENTS);
     const full: OAuthClientInformationFull = {
@@ -376,7 +400,11 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     return constantTimeEquals(cookieVal, expectedBinding);
   }
 
-  authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+  authorize(
+    client: OAuthClientInformationFull,
+    params: AuthorizationParams,
+    res: Response,
+  ): Promise<void> {
     this.sweep();
     evictOldestIfFull(this.pending, MAX_PENDING);
     const consentId = crypto.randomBytes(16).toString('hex');
@@ -399,12 +427,18 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       expiresAt: Date.now() + CONSENT_TTL_MS,
     });
     applyConsentSecurityHeaders(res);
-    res.setHeader('Set-Cookie', this.consentCookieHeader(binding, Math.floor(CONSENT_TTL_MS / 1000), origin));
+    res.setHeader(
+      'Set-Cookie',
+      this.consentCookieHeader(binding, Math.floor(CONSENT_TTL_MS / 1000), origin),
+    );
     res.redirect(302, `/oauth/consent/${consentId}`);
     return Promise.resolve();
   }
 
-  private async fetchBrowserSession(cookieHeader: string | undefined, gateDomainHost?: string): Promise<BrowserSessionInfo> {
+  private async fetchBrowserSession(
+    cookieHeader: string | undefined,
+    gateDomainHost?: string,
+  ): Promise<BrowserSessionInfo> {
     try {
       const headers = {
         Accept: 'application/json',
@@ -417,7 +451,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         headers,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-      const data = await res.json().catch(() => ({})) as SessionInfoReply;
+      const data = (await res.json().catch(() => ({}))) as SessionInfoReply;
       const loggedIn = Boolean(res.ok && data.loggedIn && data.user);
       const authClass: 'full' | 'social_resident' =
         loggedIn && data.authClass === 'social_resident' ? 'social_resident' : 'full';
@@ -437,13 +471,15 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
             signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
           }).catch(() => null),
         ]);
-        const meData = meRes && meRes.ok
-          ? (await meRes.json().catch(() => ({})) as { portalRelays?: PortalGateRelays[] })
-          : {};
+        const meData =
+          meRes && meRes.ok
+            ? ((await meRes.json().catch(() => ({}))) as { portalRelays?: PortalGateRelays[] })
+            : {};
         if (Array.isArray(meData.portalRelays)) portalRelays = meData.portalRelays;
-        const gatesData = gatesRes && gatesRes.ok
-          ? (await gatesRes.json().catch(() => ({})) as { gates?: GateInfo[] })
-          : null;
+        const gatesData =
+          gatesRes && gatesRes.ok
+            ? ((await gatesRes.json().catch(() => ({}))) as { gates?: GateInfo[] })
+            : null;
         const gateList = gatesData && Array.isArray(gatesData.gates) ? gatesData.gates : null;
         const familyByPhone: Record<string, SystemFamily> = {};
         const connTypeByPhone: Record<string, GateInfo['connType']> = {};
@@ -455,10 +491,12 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           const phoneKey = g.phoneNumber.replace(/\D/g, '');
           if (!phoneKey) continue;
           if (!g.capabilities.liveRelays) unsupported.add(phoneKey);
-          if (g.capabilities.liveRelaysReason) liveRelaysReasonByPhone[phoneKey] = g.capabilities.liveRelaysReason;
-          const msg = g.role !== 'resident' && typeof g.capabilities.liveRelaysMessage === 'string'
-            ? g.capabilities.liveRelaysMessage.trim()
-            : '';
+          if (g.capabilities.liveRelaysReason)
+            liveRelaysReasonByPhone[phoneKey] = g.capabilities.liveRelaysReason;
+          const msg =
+            g.role !== 'resident' && typeof g.capabilities.liveRelaysMessage === 'string'
+              ? g.capabilities.liveRelaysMessage.trim()
+              : '';
           if (msg) liveRelaysMessageByPhone[phoneKey] = msg;
           familyByPhone[phoneKey] = g.systemFamily;
           connTypeByPhone[phoneKey] = g.connType;
@@ -472,9 +510,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           const liveRelaysReason = liveRelaysReasonByPhone[phoneKey] ?? g.liveRelaysReason;
           const liveRelaysMessage = liveRelaysMessageByPhone[phoneKey] ?? '';
           const openableRelays = openableRelaysByPhone[phoneKey] ?? g.openableRelays;
-          const relays = Array.isArray(g.relays) && Array.isArray(openableRelays)
-            ? g.relays.filter((r) => openableRelays.includes(r.relay))
-            : [];
+          const relays =
+            Array.isArray(g.relays) && Array.isArray(openableRelays)
+              ? g.relays.filter((r) => openableRelays.includes(r.relay))
+              : [];
           return {
             ...g,
             relays,
@@ -490,11 +529,19 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
           if (gateList) {
             const allowed = new Set(
               gateList
-                .filter((g) => g && g.role === 'resident' && typeof g.phoneNumber === 'string' && g.phoneNumber.trim())
+                .filter(
+                  (g) =>
+                    g &&
+                    g.role === 'resident' &&
+                    typeof g.phoneNumber === 'string' &&
+                    g.phoneNumber.trim(),
+                )
                 .map((g) => g.phoneNumber.replace(/\D/g, '')),
             );
             eligibleResidentPhones = [...allowed];
-            portalRelays = portalRelays.filter((g) => allowed.has(String(g.phone || '').replace(/\D/g, '')));
+            portalRelays = portalRelays.filter((g) =>
+              allowed.has(String(g.phone || '').replace(/\D/g, '')),
+            );
           } else {
             // Fail closed if eligible resident gates could not be verified.
             eligibleResidentPhones = [];
@@ -503,19 +550,22 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         }
       }
       const social: SocialProviderInfo[] = Array.isArray(data.social)
-        ? data.social.filter(
-            (p): p is SocialProviderInfo =>
-              Boolean(
-                p
-                && typeof p.id === 'string' && p.id
-                && typeof p.name === 'string' && p.name
-                && typeof p.kind === 'string' && p.kind,
-              ),
+        ? data.social.filter((p): p is SocialProviderInfo =>
+            Boolean(
+              p &&
+              typeof p.id === 'string' &&
+              p.id &&
+              typeof p.name === 'string' &&
+              p.name &&
+              typeof p.kind === 'string' &&
+              p.kind,
+            ),
           )
         : [];
-      const siteName = typeof data.branding?.siteName === 'string' && data.branding.siteName.trim()
-        ? data.branding.siteName.trim()
-        : undefined;
+      const siteName =
+        typeof data.branding?.siteName === 'string' && data.branding.siteName.trim()
+          ? data.branding.siteName.trim()
+          : undefined;
       return {
         loggedIn,
         user: data.user,
@@ -551,27 +601,41 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     const consentId = String(req.params.id || '');
     const consent = this.pending.get(consentId);
     if (!consent) {
-      res.status(400).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Authorization session expired. Restart sign-in from your MCP client.'),
-      );
+      res
+        .status(400)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentErrorPage(
+            'Authorization session expired. Restart sign-in from your MCP client.',
+          ),
+        );
       return;
     }
     const reqOrigin = this.requestOriginOf(res);
     if (reqOrigin !== consent.origin) {
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Invalid request origin.'),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(renderConsentErrorPage('Invalid request origin.'));
       return;
     }
     if (!this.hasValidConsentBinding(req, consent.binding)) {
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Invalid or missing authorization session cookie. Restart sign-in from your MCP client.'),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentErrorPage(
+            'Invalid or missing authorization session cookie. Restart sign-in from your MCP client.',
+          ),
+        );
       return;
     }
     const forceSwitch = req.query.switch === '1';
     const gateDomainHost = consent.isGateDomain ? consent.host : undefined;
-    const session = await this.fetchBrowserSession(forceSwitch ? undefined : req.headers.cookie, gateDomainHost);
+    const session = await this.fetchBrowserSession(
+      forceSwitch ? undefined : req.headers.cookie,
+      gateDomainHost,
+    );
     res.type('text/html; charset=utf-8').send(
       renderConsentPage({
         consentId,
@@ -584,9 +648,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         isResidentOnly: session.isResidentOnly,
         authClass: session.authClass,
         hasHiddenStaffGates: session.hasHiddenStaffGates,
-        hasEligibleResidentGates: session.authClass === 'social_resident'
-          ? (session.eligibleResidentPhones?.length ?? 0) > 0
-          : true,
+        hasEligibleResidentGates:
+          session.authClass === 'social_resident'
+            ? (session.eligibleResidentPhones?.length ?? 0) > 0
+            : true,
         portalRelays: session.portalRelays,
         ssoProviders: session.sso,
         socialProviders: session.social,
@@ -620,9 +685,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
     const reqOrigin = this.requestOriginOf(res);
     if (req.headers.origin !== reqOrigin) {
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Invalid request origin.'),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(renderConsentErrorPage('Invalid request origin.'));
       return;
     }
 
@@ -630,21 +696,32 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     const consentId = String(body.consent_id || '');
     const consent = this.pending.get(consentId);
     if (!consent) {
-      res.status(400).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Authorization session expired. Restart sign-in from your MCP client.'),
-      );
+      res
+        .status(400)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentErrorPage(
+            'Authorization session expired. Restart sign-in from your MCP client.',
+          ),
+        );
       return;
     }
     if (reqOrigin !== consent.origin || req.headers.origin !== consent.origin) {
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Invalid request origin.'),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(renderConsentErrorPage('Invalid request origin.'));
       return;
     }
     if (!this.hasValidConsentBinding(req, consent.binding)) {
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Invalid or missing authorization session cookie. Restart sign-in from your MCP client.'),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentErrorPage(
+            'Invalid or missing authorization session cookie. Restart sign-in from your MCP client.',
+          ),
+        );
       return;
     }
 
@@ -662,59 +739,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
 
     if (body.use_session !== '1') {
       const session = await this.fetchBrowserSession(undefined, gateDomainHost);
-      res.status(400).type('text/html; charset=utf-8').send(
-        renderConsentPage({
-          consentId,
-          clientName: consent.clientName,
-          redirectUri: consent.redirectUri,
-          requestedScopes: consent.requestedScopes,
-          allowWorkingCopyWrites: this.allowWorkingCopyWrites,
-          allowPhysical: this.allowPhysical,
-          ssoProviders: session.sso,
-          socialProviders: session.social,
-          siteName: session.siteName,
-          error: 'Sign in first before approving permissions.',
-        }),
-      );
-      return;
-    }
-
-    const browserSession = await this.fetchBrowserSession(req.headers.cookie, gateDomainHost);
-    if (browserSession.unreachable) {
-      res.status(502).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Could not reach DoorKing API. Please try again.'),
-      );
-      return;
-    }
-    if (!browserSession.loggedIn) {
-      res.status(401).type('text/html; charset=utf-8').send(
-        renderConsentPage({
-          consentId,
-          clientName: consent.clientName,
-          redirectUri: consent.redirectUri,
-          requestedScopes: consent.requestedScopes,
-          allowWorkingCopyWrites: this.allowWorkingCopyWrites,
-          allowPhysical: this.allowPhysical,
-          ssoProviders: browserSession.sso,
-          socialProviders: browserSession.social,
-          siteName: browserSession.siteName,
-          error: 'Your DoorKing session expired. Sign in below to continue.',
-        }),
-      );
-      return;
-    }
-
-    const isSocialResident = browserSession.authClass === 'social_resident';
-    const allowActivity = body.allow_activity === '1';
-    const rawGrantedRelays = this.parseGrantedRelays(body.relay, browserSession.openableRelaysByPhone);
-    for (const phone of browserSession.noLiveRelayPhones ?? []) delete rawGrantedRelays[phone];
-    let grantedRelays = rawGrantedRelays;
-    let requestedScopes: string[];
-
-    if (isSocialResident) {
-      const eligiblePhones = new Set(browserSession.eligibleResidentPhones ?? []);
-      if (eligiblePhones.size === 0) {
-        res.status(403).type('text/html; charset=utf-8').send(
+      res
+        .status(400)
+        .type('text/html; charset=utf-8')
+        .send(
           renderConsentPage({
             consentId,
             clientName: consent.clientName,
@@ -722,18 +750,81 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
             requestedScopes: consent.requestedScopes,
             allowWorkingCopyWrites: this.allowWorkingCopyWrites,
             allowPhysical: this.allowPhysical,
-            signedInUser: browserSession.user,
-            isResidentOnly: true,
-            authClass: 'social_resident',
-            hasHiddenStaffGates: browserSession.hasHiddenStaffGates,
-            hasEligibleResidentGates: false,
-            portalRelays: [],
+            ssoProviders: session.sso,
+            socialProviders: session.social,
+            siteName: session.siteName,
+            error: 'Sign in first before approving permissions.',
+          }),
+        );
+      return;
+    }
+
+    const browserSession = await this.fetchBrowserSession(req.headers.cookie, gateDomainHost);
+    if (browserSession.unreachable) {
+      res
+        .status(502)
+        .type('text/html; charset=utf-8')
+        .send(renderConsentErrorPage('Could not reach DoorKing API. Please try again.'));
+      return;
+    }
+    if (!browserSession.loggedIn) {
+      res
+        .status(401)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentPage({
+            consentId,
+            clientName: consent.clientName,
+            redirectUri: consent.redirectUri,
+            requestedScopes: consent.requestedScopes,
+            allowWorkingCopyWrites: this.allowWorkingCopyWrites,
+            allowPhysical: this.allowPhysical,
             ssoProviders: browserSession.sso,
             socialProviders: browserSession.social,
             siteName: browserSession.siteName,
-            error: 'No eligible Resident Portal gates are available for social sign-in. Switch account to sign in with password, passkey, or staff SSO.',
+            error: 'Your DoorKing session expired. Sign in below to continue.',
           }),
         );
+      return;
+    }
+
+    const isSocialResident = browserSession.authClass === 'social_resident';
+    const allowActivity = body.allow_activity === '1';
+    const rawGrantedRelays = this.parseGrantedRelays(
+      body.relay,
+      browserSession.openableRelaysByPhone,
+    );
+    for (const phone of browserSession.noLiveRelayPhones ?? []) delete rawGrantedRelays[phone];
+    let grantedRelays = rawGrantedRelays;
+    let requestedScopes: string[];
+
+    if (isSocialResident) {
+      const eligiblePhones = new Set(browserSession.eligibleResidentPhones ?? []);
+      if (eligiblePhones.size === 0) {
+        res
+          .status(403)
+          .type('text/html; charset=utf-8')
+          .send(
+            renderConsentPage({
+              consentId,
+              clientName: consent.clientName,
+              redirectUri: consent.redirectUri,
+              requestedScopes: consent.requestedScopes,
+              allowWorkingCopyWrites: this.allowWorkingCopyWrites,
+              allowPhysical: this.allowPhysical,
+              signedInUser: browserSession.user,
+              isResidentOnly: true,
+              authClass: 'social_resident',
+              hasHiddenStaffGates: browserSession.hasHiddenStaffGates,
+              hasEligibleResidentGates: false,
+              portalRelays: [],
+              ssoProviders: browserSession.sso,
+              socialProviders: browserSession.social,
+              siteName: browserSession.siteName,
+              error:
+                'No eligible Resident Portal gates are available for social sign-in. Switch account to sign in with password, passkey, or staff SSO.',
+            }),
+          );
         return;
       }
       grantedRelays = {};
@@ -742,8 +833,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       }
       requestedScopes = ['doorking:portal'];
     } else {
-      const grantStage = !browserSession.isResidentOnly && this.allowWorkingCopyWrites && body.allow_stage === '1';
-      const grantPhysical = !browserSession.isResidentOnly && this.allowPhysical && body.allow_physical === '1';
+      const grantStage =
+        !browserSession.isResidentOnly && this.allowWorkingCopyWrites && body.allow_stage === '1';
+      const grantPhysical =
+        !browserSession.isResidentOnly && this.allowPhysical && body.allow_physical === '1';
       const hasRelayGrant = Object.keys(grantedRelays).length > 0;
       requestedScopes = [
         'doorking:read',
@@ -772,68 +865,91 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
     } catch {
-      res.status(502).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Could not reach DoorKing API. Please try again.'),
-      );
+      res
+        .status(502)
+        .type('text/html; charset=utf-8')
+        .send(renderConsentErrorPage('Could not reach DoorKing API. Please try again.'));
       return;
     }
 
-    const data = await mintRes.json().catch(() => ({})) as {
-      error?: string; stepUp?: boolean; token?: string; user?: string; mcpGrant?: McpGrantData; expiresAt?: string | null;
+    const data = (await mintRes.json().catch(() => ({}))) as {
+      error?: string;
+      stepUp?: boolean;
+      token?: string;
+      user?: string;
+      mcpGrant?: McpGrantData;
+      expiresAt?: string | null;
     };
     if (mintRes.status === 403 && data.stepUp) {
       const session = await this.fetchBrowserSession(undefined, gateDomainHost);
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentPage({
-          consentId,
-          clientName: consent.clientName,
-          redirectUri: consent.redirectUri,
-          requestedScopes: consent.requestedScopes,
-          allowWorkingCopyWrites: this.allowWorkingCopyWrites,
-          allowPhysical: this.allowPhysical,
-          ssoProviders: session.sso,
-          socialProviders: session.social,
-          siteName: session.siteName,
-          error: data.error || 'Confirm with your passkey (or sign in again) to grant working-copy or physical gate permissions.',
-        }),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentPage({
+            consentId,
+            clientName: consent.clientName,
+            redirectUri: consent.redirectUri,
+            requestedScopes: consent.requestedScopes,
+            allowWorkingCopyWrites: this.allowWorkingCopyWrites,
+            allowPhysical: this.allowPhysical,
+            ssoProviders: session.sso,
+            socialProviders: session.social,
+            siteName: session.siteName,
+            error:
+              data.error ||
+              'Confirm with your passkey (or sign in again) to grant working-copy or physical gate permissions.',
+          }),
+        );
       return;
     }
     if (!mintRes.ok || !data.token || !data.user) {
       const session = await this.fetchBrowserSession(undefined, gateDomainHost);
-      res.status(mintRes.status === 403 ? 403 : 401).type('text/html; charset=utf-8').send(
-        renderConsentPage({
-          consentId,
-          clientName: consent.clientName,
-          redirectUri: consent.redirectUri,
-          requestedScopes: consent.requestedScopes,
-          allowWorkingCopyWrites: this.allowWorkingCopyWrites,
-          allowPhysical: this.allowPhysical,
-          ssoProviders: session.sso,
-          socialProviders: session.social,
-          siteName: session.siteName,
-          error: data.error || 'Your DoorKing session expired. Sign in below to continue.',
-        }),
-      );
+      res
+        .status(mintRes.status === 403 ? 403 : 401)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentPage({
+            consentId,
+            clientName: consent.clientName,
+            redirectUri: consent.redirectUri,
+            requestedScopes: consent.requestedScopes,
+            allowWorkingCopyWrites: this.allowWorkingCopyWrites,
+            allowPhysical: this.allowPhysical,
+            ssoProviders: session.sso,
+            socialProviders: session.social,
+            siteName: session.siteName,
+            error: data.error || 'Your DoorKing session expired. Sign in below to continue.',
+          }),
+        );
       return;
     }
 
-    const rawEffectiveScopes = data.mcpGrant?.scopes?.length ? data.mcpGrant.scopes : requestedScopes;
+    const rawEffectiveScopes = data.mcpGrant?.scopes?.length
+      ? data.mcpGrant.scopes
+      : requestedScopes;
     const effectiveScopes = isSocialResident
       ? rawEffectiveScopes.filter((s) => s === 'doorking:portal')
       : rawEffectiveScopes;
     if (effectiveScopes.length === 0) {
       this.revokeDksTokenBestEffort(data.token);
-      res.status(403).type('text/html; charset=utf-8').send(
-        renderConsentErrorPage('Social sign-in sessions are restricted to Resident Portal (doorking:portal) access.'),
-      );
+      res
+        .status(403)
+        .type('text/html; charset=utf-8')
+        .send(
+          renderConsentErrorPage(
+            'Social sign-in sessions are restricted to Resident Portal (doorking:portal) access.',
+          ),
+        );
       return;
     }
 
     const tokenExpiresAt = parseExpiresAtSeconds(data.expiresAt);
 
     this.pending.delete(consentId);
-    evictOldestIfFull(this.codes, MAX_CODES, (evicted) => this.revokeDksTokenBestEffort(evicted.dksToken));
+    evictOldestIfFull(this.codes, MAX_CODES, (evicted) =>
+      this.revokeDksTokenBestEffort(evicted.dksToken),
+    );
     const code = crypto.randomBytes(24).toString('base64url');
     this.codes.set(code, {
       clientId: consent.clientId,
@@ -856,7 +972,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     res.redirect(302, redirect.toString());
   }
 
-  challengeForAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string): Promise<string> {
+  challengeForAuthorizationCode(
+    client: OAuthClientInformationFull,
+    authorizationCode: string,
+  ): Promise<string> {
     this.sweep();
     const entry = this.codes.get(authorizationCode);
     if (!entry || entry.clientId !== client.client_id) {
@@ -880,21 +999,26 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     const currentTokenOrigin = this.requestOriginContext.getStore() ?? this.issuerUrl.origin;
     if (currentTokenOrigin !== entry.origin) {
       this.revokeDksTokenBestEffort(entry.dksToken);
-      return Promise.reject(new InvalidGrantError('Authorization code was issued for a different host'));
+      return Promise.reject(
+        new InvalidGrantError('Authorization code was issued for a different host'),
+      );
     }
     const singleRegisteredMatches =
-      redirectUri === undefined
-      && Array.isArray(client.redirect_uris)
-      && client.redirect_uris.length === 1
-      && client.redirect_uris[0] === entry.redirectUri;
+      redirectUri === undefined &&
+      Array.isArray(client.redirect_uris) &&
+      client.redirect_uris.length === 1 &&
+      client.redirect_uris[0] === entry.redirectUri;
     if (!singleRegisteredMatches && redirectUri !== entry.redirectUri) {
       this.revokeDksTokenBestEffort(entry.dksToken);
-      return Promise.reject(new InvalidGrantError('redirect_uri does not match authorization request'));
+      return Promise.reject(
+        new InvalidGrantError('redirect_uri does not match authorization request'),
+      );
     }
     this.clientsStore.markAuthorized(client.client_id);
-    const expiresIn = entry.tokenExpiresAt !== undefined
-      ? Math.max(0, entry.tokenExpiresAt - Math.floor(Date.now() / 1000))
-      : undefined;
+    const expiresIn =
+      entry.tokenExpiresAt !== undefined
+        ? Math.max(0, entry.tokenExpiresAt - Math.floor(Date.now() / 1000))
+        : undefined;
     return Promise.resolve({
       access_token: entry.dksToken,
       token_type: 'bearer',
@@ -904,7 +1028,11 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
   }
 
   exchangeRefreshToken(): Promise<OAuthTokens> {
-    return Promise.reject(new UnsupportedGrantTypeError('Refresh tokens are not enabled; re-authorize to obtain a new session token.'));
+    return Promise.reject(
+      new UnsupportedGrantTypeError(
+        'Refresh tokens are not enabled; re-authorize to obtain a new session token.',
+      ),
+    );
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -918,7 +1046,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (res.status >= 500) {
         throw new ServerError('Upstream DoorKing API unavailable');
       }
-      const data = await res.json().catch(() => ({})) as SessionInfoReply;
+      const data = (await res.json().catch(() => ({}))) as SessionInfoReply;
       if (!res.ok || !data.loggedIn || !data.user) {
         throw new InvalidTokenError('Session token is invalid or expired');
       }
@@ -927,7 +1055,11 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
         throw new InvalidTokenError('Session token is invalid or expired');
       }
       // Fail closed: OAuth session tokens MUST carry a persisted mcpGrant from /api/session/mint-bearer.
-      if (!data.mcpGrant || !Array.isArray(data.mcpGrant.scopes) || data.mcpGrant.scopes.length === 0) {
+      if (
+        !data.mcpGrant ||
+        !Array.isArray(data.mcpGrant.scopes) ||
+        data.mcpGrant.scopes.length === 0
+      ) {
         throw new InvalidTokenError('Session token does not carry an MCP OAuth grant');
       }
       const reqOrigin = this.requestOriginContext.getStore();
@@ -943,7 +1075,9 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       }
       return {
         token,
-        clientId: data.mcpGrant.clientName ? `mcp:${data.mcpGrant.clientName}` : `user:${data.user}`,
+        clientId: data.mcpGrant.clientName
+          ? `mcp:${data.mcpGrant.clientName}`
+          : `user:${data.user}`,
         scopes,
         expiresAt,
         extra: {
@@ -963,7 +1097,7 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (res.status >= 500) {
         throw new ServerError('Upstream DoorKing API unavailable');
       }
-      const data = await res.json().catch(() => ({})) as KeyInfoReply;
+      const data = (await res.json().catch(() => ({}))) as KeyInfoReply;
       if (!res.ok || !data.phone || !data.role) {
         throw new InvalidTokenError('API key is invalid or expired');
       }
@@ -972,8 +1106,13 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
       if (parsedExpiresAt !== undefined && parsedExpiresAt <= nowSec) {
         throw new InvalidTokenError('API key is invalid or expired');
       }
-      const hasWriteScope = !data.scopes || data.scopes.some((s) => s === 'directory:write' || s === 'settings:write' || s === 'gate:pull');
-      const hasPhysicalScope = !data.scopes || data.scopes.some((s) => s === 'gate:send' || s === 'relays:trigger');
+      const hasWriteScope =
+        !data.scopes ||
+        data.scopes.some(
+          (s) => s === 'directory:write' || s === 'settings:write' || s === 'gate:pull',
+        );
+      const hasPhysicalScope =
+        !data.scopes || data.scopes.some((s) => s === 'gate:send' || s === 'relays:trigger');
       const scopes = ['doorking:read'];
       if (data.role !== 'readonly' && this.allowWorkingCopyWrites && hasWriteScope) {
         scopes.push('doorking:stage');
@@ -994,7 +1133,10 @@ export class DoorkingOAuthProvider implements OAuthServerProvider {
     throw new InvalidTokenError('Unsupported or invalid bearer token');
   }
 
-  async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
+  async revokeToken(
+    _client: OAuthClientInformationFull,
+    request: OAuthTokenRevocationRequest,
+  ): Promise<void> {
     const token = request.token;
     if (token.startsWith('dks_')) {
       let res: globalThis.Response;

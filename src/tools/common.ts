@@ -36,12 +36,17 @@ export const MAX_LIMIT = 100;
 export const phoneField = z
   .string()
   .optional()
-  .describe('Gate phone number (digits). Optional if DOORKING_DEFAULT_GATE is set or only one gate is accessible.');
+  .describe(
+    'Gate phone number (digits). Optional if DOORKING_DEFAULT_GATE is set or only one gate is accessible.',
+  );
 
 export const directoryCodeField = z
   .string()
   .trim()
-  .regex(/^(?:\d{1,6}|dev-(?:5[1-9]|[6-9]\d|100))$/, 'Directory code must be digits or dev-51..dev-100');
+  .regex(
+    /^(?:\d{1,6}|dev-(?:5[1-9]|[6-9]\d|100))$/,
+    'Directory code must be digits or dev-51..dev-100',
+  );
 
 export function jsonResult(data: unknown) {
   return {
@@ -81,19 +86,25 @@ export function assertServerInitiated(gate: GateInfo): void {
 /** Refuses live relay operations when `capabilities.liveRelays` is false, including boardRevision guidance for staff. */
 export function assertLiveRelays(gate: GateInfo): void {
   if (!gate.capabilities.liveRelays) {
-    throw new Error(liveRelaysUnsupportedMessage(
-      gate.connType,
-      gate.systemFamily,
-      gate.capabilities.liveRelaysReason,
-      gate.boardRevision,
-      gate.capabilities.liveRelaysMessage,
-    ));
+    throw new Error(
+      liveRelaysUnsupportedMessage(
+        gate.connType,
+        gate.systemFamily,
+        gate.capabilities.liveRelaysReason,
+        gate.boardRevision,
+        gate.capabilities.liveRelaysMessage,
+      ),
+    );
   }
 }
 
 /** Maps the API's 409 `LIVE_RELAYS_UNAVAILABLE` refusal to a plain tool error message; rethrows anything else. */
 export function rethrowLiveRelayError(err: unknown): never {
-  if (err instanceof DoorkingApiError && err.status === 409 && err.code === 'LIVE_RELAYS_UNAVAILABLE') {
+  if (
+    err instanceof DoorkingApiError &&
+    err.status === 409 &&
+    err.code === 'LIVE_RELAYS_UNAVAILABLE'
+  ) {
     throw new Error(err.message);
   }
   throw err;
@@ -127,11 +138,16 @@ export async function fetchPendingDiff(
   try {
     const preview = await client.request<SendPreview>('GET', client.gatePath(phone, '/send'));
     const rawChanges = preview.changes || [];
-    const changes = opts?.includeSensitive ? rawChanges : rawChanges.map((c) => maskHistoryEvent(c));
+    const changes = opts?.includeSensitive
+      ? rawChanges
+      : rawChanges.map((c) => maskHistoryEvent(c));
     const rawBlockers = preview.profileBlockers ?? [];
-    const profileBlockers = opts?.includeSensitive ? rawBlockers : rawBlockers.map((c) => maskHistoryEvent(c));
+    const profileBlockers = opts?.includeSensitive
+      ? rawBlockers
+      : rawBlockers.map((c) => maskHistoryEvent(c));
     const changedBlocks = preview.changedBlocks || {};
-    const changeCount = rawChanges.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
+    const changeCount =
+      rawChanges.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
     return {
       hasPendingChanges: true,
       diffHash: hashSendPreview(preview),

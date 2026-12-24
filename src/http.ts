@@ -16,7 +16,10 @@ import { pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { MemoryStore, ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import {
+  getOAuthProtectedResourceMetadataUrl,
+  mcpAuthRouter,
+} from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { DoorkingApiClient } from './client.ts';
 import { loadHttpConfig } from './config.ts';
@@ -110,7 +113,10 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       const parsed = normalizeHostHeader(rawHost);
       res.status(403).json({
         jsonrpc: '2.0',
-        error: { code: -32000, message: parsed ? `Invalid Host: ${parsed.hostname}` : 'Invalid Host header' },
+        error: {
+          code: -32000,
+          message: parsed ? `Invalid Host: ${parsed.hostname}` : 'Invalid Host header',
+        },
         id: null,
       });
       return;
@@ -136,7 +142,10 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   const limiterStores: MemoryStore[] = [];
   let consentLimiter: express.RequestHandler | null = null;
   let approveLimiter: express.RequestHandler | null = null;
-  const createEndpointLimiter = (cfg: { windowMs: number; max: number }): express.RequestHandler => {
+  const createEndpointLimiter = (cfg: {
+    windowMs: number;
+    max: number;
+  }): express.RequestHandler => {
     const store = new MemoryStore();
     limiterStores.push(store);
     return rateLimit({
@@ -150,12 +159,14 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       message: { error: 'Too many requests, please try again later.' },
     });
   };
-  const getConsentLimiter = (): express.RequestHandler => (
-    consentLimiter ??= createEndpointLimiter(opts.consentRateLimit ?? { windowMs: 15 * 60_000, max: 60 })
-  );
-  const getApproveLimiter = (): express.RequestHandler => (
-    approveLimiter ??= createEndpointLimiter(opts.approveRateLimit ?? { windowMs: 15 * 60_000, max: 30 })
-  );
+  const getConsentLimiter = (): express.RequestHandler =>
+    (consentLimiter ??= createEndpointLimiter(
+      opts.consentRateLimit ?? { windowMs: 15 * 60_000, max: 60 },
+    ));
+  const getApproveLimiter = (): express.RequestHandler =>
+    (approveLimiter ??= createEndpointLimiter(
+      opts.approveRateLimit ?? { windowMs: 15 * 60_000, max: 30 },
+    ));
 
   // Bounded LRU cache of per-origin OAuth 2.1 routers + Bearer auth middlewares sharing the single provider.
   const originHandlersCache = new Map<string, OriginHandlers>();
@@ -212,7 +223,11 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
   });
 
   // Consent page (checks existing same-origin DoorKing session cookie + offers Passkey & SSO) and form submission.
-  app.get('/oauth/consent/:id', (req, res, next) => getConsentLimiter()(req, res, next), (req, res) => provider.renderConsentRequest(req, res));
+  app.get(
+    '/oauth/consent/:id',
+    (req, res, next) => getConsentLimiter()(req, res, next),
+    (req, res) => provider.renderConsentRequest(req, res),
+  );
   app.post(
     '/oauth/approve',
     (req, res, next) => getApproveLimiter()(req, res, next),
@@ -242,18 +257,24 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
-    const isResidentOnly = auth.extra?.isResidentOnly === true || auth.extra?.authClass === 'social_resident';
+    const isResidentOnly =
+      auth.extra?.isResidentOnly === true || auth.extra?.authClass === 'social_resident';
     const mcpGrant = (auth.extra?.mcpGrant as McpGrantData | undefined) || undefined;
     const effectivePolicy: McpPolicy = {
-      allowWorkingCopyWrites: !isResidentOnly && opts.policy.allowWorkingCopyWrites && auth.scopes.includes('doorking:stage'),
-      allowPhysical: !isResidentOnly && opts.policy.allowPhysical && auth.scopes.includes('doorking:physical'),
+      allowWorkingCopyWrites:
+        !isResidentOnly &&
+        opts.policy.allowWorkingCopyWrites &&
+        auth.scopes.includes('doorking:stage'),
+      allowPhysical:
+        !isResidentOnly && opts.policy.allowPhysical && auth.scopes.includes('doorking:physical'),
       residentOnly: isResidentOnly,
       grantedRelays: mcpGrant?.relays,
       allowResidentActivity: mcpGrant?.allowActivity === true,
     };
-    const defaultGate = typeof auth.extra?.gatePhone === 'string' && auth.extra.gatePhone
-      ? auth.extra.gatePhone
-      : opts.defaultGate;
+    const defaultGate =
+      typeof auth.extra?.gatePhone === 'string' && auth.extra.gatePhone
+        ? auth.extra.gatePhone
+        : opts.defaultGate;
     const client = new DoorkingApiClient({
       baseUrl: opts.apiBaseUrl,
       token: auth.token,
@@ -321,7 +342,9 @@ export interface HttpMcpServerHandle {
   provider: DoorkingOAuthProvider;
 }
 
-export function createDoorkingHttpServer(opts: HttpMcpServerOptions & { port: number }): HttpMcpServerHandle {
+export function createDoorkingHttpServer(
+  opts: HttpMcpServerOptions & { port: number },
+): HttpMcpServerHandle {
   const host = opts.host || '127.0.0.1';
   const { app, provider, start: startApp, stop: stopApp } = createDoorkingHttpApp(opts);
   const server = http.createServer(app);

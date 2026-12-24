@@ -82,8 +82,9 @@ export function loadHttpConfig(): Readonly<HttpConfig> {
       .filter(Boolean),
   );
   const trustProxy = optionalBoolEnv('MCP_TRUST_PROXY');
-  const clientsFile = (process.env.MCP_CLIENTS_FILE || '').trim()
-    || path.resolve(process.cwd(), 'data', 'oauth-clients.json');
+  const clientsFile =
+    (process.env.MCP_CLIENTS_FILE || '').trim() ||
+    path.resolve(process.cwd(), 'data', 'oauth-clients.json');
   const iconUrl = (process.env.MCP_ICON_URL || '').trim() || undefined;
   const policy: Readonly<McpPolicy> = Object.freeze({
     allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),

@@ -48,9 +48,17 @@ export const CONN_TYPE_LABELS: Record<ConnType, string> = {
 };
 
 /** Admin-only link details that must never reach an MCP client, even if an API reply includes them. */
-const LINK_TARGET_FIELDS = ['netHost', 'netPort', 'serialDevice', 'serialBaud', 'dksPhone', 'bridgeDevice'] as const;
+const LINK_TARGET_FIELDS = [
+  'netHost',
+  'netPort',
+  'serialDevice',
+  'serialBaud',
+  'dksPhone',
+  'bridgeDevice',
+] as const;
 
-export const LIVE_RELAYS_UNSUPPORTED = 'Live relay control is not supported for IM Server Modem connections.';
+export const LIVE_RELAYS_UNSUPPORTED =
+  'Live relay control is not supported for IM Server Modem connections.';
 
 export const LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED =
   'Server-side live relays are not available for Local RS-232 gates. Plug in via Web Serial from a desktop browser to test relays on-site.';
@@ -98,7 +106,10 @@ export function liveRelaysUnsupportedMessage(
 ): string {
   if (liveRelaysReason === 'boardRevision') {
     if (boardRevision) {
-      return liveRelaysMessage || `Live relay control is unavailable for board revision ${boardRevision}. Update the board revision under Gate connection in System Settings if the hardware was upgraded.`;
+      return (
+        liveRelaysMessage ||
+        `Live relay control is unavailable for board revision ${boardRevision}. Update the board revision under Gate connection in System Settings if the hardware was upgraded.`
+      );
     }
     return BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT;
   }
@@ -111,7 +122,9 @@ export function liveRelaysUnsupportedMessage(
     if (connType === 'rs232') return RS232_1812_LIVE_RELAYS_UNSUPPORTED;
     return LIVE_RELAYS_UNSUPPORTED;
   }
-  return connType === 'local_serial' ? LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED : LIVE_RELAYS_UNSUPPORTED;
+  return connType === 'local_serial'
+    ? LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED
+    : LIVE_RELAYS_UNSUPPORTED;
 }
 
 export function liveRelaysUnavailableLabel(
@@ -126,7 +139,8 @@ export function liveRelaysUnavailableLabel(
     return `Not supported on ${SYSTEM_FAMILY_BADGES[systemFamily]}`;
   }
   if (connType === 'local_serial') return 'Not supported on Local RS-232 (Web Serial)';
-  if (systemFamily === 'series1812' && connType === 'rs232') return 'Not supported on RS-232 Direct (1812)';
+  if (systemFamily === 'series1812' && connType === 'rs232')
+    return 'Not supported on RS-232 Direct (1812)';
   return 'Not supported on IM Server Modem';
 }
 
@@ -423,7 +437,11 @@ export class DoorkingApiClient {
     return this.token.startsWith('dkg_');
   }
 
-  async request<T = Record<string, unknown>>(method: HttpMethod, urlPath: string, body?: unknown): Promise<T> {
+  async request<T = Record<string, unknown>>(
+    method: HttpMethod,
+    urlPath: string,
+    body?: unknown,
+  ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref();
@@ -440,9 +458,12 @@ export class DoorkingApiClient {
         body: sendBody ? JSON.stringify(body ?? {}) : undefined,
         signal: controller.signal,
       });
-      const data = await res.json().catch(() => ({})) as Record<string, unknown>;
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok) {
-        const msg = typeof data.error === 'string' ? data.error : `HTTP ${res.status} on ${method} ${urlPath}`;
+        const msg =
+          typeof data.error === 'string'
+            ? data.error
+            : `HTTP ${res.status} on ${method} ${urlPath}`;
         throw new DoorkingApiError(msg, res.status, data);
       }
       return data as T;
@@ -461,7 +482,9 @@ export class DoorkingApiClient {
       this.resolvedKeyGate = cleanPhone(info.phone);
       return this.resolvedKeyGate;
     }
-    throw new Error('Pass the "phone" parameter or set DOORKING_DEFAULT_GATE when using a per-gate API key.');
+    throw new Error(
+      'Pass the "phone" parameter or set DOORKING_DEFAULT_GATE when using a per-gate API key.',
+    );
   }
 
   async resolveGate(phone?: string): Promise<string> {
@@ -473,7 +496,9 @@ export class DoorkingApiClient {
       const first = gates[0];
       if (gates.length === 1 && first) return cleanPhone(first.phoneNumber || '');
       if (gates.length > 1) {
-        throw new Error(`Multiple gates available (${gates.map((g) => g.phoneNumber).join(', ')}); pass the "phone" parameter.`);
+        throw new Error(
+          `Multiple gates available (${gates.map((g) => g.phoneNumber).join(', ')}); pass the "phone" parameter.`,
+        );
       }
       throw new Error('No gates are accessible for this account.');
     }

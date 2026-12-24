@@ -42,7 +42,16 @@ export default defineConfig(
           allowForKnownSafeCalls: [
             {
               from: 'package',
-              name: ['test', 'describe', 'it', 'suite', 'before', 'after', 'beforeEach', 'afterEach'],
+              name: [
+                'test',
+                'describe',
+                'it',
+                'suite',
+                'before',
+                'after',
+                'beforeEach',
+                'afterEach',
+              ],
               package: 'node:test',
             },
           ],

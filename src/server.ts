@@ -28,8 +28,7 @@ const EMBEDDED_GATE_ICON_SVG =
   '<path d="M166 230v170M211 214v186M256 208v192M301 214v186M346 230v170"/>' +
   '</g></svg>';
 
-const EMBEDDED_GATE_ICON_DATA_URI =
-  `data:image/svg+xml;base64,${Buffer.from(EMBEDDED_GATE_ICON_SVG, 'utf8').toString('base64')}`;
+const EMBEDDED_GATE_ICON_DATA_URI = `data:image/svg+xml;base64,${Buffer.from(EMBEDDED_GATE_ICON_SVG, 'utf8').toString('base64')}`;
 
 interface McpIcon {
   src: string;
