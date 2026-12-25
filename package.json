@@ -14,20 +14,26 @@
     "registry": "https://npm.pkg.github.com"
   },
   "files": [
-    "src/"
+    "dist/",
+    "LICENSE",
+    "README.md"
   ],
   "bin": {
-    "doorking-mcp": "./src/index.ts",
-    "doorking-mcp-http": "./src/http.ts"
+    "doorking-mcp": "./dist/index.js",
+    "doorking-mcp-http": "./dist/http.js"
   },
   "scripts": {
+    "clean": "rm -rf dist",
+    "build": "tsc -p tsconfig.build.json",
     "start": "node src/index.ts",
     "start:http": "node src/http.ts",
     "lint": "eslint . --max-warnings=0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test"
+    "test": "node --test",
+    "prepack": "npm run clean && npm run build",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

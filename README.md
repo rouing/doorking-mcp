@@ -148,6 +148,7 @@ Run `chmod 600 ~/.npmrc`. The repo-local `.npmrc` already sets `@rouing:registry
 git clone https://github.com/rouing/doorking-mcp.git
 cd doorking-mcp
 npm install
+npm run build
 ```
 
 ## Usage
