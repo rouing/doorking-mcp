@@ -9,6 +9,7 @@ import {
   CONN_TYPE_LABELS,
   liveRelaysUnavailableLabel,
   liveRelaysUnsupportedMessage,
+  normalizeGateCapabilities,
   type ConnType,
   type DoorkingApiClient,
   type GateCapabilities,
@@ -23,7 +24,7 @@ interface PortalMeLite {
     siteName: string;
     systemFamily?: SystemFamily;
     connType?: ConnType;
-    capabilities?: Partial<GateCapabilities>;
+    capabilities: GateCapabilities;
   };
   unit: { directoryCode: string; name: string };
   portal: {
@@ -37,10 +38,13 @@ interface PortalMeLite {
 interface PortalStatusLite {
   available: boolean;
   busyReason?: string;
-  percent: number | null;
+  percent?: number | null;
   cooldownSeconds: number;
   liveRelaysSupported?: boolean;
 }
+
+type StatusFetch =
+  { kind: 'skipped' } | { kind: 'ok'; status: PortalStatusLite } | { kind: 'error' };
 
 interface GrantedEntrance {
   phone: string;
@@ -65,6 +69,19 @@ interface ActivityGate {
   unitCode: string;
 }
 
+export function normalizePortalMe(raw: PortalMeLite, fallbackFamily: SystemFamily): PortalMeLite {
+  return {
+    ...raw,
+    gate: {
+      ...raw.gate,
+      capabilities: normalizeGateCapabilities(
+        raw.gate?.capabilities,
+        raw.gate?.systemFamily ?? fallbackFamily,
+      ),
+    },
+  };
+}
+
 export function hasGrantedRelays(policy: McpPolicy): boolean {
   return Boolean(
     policy.grantedRelays && Object.values(policy.grantedRelays).some((list) => list.length > 0),
@@ -86,10 +103,11 @@ export function registerResidentTools(
         if (!phone) return null;
         const granted = policy.grantedRelays?.[phone];
         if (policy.grantedRelays && (!granted || !granted.length)) return null;
-        const me = await client
+        const rawMe = await client
           .request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`)
           .catch(() => null);
-        if (!me) return null;
+        if (!rawMe) return null;
+        const me = normalizePortalMe(rawMe, g.systemFamily);
         const capable = g.capabilities.liveRelays;
         if (capable && !me.portal.buzzEnabled) return null;
         const connType = g.connType;
@@ -101,33 +119,49 @@ export function registerResidentTools(
           granted ? allRelays.filter((r) => granted.includes(r.relay)) : me.portal.buzzRelayLabels
         ).filter((r) => openableRelays.includes(r.relay));
         if (!allowedRelays.length) return null;
-        const st =
+        const statusFetch: StatusFetch =
           includeStatus && capable
             ? await client
-                .request<PortalStatusLite>(
-                  'GET',
-                  `/api/portal/gates/${encodeURIComponent(phone)}/status`,
-                )
-                .catch(() => null)
-            : null;
+                .request<unknown>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/status`)
+                .then((s): StatusFetch => {
+                  if (
+                    typeof s === 'object' &&
+                    s !== null &&
+                    !Array.isArray(s) &&
+                    typeof (s as Record<string, unknown>).available === 'boolean' &&
+                    typeof (s as Record<string, unknown>).cooldownSeconds === 'number' &&
+                    Number.isFinite((s as Record<string, unknown>).cooldownSeconds)
+                  ) {
+                    return { kind: 'ok', status: s as PortalStatusLite };
+                  }
+                  return { kind: 'error' };
+                })
+                .catch((): StatusFetch => ({ kind: 'error' }))
+            : { kind: 'skipped' };
+        const st = statusFetch.kind === 'ok' ? statusFetch.status : null;
         const liveRelaysSupported = capable && st?.liveRelaysSupported !== false;
         const liveRelaysReason = g.capabilities.liveRelaysReason;
         const status = !liveRelaysSupported
           ? liveRelaysUnavailableLabel(connType, systemFamily, liveRelaysReason)
-          : st && st.busyReason === 'offline'
-            ? 'Offline'
-            : st && !st.available
-              ? `Busy${st.percent !== null ? ` ${st.percent}%` : ''}`
-              : st && st.cooldownSeconds > 0
-                ? `Wait ${st.cooldownSeconds}s`
-                : 'Ready';
+          : statusFetch.kind === 'error'
+            ? 'Unknown'
+            : st && st.busyReason === 'offline'
+              ? 'Offline'
+              : st && !st.available
+                ? `Busy${typeof st.percent === 'number' && Number.isFinite(st.percent) ? ` ${st.percent}%` : ''}`
+                : st && st.cooldownSeconds > 0
+                  ? `Wait ${st.cooldownSeconds}s`
+                  : 'Ready';
         return {
           phone,
           gateName: me.gate.siteName || g.siteName || phone,
           unitCode: me.unit.directoryCode,
           systemFamily,
           maxRelays,
-          available: liveRelaysSupported && (st ? st.available && st.cooldownSeconds === 0 : true),
+          available:
+            liveRelaysSupported &&
+            statusFetch.kind !== 'error' &&
+            (st ? st.available && st.cooldownSeconds === 0 : true),
           status,
           cooldownSeconds: st?.cooldownSeconds ?? 0,
           requirePasskey: me.portal.requirePasskeyForBuzz,
@@ -148,10 +182,11 @@ export function registerResidentTools(
       gates.map(async (g): Promise<ActivityGate | null> => {
         const phone = g.phoneNumber;
         if (!phone) return null;
-        const me = await client
+        const rawMe = await client
           .request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`)
           .catch(() => null);
-        if (!me || !me.unit?.directoryCode) return null;
+        if (!rawMe || !rawMe.unit?.directoryCode) return null;
+        const me = normalizePortalMe(rawMe, g.systemFamily);
         return {
           phone,
           gateName: me.gate.siteName || g.siteName || phone,

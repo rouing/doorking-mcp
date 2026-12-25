@@ -149,7 +149,88 @@ export type NormalizedGateInfo = GateInfo & {
   connTypeLabel: string;
 };
 
-/** Strips direct-link target fields and attaches display labels while preserving server-published capabilities as-is. */
+const isSystemFamily = (value: unknown): value is SystemFamily =>
+  typeof value === 'string' && Object.hasOwn(SYSTEM_FAMILY_LABELS, value);
+const isConnType = (value: unknown): value is ConnType =>
+  typeof value === 'string' && Object.hasOwn(CONN_TYPE_LABELS, value);
+const isAreaCodeMode = (value: unknown): value is 10 | 255 => value === 10 || value === 255;
+const boolOrFalse = (value: unknown): boolean => value === true;
+const countOrZero = (value: unknown): number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+
+/**
+ * Local fail-closed mirror of `@rouing/doorking-protocol`'s `normalizeGateCapabilities`
+ * so `mcp/` keeps protocol as a type-only devDependency (secret-free `npm ci --omit=dev` Docker build).
+ * Verified for exact parity in `test/mcp.test.ts`.
+ */
+export function normalizeGateCapabilities(
+  raw?: Partial<GateCapabilities> | null,
+  fallbackFamily?: SystemFamily,
+): GateCapabilities {
+  const input = raw && typeof raw === 'object' ? raw : ({} as Partial<GateCapabilities>);
+  const systemFamily: SystemFamily = isSystemFamily(input.systemFamily)
+    ? input.systemFamily
+    : isSystemFamily(fallbackFamily)
+      ? fallbackFamily
+      : 'series30';
+  const liveRelaysReason =
+    input.liveRelaysReason === 'connection' ||
+    input.liveRelaysReason === 'family' ||
+    input.liveRelaysReason === 'boardRevision'
+      ? input.liveRelaysReason
+      : undefined;
+  const out: GateCapabilities = {
+    systemFamily,
+    liveRelays: boolOrFalse(input.liveRelays),
+    fullImageSync: boolOrFalse(input.fullImageSync),
+    incrementalTransactions: boolOrFalse(input.incrementalTransactions),
+    serverInitiated: boolOrFalse(input.serverInitiated),
+    maxRelays: countOrZero(input.maxRelays),
+    builtInRelays: countOrZero(input.builtInRelays),
+    maxDirectorySlots: countOrZero(input.maxDirectorySlots),
+    imageSizeBytes: countOrZero(input.imageSizeBytes),
+    writesEnabled: boolOrFalse(input.writesEnabled),
+    supportsTracker: boolOrFalse(input.supportsTracker),
+    supportsElevators: boolOrFalse(input.supportsElevators),
+    supportsApb: boolOrFalse(input.supportsApb),
+    supportsAreaCodes: boolOrFalse(input.supportsAreaCodes),
+    supportsDirDigits: boolOrFalse(input.supportsDirDigits),
+    supportsHiddenDirectory: boolOrFalse(input.supportsHiddenDirectory),
+    supportsFlashCodes: boolOrFalse(input.supportsFlashCodes),
+    supportsCallForward: boolOrFalse(input.supportsCallForward),
+    supportsDnd: boolOrFalse(input.supportsDnd),
+    supportsBoardEmail: boolOrFalse(input.supportsBoardEmail),
+    supportsDeviceTypes: boolOrFalse(input.supportsDeviceTypes),
+    supportsResidentTimeZones: boolOrFalse(input.supportsResidentTimeZones),
+    entryCodeDigits:
+      input.entryCodeDigits === 4 || input.entryCodeDigits === 5 ? input.entryCodeDigits : 0,
+    allowedConnTypes: Array.isArray(input.allowedConnTypes)
+      ? input.allowedConnTypes.filter(isConnType)
+      : [],
+    areaCodeModes: Array.isArray(input.areaCodeModes)
+      ? input.areaCodeModes.filter(isAreaCodeMode)
+      : [],
+    supportsOutsideLineDigit: boolOrFalse(input.supportsOutsideLineDigit),
+    supportsDownloadStamps: boolOrFalse(input.supportsDownloadStamps),
+    supportsMemPlus: boolOrFalse(input.supportsMemPlus),
+    supportsRelay0: boolOrFalse(input.supportsRelay0),
+    supportsCards: boolOrFalse(input.supportsCards),
+    supportsSecurityLevels: boolOrFalse(input.supportsSecurityLevels),
+    serialBauds: Array.isArray(input.serialBauds)
+      ? input.serialBauds.filter(
+          (value): value is number =>
+            typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
+        )
+      : [],
+    localRelays: boolOrFalse(input.localRelays),
+    manualRelayRefreshOnly: boolOrFalse(input.manualRelayRefreshOnly),
+    liveRelaysMessage: typeof input.liveRelaysMessage === 'string' ? input.liveRelaysMessage : null,
+  };
+  if (liveRelaysReason !== undefined) out.liveRelaysReason = liveRelaysReason;
+  return out;
+}
+
+/** Strips direct-link target fields, normalizes capabilities fail-closed, and attaches display labels. */
 export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
   const safe: Record<string, unknown> = { ...gate };
   for (const field of LINK_TARGET_FIELDS) delete safe[field];
@@ -158,6 +239,7 @@ export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
     : gate.connType;
   return {
     ...(safe as unknown as GateInfo),
+    capabilities: normalizeGateCapabilities(gate.capabilities, gate.systemFamily),
     openableRelays: [...gate.openableRelays],
     systemFamilyLabel: systemFamilyLabel(gate.systemFamily),
     connTypeLabel,

@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { normalizeGateCapabilities as protocolNormalizeGateCapabilities } from '@rouing/doorking-protocol';
 import {
   BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT,
   DoorkingApiClient,
@@ -20,6 +21,7 @@ import {
   hashSendPreview,
   liveRelaysUnavailableLabel,
   liveRelaysUnsupportedMessage,
+  normalizeGateCapabilities,
   normalizeGateInfo,
   systemFamilyLabel,
   type ConnType,
@@ -76,6 +78,7 @@ function syntheticCapabilities(
     serialBauds: [9600, 19200],
     localRelays: systemFamily === 'series30',
     manualRelayRefreshOnly: false,
+    liveRelaysMessage: null,
     ...overrides,
   };
 }
@@ -119,6 +122,7 @@ import {
   maskResident,
 } from '../src/masking.ts';
 import { createDoorkingMcpServer, type McpPolicy } from '../src/server.ts';
+import { normalizePortalMe } from '../src/tools/resident.ts';
 import {
   assertServerInitiated,
   boardFirmwareHints,
@@ -154,9 +158,13 @@ async function withMockApi(
     portalStatus?: {
       available: boolean;
       busyReason?: string;
-      percent: number | null;
+      percent?: number | null;
       cooldownSeconds: number;
     };
+    portalStatusReply?: { status: number; body: unknown };
+    portalStatusHang?: boolean;
+    portalStatusBodyHang?: boolean;
+    timeoutMs?: number;
     bridgeReply?: { status: number; body: unknown };
     jobReply?: Record<string, unknown>;
   } = {},
@@ -259,6 +267,17 @@ async function withMockApi(
         });
       }
       if (req.method === 'GET' && req.url === '/api/portal/gates/5550100/status') {
+        if (opts.portalStatusHang) {
+          return;
+        }
+        if (opts.portalStatusBodyHang) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.flushHeaders();
+          return;
+        }
+        if (opts.portalStatusReply) {
+          return send(opts.portalStatusReply.status, opts.portalStatusReply.body);
+        }
         const st = opts.portalStatus ?? { available: true, percent: null, cooldownSeconds: 0 };
         return send(200, { ...st, liveRelaysSupported: !noLiveRelays });
       }
@@ -480,6 +499,7 @@ async function withMockApi(
     baseUrl: `http://127.0.0.1:${port}`,
     token: opts.token ?? 'dkg_test_token',
     defaultGate: '5550100',
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
   });
   const mcpServer = createDoorkingMcpServer(client, policy);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -492,6 +512,7 @@ async function withMockApi(
   } finally {
     await mcpClient.close();
     await mcpServer.close();
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -741,6 +762,66 @@ test('resident-only mode hides staff tools and exposes explicitly granted hidden
       );
     },
     { token: 'dks_resident_token' },
+  );
+});
+
+test('list_my_gate_entrances reports Unknown and available=false when /status returns HTTP 500 or times out', async () => {
+  for (const [label, statusOpts] of [
+    ['HTTP 500', { portalStatusReply: { status: 500, body: { error: 'boom' } } }],
+    ['network timeout', { portalStatusHang: true, timeoutMs: 50 }],
+    ['stalled body timeout', { portalStatusBodyHang: true, timeoutMs: 50 }],
+    ['HTTP 200 JSON null', { portalStatusReply: { status: 200, body: null } }],
+    ['HTTP 200 missing fields', { portalStatusReply: { status: 200, body: { percent: 50 } } }],
+  ] as const) {
+    await withMockApi(
+      {
+        allowWorkingCopyWrites: false,
+        allowPhysical: false,
+        residentOnly: true,
+        allowResidentActivity: false,
+      },
+      async ({ mcp, state }) => {
+        const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+        assert.ok(!entRes.isError, `${label}: tool should still succeed with Unknown status`);
+        const entJson = JSON.parse(getToolText(entRes)) as {
+          entrances: Array<{ available: boolean; status: string; cooldownSeconds: number }>;
+        };
+        assert.strictEqual(entJson.entrances[0]?.status, 'Unknown', label);
+        assert.strictEqual(entJson.entrances[0]?.available, false, label);
+        assert.strictEqual(entJson.entrances[0]?.cooldownSeconds, 0, label);
+        assert.strictEqual(
+          state.calls.filter((c) => c.url === '/api/portal/gates/5550100/status').length,
+          1,
+          label,
+        );
+      },
+      { token: 'dks_resident_token', ...statusOpts },
+    );
+  }
+});
+
+test('list_my_gate_entrances omits busy percent when percent is missing', async () => {
+  await withMockApi(
+    {
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      residentOnly: true,
+      allowResidentActivity: false,
+    },
+    async ({ mcp }) => {
+      const entRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
+      assert.ok(!entRes.isError);
+      const entJson = JSON.parse(getToolText(entRes)) as {
+        entrances: Array<{ available: boolean; status: string; cooldownSeconds: number }>;
+      };
+      assert.strictEqual(entJson.entrances[0]?.status, 'Busy');
+      assert.strictEqual(entJson.entrances[0]?.available, false);
+      assert.strictEqual(entJson.entrances[0]?.cooldownSeconds, 0);
+    },
+    {
+      token: 'dks_resident_token',
+      portalStatus: { available: false, cooldownSeconds: 0 },
+    },
   );
 });
 
@@ -1191,6 +1272,147 @@ test('normalizeGateInfo and assertServerInitiated honor server capabilities dire
       ),
     (err: unknown) => err instanceof Error && err.message === LOCAL_SERIAL_SYNC_UNSUPPORTED,
   );
+});
+
+test('normalizeGateCapabilities matches @rouing/doorking-protocol and normalizeGateInfo fails closed', () => {
+  const cases: Array<{
+    name: string;
+    raw: Partial<GateCapabilities> | null | undefined;
+    fallback?: SystemFamily;
+  }> = [
+    { name: 'undefined', raw: undefined },
+    { name: 'null with fallback', raw: null, fallback: 'series1812' },
+    { name: 'empty object', raw: {}, fallback: 'series4e' },
+    {
+      name: 'partial',
+      raw: { liveRelays: true, maxRelays: 2, allowedConnTypes: ['dks_cellular'] },
+      fallback: 'series30',
+    },
+    {
+      name: 'malformed',
+      raw: {
+        systemFamily: 'bogus',
+        liveRelays: 'yes',
+        maxRelays: -1,
+        builtInRelays: 1.5,
+        entryCodeDigits: 6,
+        allowedConnTypes: ['bogus', 'dks_cellular'],
+        areaCodeModes: [99, 10],
+        serialBauds: [-9600, 1.5, 0, 19200],
+        liveRelaysReason: 'bogus',
+        liveRelaysMessage: 123,
+      } as unknown as Partial<GateCapabilities>,
+      fallback: 'series1812',
+    },
+    {
+      name: 'valid full',
+      raw: syntheticCapabilities('dks_cellular', 'series30', {
+        liveRelays: false,
+        liveRelaysReason: 'boardRevision',
+        liveRelaysMessage: 'Rev A board',
+      }),
+    },
+  ];
+  for (const c of cases) {
+    const local = normalizeGateCapabilities(c.raw, c.fallback);
+    const proto = protocolNormalizeGateCapabilities(c.raw, c.fallback);
+    assert.deepStrictEqual(local, proto, `parity mismatch for ${c.name}`);
+  }
+
+  // Fresh array copies (mutating normalized output must not affect input)
+  const inputCaps = syntheticCapabilities('network_tcp', 'series30', {
+    allowedConnTypes: ['network_tcp'],
+    areaCodeModes: [10],
+    serialBauds: [19200],
+  });
+  const normalized = normalizeGateCapabilities(inputCaps);
+  normalized.allowedConnTypes.push('dks_cellular');
+  assert.deepStrictEqual(inputCaps.allowedConnTypes, ['network_tcp']);
+
+  // normalizeGateInfo handles missing, partial, and malformed capabilities
+  const missing = normalizeGateInfo({
+    ...syntheticGate({ systemFamily: 'series4e' }),
+    capabilities: undefined as unknown as GateCapabilities,
+  });
+  assert.strictEqual(missing.capabilities.systemFamily, 'series4e');
+  assert.strictEqual(missing.capabilities.liveRelays, false);
+  assert.strictEqual(missing.capabilities.serverInitiated, false);
+  assert.strictEqual(missing.capabilities.maxRelays, 0);
+  assert.deepStrictEqual(missing.capabilities.serialBauds, []);
+
+  const partial = normalizeGateInfo({
+    ...syntheticGate({ systemFamily: 'series30' }),
+    capabilities: { liveRelays: true, maxRelays: 2 } as unknown as GateCapabilities,
+  });
+  assert.strictEqual(partial.capabilities.liveRelays, true);
+  assert.strictEqual(partial.capabilities.maxRelays, 2);
+  assert.strictEqual(partial.capabilities.writesEnabled, false);
+  assert.strictEqual(partial.capabilities.fullImageSync, false);
+
+  const malformed = normalizeGateInfo({
+    ...syntheticGate({ systemFamily: 'series1812' }),
+    capabilities: {
+      liveRelays: 'true',
+      maxRelays: -5,
+      entryCodeDigits: 99,
+      serialBauds: ['9600', -1, 19200],
+    } as unknown as GateCapabilities,
+  });
+  assert.strictEqual(malformed.capabilities.systemFamily, 'series1812');
+  assert.strictEqual(malformed.capabilities.liveRelays, false);
+  assert.strictEqual(malformed.capabilities.maxRelays, 0);
+  assert.strictEqual(malformed.capabilities.entryCodeDigits, 0);
+  assert.deepStrictEqual(malformed.capabilities.serialBauds, [19200]);
+
+  // normalizePortalMe normalizes missing, partial, and malformed /me gate.capabilities
+  const basePortalMe = {
+    gate: {
+      phoneNumber: '5550100',
+      siteName: 'Synthetic Gate',
+    },
+    unit: { directoryCode: '101', name: 'Smith, J' },
+    portal: {
+      buzzEnabled: true,
+      requirePasskeyForBuzz: false,
+      buzzRelayLabels: [{ relay: 0, name: 'Main Entry' }],
+    },
+  };
+  const meMissing = normalizePortalMe(
+    {
+      ...basePortalMe,
+      gate: { ...basePortalMe.gate, capabilities: undefined },
+    } as unknown as Parameters<typeof normalizePortalMe>[0],
+    'series4e',
+  );
+  assert.strictEqual(meMissing.gate.capabilities.systemFamily, 'series4e');
+  assert.strictEqual(meMissing.gate.capabilities.liveRelays, false);
+  assert.strictEqual(meMissing.gate.capabilities.maxRelays, 0);
+
+  const mePartial = normalizePortalMe(
+    {
+      ...basePortalMe,
+      gate: { ...basePortalMe.gate, capabilities: { liveRelays: true, maxRelays: 3 } },
+    } as Parameters<typeof normalizePortalMe>[0],
+    'series30',
+  );
+  assert.strictEqual(mePartial.gate.capabilities.liveRelays, true);
+  assert.strictEqual(mePartial.gate.capabilities.maxRelays, 3);
+  assert.strictEqual(mePartial.gate.capabilities.writesEnabled, false);
+
+  const meMalformed = normalizePortalMe(
+    {
+      ...basePortalMe,
+      gate: {
+        ...basePortalMe.gate,
+        capabilities: { liveRelays: 'yes', maxRelays: -1, serialBauds: ['bad', 19200] },
+      },
+    } as unknown as Parameters<typeof normalizePortalMe>[0],
+    'series1812',
+  );
+  assert.strictEqual(meMalformed.gate.capabilities.systemFamily, 'series1812');
+  assert.strictEqual(meMalformed.gate.capabilities.liveRelays, false);
+  assert.strictEqual(meMalformed.gate.capabilities.maxRelays, 0);
+  assert.deepStrictEqual(meMalformed.gate.capabilities.serialBauds, [19200]);
 });
 
 test('Local RS-232 (Web Serial) gate: list_gates preserves local_serial and start_gate_pull / send_to_gate / relays refuse', async () => {
