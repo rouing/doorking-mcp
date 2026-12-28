@@ -32,7 +32,7 @@
   - **Multi-Origin & Per-Gate Custom Domain Support:** Polls `doorking-api` (`GET /internal/allowed-hosts`) every 30 seconds (plus on-miss refresh with a 2-second cooldown) so any verified per-gate custom domain (`community.example.org`) is automatically accepted by `Host` validation, served dynamic per-origin OAuth 2.1 metadata (`/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource` with bounded LRU caching), rendered with that gate's custom branding on `/oauth/consent/:id` (`GET /api/session?domain=<host>`), and recorded as `mcpGrant.origin` on `POST /api/session/mint-bearer`.
   - **Fail-Closed Origin Binding:** Both authorization code exchange (`/token`, RFC 9207 mix-up protection) and every `/mcp` bearer request verify that `mcpGrant.origin === reqOrigin`—failing closed whenever `mcpGrant.origin` is missing or does not match the active request origin.
   - **Consent Hardening:** Displays the client's `redirect_uri` host, binds the consent session with an `HttpOnly; SameSite=Lax` CSRF cookie (`dk_mcp_consent`), enforces `Origin` validation on `POST /oauth/approve` against the active request origin, sets `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`frame-ancestors 'none'`), and rate-limits `/oauth/consent/:id` (60/15m) and `/oauth/approve` (30/15m).
-- **Persistent Grants & Instant Revocation:** Per-relay and scope grants are stored in PostgreSQL (`sessions.mcp_grant`), survive server restarts, and are verified live against `GET /api/session` on every MCP request (zero verify cache) so revoking a client in **User Settings → Connected AI Clients** (`GET/DELETE /api/me/ai-clients`) or `/revoke` takes effect immediately.
+- **Persistent Grants & Instant Revocation:** Per-relay and scope grants are stored in PostgreSQL (`sessions.mcp_grant`), survive server restarts, and are verified live against `GET /api/session` on every MCP request (zero verify cache) so revoking a client in **User Settings → Connected AI & Voice Clients** (`GET/DELETE /api/me/ai-clients`, covering both MCP AI assistants and optional [Amazon Alexa](https://github.com/rouing/doorking-alexa) voice links) or `/revoke` takes effect immediately.
 - **Role-Isolated Toolsets:** Resident-only accounts only ever receive their authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`, and optional `get_my_recent_activity`)—never staff tools or keypad entry codes.
 - **Read-Only by Default:** Working-copy mutations (`doorking:stage`) and physical gate operations (`doorking:physical`) are disabled unless explicitly opted in via environment variables, granted during OAuth consent, and enforced server-side on both the MCP server and `doorking-api`.
 - **Working-Copy Staging:** Directory and board-setting edits modify the server's local working copy only and never contact physical gate hardware directly.
@@ -188,7 +188,7 @@ DOORKING_ALLOW_WRITES=true \
 npm run start:http
 ```
 
-Reverse-proxy `/mcp`, `/authorize`, `/oauth/*`, `/token`, `/register`, `/revoke`, and `/.well-known/oauth-*` on the same domain as `doorking-api`. Remote MCP clients authenticate interactively via the 2-step OAuth 2.1 + PKCE consent flow without storing raw admin API keys on client devices, and issued grants persist in PostgreSQL until revoked from **User Settings → Connected AI Clients**.
+Reverse-proxy `/mcp`, `/authorize`, `/oauth/*`, `/token`, `/register`, `/revoke`, and `/.well-known/oauth-*` on the same domain as `doorking-api`. Remote MCP clients authenticate interactively via the 2-step OAuth 2.1 + PKCE consent flow without storing raw admin API keys on client devices, and issued grants persist in PostgreSQL until revoked from **User Settings → Connected AI & Voice Clients**.
 
 ### 3. Running with Docker
 
@@ -269,4 +269,4 @@ DoorKing Gate Manager is an independent open-source project and is not affiliate
 
 Licensed under the [MIT License](LICENSE).
 
-_Last reviewed: 2026-12-23_
+_Last reviewed: 2026-12-28_
