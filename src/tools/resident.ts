@@ -373,7 +373,7 @@ export function registerResidentTools(
           const rows = (act.rows || []).slice(0, limit).map((r) => ({
             date: r.date,
             time: r.time,
-            eventType: r.source === 'portal' ? 'Portal Open' : r.eventType,
+            eventType: r.source === 'portal' ? r.eventType || 'Portal Open' : r.eventType,
             access: r.access,
             relay: r.relay,
           }));

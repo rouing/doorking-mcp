@@ -296,7 +296,23 @@ async function withMockApi(
               date: '2026-11-22',
               time: '09:15:00',
               source: 'portal',
-              eventType: 'Buzz',
+              eventType: 'Alexa Open',
+              access: 'Admit',
+              relay: '0',
+            },
+            {
+              date: '2026-11-22',
+              time: '09:16:00',
+              source: 'portal',
+              eventType: 'Portal Open',
+              access: 'Admit',
+              relay: '0',
+            },
+            {
+              date: '2026-11-22',
+              time: '09:17:00',
+              source: 'portal',
+              eventType: '',
               access: 'Admit',
               relay: '0',
             },
@@ -1083,7 +1099,9 @@ test('activity-only grant registers get_my_recent_activity and resolves gate ind
       };
       assert.strictEqual(actJson.gateName, 'Main Gate');
       assert.strictEqual(actJson.unitCode, '101');
-      assert.strictEqual(actJson.rows[0]?.eventType, 'Portal Open');
+      assert.strictEqual(actJson.rows[0]?.eventType, 'Alexa Open');
+      assert.strictEqual(actJson.rows[1]?.eventType, 'Portal Open');
+      assert.strictEqual(actJson.rows[2]?.eventType, 'Portal Open');
     },
     { token: 'dks_resident_activity_only', portalBuzzEnabled: false },
   );
