@@ -3,13 +3,12 @@
  *
  * Staff MCP tools: Tier 0 (read-only), Tier 1 (reversible working-copy staging), and Tier 2 (guarded physical actions).
  */
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import {
   DoorkingApiClient,
   DoorkingApiError,
   WRITES_1812_DISABLED,
-  hashSendPreview,
   type HistoryEvent,
   type Job,
   type Relay,
@@ -42,6 +41,29 @@ import {
   type McpPolicy,
 } from './common.ts';
 
+function redactConflictsArray(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map((c: unknown) => {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return c;
+    const { gate: _gate, mine: _mine, ...rest } = c as Record<string, unknown>;
+    return { ...rest, gate: '[redacted]', mine: '[redacted]' };
+  });
+}
+
+function redactWorkingCopy(status: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...status };
+  if (Array.isArray(out.conflicts)) {
+    out.conflicts = redactConflictsArray(out.conflicts);
+  }
+  if (out.cache && typeof out.cache === 'object' && !Array.isArray(out.cache)) {
+    const cache = out.cache as Record<string, unknown>;
+    if (Array.isArray(cache.conflicts)) {
+      out.cache = { ...cache, conflicts: redactConflictsArray(cache.conflicts) };
+    }
+  }
+  return out;
+}
+
 function registerReadOnlyStaffTools(
   server: McpServer,
   client: DoorkingApiClient,
@@ -71,7 +93,7 @@ function registerReadOnlyStaffTools(
       title: 'Get gate connection job status',
       description:
         "Returns the current or latest gate connection job (pull or send over DKS Cloud, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, errorCode (e.g. 'BOARD_CHANGED_OUT_OF_BAND' when a send stopped because the gate was programmed from another PC — recover over MCP with start_gate_pull what='residents'), and log tail.",
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone }) =>
@@ -88,7 +110,7 @@ function registerReadOnlyStaffTools(
       title: 'Search residents & vendors directory',
       description:
         'Searches the gate working copy by name, directory code, card number, device number (non-access_code), phone, or type. Entry codes and phone numbers are masked by default.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         query: z
           .string()
@@ -115,7 +137,7 @@ function registerReadOnlyStaffTools(
           .optional()
           .describe(`Max results to return (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}).`),
         offset: z.number().int().min(0).optional().describe('Pagination offset (default 0).'),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, query, kind, securityLevel, limit, offset }) =>
@@ -162,7 +184,7 @@ function registerReadOnlyStaffTools(
       title: 'Get resident or vendor details',
       description:
         'Fetches a single directory entry and its recent change history. Set includeSensitive=true only when full phone/entryCode is required.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         directoryCode: directoryCodeField.describe('Directory code (e.g. "101" or "0101").'),
         includeSensitive: z
@@ -171,7 +193,7 @@ function registerReadOnlyStaffTools(
           .describe(
             'When true, returns unmasked phone number, entry code, and email. Default: false.',
           ),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, directoryCode, includeSensitive }) =>
@@ -207,7 +229,7 @@ function registerReadOnlyStaffTools(
       title: 'Generate safe entry code',
       description:
         'Calls the server to suggest a non-colliding, non-weak keypad entry code (4 digits on Series-30/Series-4E, 5 digits on DoorKing 1812).',
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ phone }) =>
@@ -227,7 +249,7 @@ function registerReadOnlyStaffTools(
       title: 'Query gate transactions',
       description:
         'Queries gate access transactions using server-side filters (eventType, cardNumber, directoryCode, from, to, query) and cursor pagination.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         eventType: z
           .string()
@@ -265,7 +287,7 @@ function registerReadOnlyStaffTools(
           .max(MAX_LIMIT)
           .optional()
           .describe(`Max rows returned (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}).`),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, eventType, cardNumber, directoryCode, from, to, query, before, limit }) =>
@@ -326,7 +348,7 @@ function registerReadOnlyStaffTools(
       title: 'Get access insights & audit summary',
       description:
         'Returns gate traffic stats, dormant credentials, unknown cards, and high-frequency/off-hours entry code usage.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         days: z
           .number()
@@ -342,7 +364,7 @@ function registerReadOnlyStaffTools(
           .max(50)
           .optional()
           .describe('Max dormant/unknown/code items per section (default 20).'),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, days, limitPerSection }) =>
@@ -381,13 +403,13 @@ function registerReadOnlyStaffTools(
       title: 'Check snapshot/video media for a minute',
       description:
         'Checks whether saved camera snapshots or clips exist for a transaction minute (YYYYMMDD-HHMM). Returns metadata and API paths only.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         minute: z
           .string()
           .regex(/^\d{8}-\d{4}$/, 'Must be YYYYMMDD-HHMM')
           .describe('Transaction minute key (YYYYMMDD-HHMM).'),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, minute }) =>
@@ -425,7 +447,7 @@ function registerReadOnlyStaffTools(
       title: 'Preview unsent working-copy changes',
       description:
         'Returns the exact human-readable diff between the local working copy and the last gate pull, any `profileBlockers` preventing send, plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         includeSensitive: z
           .boolean()
@@ -433,7 +455,7 @@ function registerReadOnlyStaffTools(
           .describe(
             'When true, returns unmasked phone numbers and entry codes in change diffs. Default: false.',
           ),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, includeSensitive }) =>
@@ -452,7 +474,7 @@ function registerReadOnlyStaffTools(
           changes: diff.changes,
           profileBlockers: diff.profileBlockers,
           changedBlocks: diff.changedBlocks,
-          workingCopy: status,
+          workingCopy: includeSensitive ? status : redactWorkingCopy(status),
           ...(diff.message ? { message: diff.message } : {}),
         };
       }),
@@ -464,7 +486,7 @@ function registerReadOnlyStaffTools(
       title: 'Get board settings',
       description:
         'Reads DoorKing board settings (working copy vs last pulled gate value), optionally filtered by group.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         group: z
           .string()
@@ -478,7 +500,7 @@ function registerReadOnlyStaffTools(
           .describe(
             'If true, return only settings whose working-copy value differs from the last gate pull.',
           ),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, group, onlyModified }) =>
@@ -525,7 +547,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'List scheduled transfers',
       description: 'Lists recurring automatic pull/send/snapshot transfer schedules for the gate.',
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone }) =>
@@ -545,7 +567,7 @@ function registerReadOnlyStaffTools(
       title: 'Get gate change history',
       description:
         'Returns the newest change/audit events for the gate (who changed what and when).',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         limit: z
           .number()
@@ -554,7 +576,7 @@ function registerReadOnlyStaffTools(
           .max(MAX_LIMIT)
           .optional()
           .describe(`Max events to return (default ${DEFAULT_LIMIT}).`),
-      },
+      }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone, limit }) =>
@@ -579,7 +601,7 @@ function registerReadOnlyStaffTools(
       title: 'List archived past gate pulls',
       description:
         'Lists archived snapshots of previous gate pulls available for comparison or restore.',
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone }) =>
@@ -599,7 +621,7 @@ function registerReadOnlyStaffTools(
       title: 'Get live relay states',
       description:
         'Reads live DoorKing relay states (with configured relay labels; preserves "Unknown" comm-error state with code "2" on 1812 expansion relays) and any active auto-release timers. Not available when `capabilities.liveRelays` is false.',
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     ({ phone }) =>
@@ -637,7 +659,7 @@ function registerReadOnlyStaffTools(
       title: 'Get gate bridge device status',
       description:
         "Reads the gate's bridge device status (Serial Bridge gates only). Radio settings, network settings, restart, local provisioning and firmware updates are done in the web or native apps.",
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     ({ phone }) =>
@@ -685,7 +707,7 @@ function registerReadOnlyStaffTools(
         title: 'List resident portal change requests',
         description:
           'Lists resident self-service change requests (available on user OAuth/bearer tokens).',
-        inputSchema: {
+        inputSchema: z.object({
           phone: phoneField,
           status: z
             .enum(['all', 'pending', 'approved', 'rejected'])
@@ -697,7 +719,7 @@ function registerReadOnlyStaffTools(
             .describe(
               'When true, returns unmasked phone numbers and entry codes in request payloads. Default: false.',
             ),
-        },
+        }),
         annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
       },
       ({ phone, status, includeSensitive }) =>
@@ -732,7 +754,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       title: 'Stage resident or vendor in working copy',
       description:
         'Creates or updates a resident/vendor in the LOCAL WORKING COPY only (including optional local note). Does NOT send to the physical gate. Returns 409 when editing cards, security level, floor, or elevator reference on a board whose profile removes them (clearing is allowed). Card "0000" / "00000" is accepted (server validates range 00000-65405).',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         mode: z
           .enum(['create', 'update'])
@@ -799,7 +821,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
           .max(500)
           .optional()
           .describe('Local management note (saved separately via /note; never sent to gate).'),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -864,10 +886,10 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       title: 'Delete directory entry from working copy',
       description:
         'Clears a resident/vendor from the LOCAL WORKING COPY only (reversible until Send).',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         directoryCode: directoryCodeField.describe('Directory code to clear in the working copy.'),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -892,12 +914,12 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       title: 'Stage board setting changes in working copy',
       description:
         'Stages one or more DoorKing board setting key/value pairs in the LOCAL WORKING COPY only. Does NOT send to the gate. Supports relay0EntryCodeRangeFrom/To, relay1EntryCodeRangeFrom/To, and relay2EntryCodeRangeFrom/To (cross-field validation requires both From and To or neither, From <= To, and no inclusive overlap across relays, ignoring untouched invalid peers). Returns 409 on board-profile refusals (clearing is allowed). Enforces a strict 27-char cap on systemMessage.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         changes: z
           .record(z.string(), z.string())
           .describe('Map of setting keys to new string values (e.g. { "talkTime": "1:30" }).'),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -932,7 +954,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       title: 'Discard all unsent working-copy changes',
       description:
         'Resets the local working copy back to the last pulled gate state, discarding all unsent edits.',
-      inputSchema: { phone: phoneField },
+      inputSchema: z.object({ phone: phoneField }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -957,12 +979,12 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
       title: 'Start async pull from the gate',
       description:
         'Starts a read-only pull of residents or transactions from the physical gate via its configured server connection (DKS Cloud, IM Server Modem, or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Returns immediately; poll `get_job_status` for completion.',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         what: z
           .enum(['residents', 'transactions'])
           .describe('What to pull from the gate: "residents" or "transactions".'),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -990,7 +1012,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
         title: 'Approve or reject a resident portal request',
         description:
           'Approves (into working copy) or rejects a resident self-service request (available on user OAuth/bearer tokens).',
-        inputSchema: {
+        inputSchema: z.object({
           phone: phoneField,
           requestId: z.number().int().positive().describe('Resident request ID.'),
           decision: z
@@ -1007,7 +1029,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
             .describe(
               'When approving a structured phone request, apply directly to working copy (default: true).',
             ),
-        },
+        }),
         annotations: {
           readOnlyHint: false,
           destructiveHint: false,
@@ -1040,13 +1062,13 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
       title: 'Send working copy to physical gate',
       description:
         "PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes. Returns 409 while `profileBlockers` is non-empty. If the job fails with `errorCode: 'BOARD_CHANGED_OUT_OF_BAND'` (the gate was programmed from another PC since the last pull), recover over MCP by calling `start_gate_pull` with `what: 'residents'` (overwrite is not exposed over MCP and must be done in the app).",
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         expectedDiffHash: z
           .string()
           .min(8)
           .describe('Exact `diffHash` returned by `preview_pending_changes`.'),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1063,7 +1085,11 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
           throw new Error(WRITES_1812_DISABLED);
         }
         const preview = await client.request<SendPreview>('GET', client.gatePath(p, '/send'));
-        const actualHash = hashSendPreview(preview);
+        const actualHash =
+          typeof preview.diffHash === 'string' && preview.diffHash ? preview.diffHash : null;
+        if (!actualHash) {
+          throw new Error('Server did not return a diffHash for pending changes.');
+        }
         if (actualHash !== expectedDiffHash.trim()) {
           throw new Error(
             `Pending diff changed (expected ${expectedDiffHash}, actual ${actualHash}). Re-run preview_pending_changes and confirm before sending.`,
@@ -1072,7 +1098,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
         const res = await client.request<Record<string, unknown>>(
           'POST',
           client.gatePath(p, '/send'),
-          { confirm: true },
+          { confirm: true, expectedDiffHash: actualHash },
         );
         return { phone: p, sent: true, diffHash: actualHash, response: res };
       }),
@@ -1084,7 +1110,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
       title: 'Timed open or release of a gate relay',
       description:
         'PHYSICAL ACTION: Opens a gate relay with a mandatory short auto-release timer (1-15 min; indefinite hold is disallowed over MCP) or releases it immediately. Requires an audit reason. Not available when `capabilities.liveRelays` is false (except `state="release"` when `liveRelaysReason` is `"boardRevision"`, which is forwarded to the server). Relay index is bounded by the gate capabilities.maxRelays (0-18 on Series-30, 0-7 on DoorKing 1812).',
-      inputSchema: {
+      inputSchema: z.object({
         phone: phoneField,
         relay: z
           .number()
@@ -1107,7 +1133,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
           .optional()
           .describe('Auto-release timer in minutes when state="open" (1-15, default 1).'),
         reason: z.string().min(3).max(200).describe('Human-readable reason for the relay action.'),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -1160,7 +1186,7 @@ export function registerStaffTools(
   client: DoorkingApiClient,
   policy: McpPolicy,
 ): void {
-  registerReadOnlyStaffTools(server, client, policy);
+  if (policy.allowRead) registerReadOnlyStaffTools(server, client, policy);
   if (policy.allowWorkingCopyWrites) registerStagingTools(server, client);
   if (policy.allowPhysical) registerPhysicalTools(server, client);
 }

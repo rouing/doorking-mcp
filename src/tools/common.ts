@@ -8,7 +8,6 @@ import {
   DoorkingApiClient,
   DoorkingApiError,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
-  hashSendPreview,
   liveRelaysUnsupportedMessage,
   type BoardInfo,
   type GateInfo,
@@ -18,23 +17,27 @@ import {
 import { maskHistoryEvent } from '../masking.ts';
 
 export interface McpPolicy {
+  /** Allow Tier 0 staff read-only tools, resources, and prompts. */
+  allowRead: boolean;
   /** Allow Tier 1 reversible working-copy edits, pulls, and portal request reviews (never touches physical board). */
   allowWorkingCopyWrites: boolean;
   /** Allow Tier 2 physical actions (`send_to_gate` with diffHash + momentary `pulse_gate_relay`). Default: false. */
   allowPhysical: boolean;
-  /** True when the authenticated user is resident-only (hides all staff tools; exposes only granted resident tools). */
-  residentOnly?: boolean;
   /** Per-gate relay allowlist explicitly granted during OAuth consent (`phone -> relay[]`). */
   grantedRelays?: Record<string, number[]>;
   /** True when the user opted in to exposing their own recent gate activity to this AI client. */
   allowResidentActivity?: boolean;
 }
 
+export type HttpOperatorPolicy = Pick<McpPolicy, 'allowWorkingCopyWrites' | 'allowPhysical'>;
+
 export const DEFAULT_LIMIT = 25;
 export const MAX_LIMIT = 100;
 
 export const phoneField = z
   .string()
+  .trim()
+  .regex(/^\d*$/, 'Gate phone number must contain digits only.')
   .optional()
   .describe(
     'Gate phone number (digits). Optional if DOORKING_DEFAULT_GATE is set or only one gate is accessible.',
@@ -150,7 +153,7 @@ export async function fetchPendingDiff(
       rawChanges.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
     return {
       hasPendingChanges: true,
-      diffHash: hashSendPreview(preview),
+      diffHash: typeof preview.diffHash === 'string' && preview.diffHash ? preview.diffHash : null,
       changeCount,
       changes,
       profileBlockers,

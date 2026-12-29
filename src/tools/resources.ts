@@ -3,7 +3,7 @@
  *
  * Read-only MCP resources and guided prompts for DoorKing staff workflows.
  */
-import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import type {
   DataReply,
@@ -98,10 +98,16 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       runResource(uri, async () => {
         const p = await client.resolveGate(String(vars.phone || ''));
         const data = await client.request<DataReply>('GET', client.gatePath(p, '/data?limit=50'));
-        const rows = (data.transactions?.rows || []).slice(0, 50).map((r) => ({
-          ...r,
-          number: r.lookup === 'entryCode' ? maskEntryCode(String(r.number ?? '')) : r.number,
-        }));
+        const rows = (data.transactions?.rows || []).slice(0, 50).map((r) => {
+          const { raw: _raw, ...safeRow } = r;
+          return {
+            ...safeRow,
+            number:
+              safeRow.lookup === 'entryCode'
+                ? maskEntryCode(String(safeRow.number ?? ''))
+                : safeRow.number,
+          };
+        });
         return { updated: data.transactions?.updated || null, rows };
       }),
   );
@@ -136,11 +142,11 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       title: 'Onboard a new resident',
       description:
         'Guides collecting resident info, generating a safe entry code, staging in the working copy, and preparing a diff for human Send.',
-      argsSchema: {
+      argsSchema: z.object({
         phone: z.string().optional().describe('Gate phone number.'),
         residentName: z.string().describe('Resident display name (max 15 ASCII chars).'),
         unitOrCode: z.string().describe('Target directory code / unit number.'),
-      },
+      }),
     },
     ({ phone, residentName, unitOrCode }) => ({
       messages: [
@@ -167,10 +173,10 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       title: 'Audit dormant credentials & unknown cards',
       description:
         'Reviews dormant residents/vendors, unknown cards, and flagged entry codes without making destructive changes.',
-      argsSchema: {
+      argsSchema: z.object({
         phone: z.string().optional().describe('Gate phone number.'),
         days: z.string().optional().describe('Lookback window in days (default 60).'),
-      },
+      }),
     },
     ({ phone, days }) => ({
       messages: [
@@ -196,12 +202,12 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       title: 'Investigate a gate access event',
       description:
         'Correlates transactions around a date/person/unit with directory details and camera snapshot availability.',
-      argsSchema: {
+      argsSchema: z.object({
         phone: z.string().optional().describe('Gate phone number.'),
         clue: z
           .string()
           .describe('Name, directory code, card number, or date/time clue to investigate.'),
-      },
+      }),
     },
     ({ phone, clue }) => ({
       messages: [
@@ -227,9 +233,9 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       title: 'Review pending changes before Send',
       description:
         'Inspects unsent working-copy changes, flags high-impact edits, and builds a pre-send safety checklist.',
-      argsSchema: {
+      argsSchema: z.object({
         phone: z.string().optional().describe('Gate phone number.'),
-      },
+      }),
     },
     ({ phone }) => ({
       messages: [

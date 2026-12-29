@@ -3,16 +3,14 @@
  *
  * Resident & self-service portal entrance tools (`list_my_gate_entrances`, `open_my_gate`, `get_my_recent_activity`).
  */
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import {
   CONN_TYPE_LABELS,
   liveRelaysUnavailableLabel,
   liveRelaysUnsupportedMessage,
-  normalizeGateCapabilities,
   type ConnType,
   type DoorkingApiClient,
-  type GateCapabilities,
   type LiveRelaysReason,
   type SystemFamily,
 } from '../client.ts';
@@ -24,7 +22,6 @@ interface PortalMeLite {
     siteName: string;
     systemFamily?: SystemFamily;
     connType?: ConnType;
-    capabilities: GateCapabilities;
   };
   unit: { directoryCode: string; name: string };
   portal: {
@@ -69,31 +66,15 @@ interface ActivityGate {
   unitCode: string;
 }
 
-export function normalizePortalMe(raw: PortalMeLite, fallbackFamily: SystemFamily): PortalMeLite {
-  return {
-    ...raw,
-    gate: {
-      ...raw.gate,
-      capabilities: normalizeGateCapabilities(
-        raw.gate?.capabilities,
-        raw.gate?.systemFamily ?? fallbackFamily,
-      ),
-    },
-  };
-}
-
-export function hasGrantedRelays(policy: McpPolicy): boolean {
-  return Boolean(
-    policy.grantedRelays && Object.values(policy.grantedRelays).some((list) => list.length > 0),
-  );
-}
-
 export function registerResidentTools(
   server: McpServer,
   client: DoorkingApiClient,
   policy: McpPolicy,
 ): void {
-  const canUseEntrances = Boolean(policy.residentOnly || hasGrantedRelays(policy));
+  const canUseEntrances = Boolean(
+    policy.grantedRelays && Object.values(policy.grantedRelays).some((list) => list.length > 0),
+  );
+  if (!canUseEntrances && policy.allowResidentActivity !== true) return;
 
   const loadGrantedEntrances = async (includeStatus = true): Promise<GrantedEntrance[]> => {
     const gates = await client.listGates();
@@ -102,12 +83,11 @@ export function registerResidentTools(
         const phone = g.phoneNumber;
         if (!phone) return null;
         const granted = policy.grantedRelays?.[phone];
-        if (policy.grantedRelays && (!granted || !granted.length)) return null;
-        const rawMe = await client
+        if (!granted?.length) return null;
+        const me = await client
           .request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`)
           .catch(() => null);
-        if (!rawMe) return null;
-        const me = normalizePortalMe(rawMe, g.systemFamily);
+        if (!me) return null;
         const capable = g.capabilities.liveRelays;
         if (capable && !me.portal.buzzEnabled) return null;
         const connType = g.connType;
@@ -115,9 +95,9 @@ export function registerResidentTools(
         const maxRelays = g.capabilities.maxRelays;
         const openableRelays = g.openableRelays;
         const allRelays = me.portal.allBuzzRelayLabels ?? me.portal.buzzRelayLabels;
-        const allowedRelays = (
-          granted ? allRelays.filter((r) => granted.includes(r.relay)) : me.portal.buzzRelayLabels
-        ).filter((r) => openableRelays.includes(r.relay));
+        const allowedRelays = allRelays.filter(
+          (r) => granted.includes(r.relay) && openableRelays.includes(r.relay),
+        );
         if (!allowedRelays.length) return null;
         const statusFetch: StatusFetch =
           includeStatus && capable
@@ -182,11 +162,10 @@ export function registerResidentTools(
       gates.map(async (g): Promise<ActivityGate | null> => {
         const phone = g.phoneNumber;
         if (!phone) return null;
-        const rawMe = await client
+        const me = await client
           .request<PortalMeLite>('GET', `/api/portal/gates/${encodeURIComponent(phone)}/me`)
           .catch(() => null);
-        if (!rawMe || !rawMe.unit?.directoryCode) return null;
-        const me = normalizePortalMe(rawMe, g.systemFamily);
+        if (!me || !me.unit?.directoryCode) return null;
         return {
           phone,
           gateName: me.gate.siteName || g.siteName || phone,
@@ -204,7 +183,7 @@ export function registerResidentTools(
         title: 'List authorized gate entrances',
         description:
           'Lists the gate entrances (relays) this AI client has been authorized to open, along with live availability, cooldown status, connection type, and whether live relays are supported (false when capabilities.liveRelays is false). Never returns keypad entry codes.',
-        inputSchema: {},
+        inputSchema: z.object({}),
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -221,7 +200,7 @@ export function registerResidentTools(
         title: 'Momentarily open an authorized gate entrance',
         description:
           'Momentarily pulses an authorized gate entrance relay (Buzz Me In) with fail-safe auto-release and 30-second cooldown. Specify relayName (e.g. "Entry") or relay index, plus optional gateName when multiple gates are linked.',
-        inputSchema: {
+        inputSchema: z.object({
           relayName: z.string().optional().describe('Entrance/relay name, e.g. "Entry" or "Exit".'),
           relay: z
             .number()
@@ -233,7 +212,7 @@ export function registerResidentTools(
             .string()
             .optional()
             .describe('Optional gate/site name or phone when you have access to multiple gates.'),
-        },
+        }),
         annotations: {
           readOnlyHint: false,
           destructiveHint: true,
@@ -326,14 +305,14 @@ export function registerResidentTools(
     );
   }
 
-  if (policy.allowResidentActivity) {
+  if (policy.allowResidentActivity === true) {
     server.registerTool(
       'get_my_recent_activity',
       {
         title: 'Get my recent gate activity',
         description:
           'Lists recent gate activity strictly for your own linked unit (never exposes keypad entry codes or other residents).',
-        inputSchema: {
+        inputSchema: z.object({
           gateName: z
             .string()
             .optional()
@@ -345,7 +324,7 @@ export function registerResidentTools(
             .max(50)
             .optional()
             .describe('Max entries to return (default 15).'),
-        },
+        }),
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,

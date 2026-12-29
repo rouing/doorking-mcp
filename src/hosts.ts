@@ -5,6 +5,7 @@
  * Polls `GET <apiBaseUrl>/internal/allowed-hosts`, retains last-known dynamic hosts on transient
  * API errors, and provides single-flight rate-limited on-miss refreshes for newly verified domains.
  */
+import { parseJsonObject } from './client.ts';
 import { logWarn } from './logger.ts';
 
 export interface NormalizedHost {
@@ -16,20 +17,9 @@ export interface NormalizedHost {
   port: string;
 }
 
-export interface GateDomainInfo {
-  phone: string;
-  slug: string | null;
-}
-
-export interface GateDomainEntry extends GateDomainInfo {
-  domain: string;
-}
-
 export interface ResolvedHost {
-  host: string;
   hostname: string;
   origin: string;
-  isGateDomain: boolean;
 }
 
 export interface HostRegistryOptions {
@@ -44,6 +34,10 @@ export interface HostRegistryOptions {
 const DEFAULT_POLL_MS = 30_000;
 const DEFAULT_ON_MISS_COOLDOWN_MS = 5_000;
 const FETCH_TIMEOUT_MS = 5_000;
+
+export function isLoopbackHostname(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
 
 /**
  * Parses and normalizes an HTTP `Host` header directly (never `req.hostname` / `X-Forwarded-Host`).
@@ -112,6 +106,7 @@ export class HostRegistry {
   private readonly apiBaseUrl: string;
   private readonly issuerUrl: URL;
   private readonly issuerHostname: string;
+  private readonly issuerPort: string;
   private readonly staticHosts: ReadonlySet<string>;
   private readonly disablePoll: boolean;
   private readonly pollIntervalMs: number;
@@ -119,7 +114,6 @@ export class HostRegistry {
   private readonly abortController = new AbortController();
 
   private dynamicHosts = new Set<string>();
-  private gateDomains = new Map<string, GateDomainInfo>();
   private inFlight: Promise<boolean> | null = null;
   private lastMissRefreshAt = -Infinity;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -130,6 +124,7 @@ export class HostRegistry {
     this.apiBaseUrl = opts.apiBaseUrl.replace(/\/+$/, '');
     this.issuerUrl = opts.issuerUrl;
     this.issuerHostname = opts.issuerUrl.hostname.toLowerCase();
+    this.issuerPort = opts.issuerUrl.port || (opts.issuerUrl.protocol === 'https:' ? '443' : '80');
     this.disablePoll = Boolean(opts.disablePoll);
     this.pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_MS;
     this.onMissCooldownMs = opts.onMissCooldownMs ?? DEFAULT_ON_MISS_COOLDOWN_MS;
@@ -176,18 +171,20 @@ export class HostRegistry {
     return this.staticHosts.has(hostname) || this.dynamicHosts.has(hostname);
   }
 
-  isGateDomain(hostname: string): boolean {
-    return this.gateDomains.has(hostname);
+  private isPortAllowed(normalized: NormalizedHost): boolean {
+    if (!normalized.port || isLoopbackHostname(normalized.hostname)) return true;
+    if (normalized.hostname === this.issuerHostname) {
+      return normalized.port === this.issuerPort;
+    }
+    return normalized.port === '443';
   }
 
   deriveOrigin(normalized: NormalizedHost): string {
     const matchesIssuerOrLoopback =
-      normalized.hostname === this.issuerHostname ||
-      normalized.hostname === '127.0.0.1' ||
-      normalized.hostname === 'localhost' ||
-      normalized.hostname === '[::1]';
+      normalized.hostname === this.issuerHostname || isLoopbackHostname(normalized.hostname);
     if (matchesIssuerOrLoopback) {
-      const omitPort = !normalized.port || normalized.port === '443' || normalized.port === '80';
+      const defaultPort = this.issuerUrl.protocol === 'https:' ? '443' : '80';
+      const omitPort = !normalized.port || normalized.port === defaultPort;
       const authority = omitPort
         ? normalized.hostname
         : `${normalized.hostname}:${normalized.port}`;
@@ -198,7 +195,7 @@ export class HostRegistry {
 
   /**
    * Fetches `/internal/allowed-hosts` from `api/`. Single-flight deduplicated.
-   * On any network, HTTP, or payload error, retains the last good dynamic hosts & gate domains.
+   * On any network, HTTP, or payload error, retains the last good dynamic hosts.
    */
   async refresh(): Promise<boolean> {
     if (this.stopped) return false;
@@ -223,8 +220,8 @@ export class HostRegistry {
           }
           return false;
         }
-        const data = (await res.json()) as { hosts?: unknown; gateDomains?: unknown };
-        if (!data || typeof data !== 'object' || !Array.isArray(data.hosts)) {
+        const data = await parseJsonObject(res);
+        if (!Array.isArray(data.hosts)) {
           if (!this.stopped) {
             logWarn(
               'hosts',
@@ -241,24 +238,8 @@ export class HostRegistry {
           if (parsed) nextDynamicHosts.add(parsed.hostname);
         }
 
-        const nextGateDomains = new Map<string, GateDomainInfo>();
-        if (Array.isArray(data.gateDomains)) {
-          for (const entry of data.gateDomains) {
-            if (!entry || typeof entry !== 'object') continue;
-            const rec = entry as { phone?: unknown; domain?: unknown; slug?: unknown };
-            if (typeof rec.domain !== 'string' || typeof rec.phone !== 'string' || !rec.phone)
-              continue;
-            const parsed = normalizeHostHeader(rec.domain);
-            if (!parsed) continue;
-            const slug = typeof rec.slug === 'string' && rec.slug ? rec.slug : null;
-            nextGateDomains.set(parsed.hostname, { phone: rec.phone, slug });
-            nextDynamicHosts.add(parsed.hostname);
-          }
-        }
-
         if (this.stopped) return false;
         this.dynamicHosts = nextDynamicHosts;
-        this.gateDomains = nextGateDomains;
         return true;
       } catch (err) {
         if (!this.stopped) {
@@ -305,11 +286,11 @@ export class HostRegistry {
       }
     }
 
+    if (!this.isPortAllowed(parsed)) return null;
+
     return {
-      host: parsed.host,
       hostname: parsed.hostname,
       origin: this.deriveOrigin(parsed),
-      isGateDomain: this.gateDomains.has(parsed.hostname),
     };
   }
 }

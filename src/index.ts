@@ -5,7 +5,7 @@
  * Stdio entrypoint for the DoorKing MCP server.
  * IMPORTANT: Never write to stdout — stdout is reserved for MCP JSON-RPC frames. Log only to stderr.
  */
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { DoorkingApiClient } from './client.ts';
 import { loadStdioConfig } from './config.ts';
 import { logError, logInfo } from './logger.ts';
@@ -14,7 +14,7 @@ import { createDoorkingMcpServer } from './server.ts';
 const cfg = loadStdioConfig();
 
 if (!cfg.token) {
-  logError('stdio', 'Set DOORKING_API_KEY (dkg_... or dks_...)');
+  logError('stdio', 'Set DOORKING_API_KEY (dkg_... or dkm_...)');
   process.exit(1);
 }
 

@@ -4,15 +4,15 @@
  * DoorKing MCP Server: registers resident portal tools, Tier 0 (read-only), optional Tier 1 (working-copy staging),
  * optional Tier 2 (guarded physical gate) tools, read-only resources, and guided prompts — all backed by the REST API.
  */
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import type { DoorkingApiClient } from './client.ts';
 import { PACKAGE_VERSION } from './config.ts';
 import type { McpPolicy } from './tools/common.ts';
-import { hasGrantedRelays, registerResidentTools } from './tools/resident.ts';
+import { registerResidentTools } from './tools/resident.ts';
 import { registerResourcesAndPrompts } from './tools/resources.ts';
 import { registerStaffTools } from './tools/staff.ts';
 
-export type { McpPolicy } from './tools/common.ts';
+export type { HttpOperatorPolicy, McpPolicy } from './tools/common.ts';
 
 export interface McpServerMetadata {
   websiteUrl?: string;
@@ -77,16 +77,13 @@ export function createDoorkingMcpServer(
     icons: buildServerIcons(metadata),
   });
 
-  if (policy.residentOnly || hasGrantedRelays(policy) || policy.allowResidentActivity) {
-    registerResidentTools(server, client, policy);
-  }
-
-  if (policy.residentOnly) {
-    return server;
-  }
+  registerResidentTools(server, client, policy);
 
   registerStaffTools(server, client, policy);
-  registerResourcesAndPrompts(server, client);
+
+  if (policy.allowRead) {
+    registerResourcesAndPrompts(server, client);
+  }
 
   return server;
 }

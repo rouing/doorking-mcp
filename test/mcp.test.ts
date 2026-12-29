@@ -4,8 +4,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { normalizeGateCapabilities as protocolNormalizeGateCapabilities } from '@rouing/doorking-protocol';
 import {
   BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT,
@@ -16,9 +14,8 @@ import {
   LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED,
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
   RS232_1812_LIVE_RELAYS_UNSUPPORTED,
-  SERIES4E_LIVE_RELAYS_UNSUPPORTED,
   WRITES_1812_DISABLED,
-  hashSendPreview,
+  cleanPhone,
   liveRelaysUnavailableLabel,
   liveRelaysUnsupportedMessage,
   normalizeGateCapabilities,
@@ -31,6 +28,7 @@ import {
   type SendPreview,
   type SystemFamily,
 } from '../src/client.ts';
+import { createMcpTestClient, type McpTestClient } from './helpers/harness.ts';
 
 function syntheticCapabilities(
   connType: ConnType = 'dks_cellular',
@@ -122,7 +120,6 @@ import {
   maskResident,
 } from '../src/masking.ts';
 import { createDoorkingMcpServer, type McpPolicy } from '../src/server.ts';
-import { normalizePortalMe } from '../src/tools/resident.ts';
 import {
   assertServerInitiated,
   boardFirmwareHints,
@@ -147,8 +144,8 @@ function getToolText(res: unknown): string {
 }
 
 async function withMockApi(
-  policy: McpPolicy,
-  fn: (ctx: { mcp: Client; state: MockApiState }) => Promise<void>,
+  policy: Omit<McpPolicy, 'allowRead'> & { allowRead?: boolean },
+  fn: (ctx: { mcp: McpTestClient; state: MockApiState }) => Promise<void>,
   opts: {
     token?: string;
     portalBuzzEnabled?: boolean;
@@ -197,6 +194,7 @@ async function withMockApi(
     preview: {
       changedBlocks: { 'names.bin': [1] },
       residentCounts: [1, 0],
+      diffHash: 'a'.repeat(64),
       changes: [
         {
           key: '101',
@@ -517,17 +515,14 @@ async function withMockApi(
     defaultGate: '5550100',
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
   });
-  const mcpServer = createDoorkingMcpServer(client, policy);
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTransport);
-  const mcpClient = new Client({ name: 'test-client', version: '1.0.0' });
-  await mcpClient.connect(clientTransport);
+  const mcpClient = createMcpTestClient(() =>
+    createDoorkingMcpServer(client, { allowRead: true, ...policy }),
+  );
 
   try {
     await fn({ mcp: mcpClient, state });
   } finally {
     await mcpClient.close();
-    await mcpServer.close();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -665,7 +660,7 @@ test('physical mode enforces exact diffHash on send_to_gate, omits body on DELET
     async ({ mcp, state }) => {
       const previewRes = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
       const previewJson = JSON.parse(getToolText(previewRes)) as { diffHash: string };
-      assert.strictEqual(previewJson.diffHash, hashSendPreview(state.preview));
+      assert.strictEqual(previewJson.diffHash, state.preview.diffHash);
 
       // Stale/wrong diffHash must be refused without calling POST /send.
       const badSend = await mcp.callTool({
@@ -707,14 +702,17 @@ test('physical mode enforces exact diffHash on send_to_gate, omits body on DELET
       assert.strictEqual(delCall.body, undefined);
       assert.strictEqual(delCall.contentType, undefined);
 
-      // Exact diffHash succeeds and sends { confirm: true }.
+      // Exact diffHash succeeds and forwards { confirm: true, expectedDiffHash }.
       const goodSend = await mcp.callTool({
         name: 'send_to_gate',
         arguments: { expectedDiffHash: previewJson.diffHash },
       });
       assert.ok(!goodSend.isError);
       const sendCall = state.calls.find((c) => c.method === 'POST' && c.url.endsWith('/send'));
-      assert.deepStrictEqual(sendCall?.body, { confirm: true });
+      assert.deepStrictEqual(sendCall?.body, {
+        confirm: true,
+        expectedDiffHash: previewJson.diffHash,
+      });
 
       // Relay pulse sends { "0": true, holdMinutes: 1, reason } matching PUT /relays contract.
       const pulse = await mcp.callTool({
@@ -735,9 +733,9 @@ test('physical mode enforces exact diffHash on send_to_gate, omits body on DELET
 test('resident-only mode hides staff tools and exposes explicitly granted hidden relays via allBuzzRelayLabels', async () => {
   await withMockApi(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
       grantedRelays: { '5550100': [2] },
       allowResidentActivity: false,
     },
@@ -791,9 +789,10 @@ test('list_my_gate_entrances reports Unknown and available=false when /status re
   ] as const) {
     await withMockApi(
       {
+        allowRead: false,
         allowWorkingCopyWrites: false,
         allowPhysical: false,
-        residentOnly: true,
+        grantedRelays: { '5550100': [0] },
         allowResidentActivity: false,
       },
       async ({ mcp, state }) => {
@@ -819,9 +818,10 @@ test('list_my_gate_entrances reports Unknown and available=false when /status re
 test('list_my_gate_entrances omits busy percent when percent is missing', async () => {
   await withMockApi(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
+      grantedRelays: { '5550100': [0] },
       allowResidentActivity: false,
     },
     async ({ mcp }) => {
@@ -988,9 +988,9 @@ for (const [connType, label] of [
   test(`${label} gate: resident entrances report live relays supported and open_my_gate buzzes`, async () => {
     await withMockApi(
       {
+        allowRead: false,
         allowWorkingCopyWrites: false,
         allowPhysical: false,
-        residentOnly: true,
         grantedRelays: { '5550100': [0] },
       },
       async ({ mcp, state }) => {
@@ -1040,9 +1040,9 @@ for (const [connType, label] of [
 test('IM Server Modem gate: list_my_gate_entrances marks entrances unsupported and open_my_gate refuses without buzzing', async () => {
   await withMockApi(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
       grantedRelays: { '5550100': [0] },
     },
     async ({ mcp, state }) => {
@@ -1079,9 +1079,9 @@ test('IM Server Modem gate: list_my_gate_entrances marks entrances unsupported a
 test('activity-only grant registers get_my_recent_activity and resolves gate independently of grantedRelays', async () => {
   await withMockApi(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
       grantedRelays: {},
       allowResidentActivity: true,
     },
@@ -1381,56 +1381,6 @@ test('normalizeGateCapabilities matches @rouing/doorking-protocol and normalizeG
   assert.strictEqual(malformed.capabilities.maxRelays, 0);
   assert.strictEqual(malformed.capabilities.entryCodeDigits, 0);
   assert.deepStrictEqual(malformed.capabilities.serialBauds, [19200]);
-
-  // normalizePortalMe normalizes missing, partial, and malformed /me gate.capabilities
-  const basePortalMe = {
-    gate: {
-      phoneNumber: '5550100',
-      siteName: 'Synthetic Gate',
-    },
-    unit: { directoryCode: '101', name: 'Smith, J' },
-    portal: {
-      buzzEnabled: true,
-      requirePasskeyForBuzz: false,
-      buzzRelayLabels: [{ relay: 0, name: 'Main Entry' }],
-    },
-  };
-  const meMissing = normalizePortalMe(
-    {
-      ...basePortalMe,
-      gate: { ...basePortalMe.gate, capabilities: undefined },
-    } as unknown as Parameters<typeof normalizePortalMe>[0],
-    'series4e',
-  );
-  assert.strictEqual(meMissing.gate.capabilities.systemFamily, 'series4e');
-  assert.strictEqual(meMissing.gate.capabilities.liveRelays, false);
-  assert.strictEqual(meMissing.gate.capabilities.maxRelays, 0);
-
-  const mePartial = normalizePortalMe(
-    {
-      ...basePortalMe,
-      gate: { ...basePortalMe.gate, capabilities: { liveRelays: true, maxRelays: 3 } },
-    } as Parameters<typeof normalizePortalMe>[0],
-    'series30',
-  );
-  assert.strictEqual(mePartial.gate.capabilities.liveRelays, true);
-  assert.strictEqual(mePartial.gate.capabilities.maxRelays, 3);
-  assert.strictEqual(mePartial.gate.capabilities.writesEnabled, false);
-
-  const meMalformed = normalizePortalMe(
-    {
-      ...basePortalMe,
-      gate: {
-        ...basePortalMe.gate,
-        capabilities: { liveRelays: 'yes', maxRelays: -1, serialBauds: ['bad', 19200] },
-      },
-    } as unknown as Parameters<typeof normalizePortalMe>[0],
-    'series1812',
-  );
-  assert.strictEqual(meMalformed.gate.capabilities.systemFamily, 'series1812');
-  assert.strictEqual(meMalformed.gate.capabilities.liveRelays, false);
-  assert.strictEqual(meMalformed.gate.capabilities.maxRelays, 0);
-  assert.deepStrictEqual(meMalformed.gate.capabilities.serialBauds, [19200]);
 });
 
 test('Local RS-232 (Web Serial) gate: list_gates preserves local_serial and start_gate_pull / send_to_gate / relays refuse', async () => {
@@ -1500,9 +1450,9 @@ test('Local RS-232 (Web Serial) gate: list_gates preserves local_serial and star
 test('Local RS-232 (Web Serial) gate: resident entrances report unsupported and open_my_gate refuses without buzzing', async () => {
   await withMockApi(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
       grantedRelays: { '5550100': [0] },
     },
     async ({ mcp, state }) => {
@@ -1554,9 +1504,9 @@ test('normalizeGateInfo keeps unknown connType label as sent and strips bridgeDe
 test('resident list_my_gate_entrances reports Offline when busyReason === offline', async () => {
   await withMockApi(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
       grantedRelays: { '5550100': [0] },
     },
     async ({ mcp }) => {
@@ -1709,9 +1659,9 @@ test('get_bridge_status returns p4-eth without wifiRssi, p4-wifi6 with wifiRssi,
 });
 
 async function withMock1812Api(
-  policy: McpPolicy,
+  policy: Omit<McpPolicy, 'allowRead'> & { allowRead?: boolean },
   fn: (ctx: {
-    mcp: Client;
+    mcp: McpTestClient;
     calls: Array<{ method: string; url: string; body: unknown }>;
   }) => Promise<void>,
   opts: {
@@ -1941,16 +1891,14 @@ async function withMock1812Api(
     token: 'dkg_test_1812',
     defaultGate: '5550181',
   });
-  const mcpServer = createDoorkingMcpServer(client, policy);
-  const [ct, st] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(st);
-  const mcp = new Client({ name: 'test-1812', version: '1.0.0' });
-  await mcp.connect(ct);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(client, { allowRead: true, ...policy }),
+  );
   try {
     await fn({ mcp, calls });
   } finally {
     await mcp.close();
-    await mcpServer.close();
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -2270,7 +2218,7 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
 
   assert.strictEqual(
     liveRelaysUnsupportedMessage('im_server_modem', 'series4e'),
-    SERIES4E_LIVE_RELAYS_UNSUPPORTED,
+    'Live relay control is not supported on Series 4E gates.',
   );
   assert.strictEqual(
     liveRelaysUnsupportedMessage('im_server_modem', 'series4e', 'connection'),
@@ -2293,7 +2241,11 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
     'Not supported on IM Server Modem',
   );
 
-  const uncoded409 = new DoorkingApiError(SERIES4E_LIVE_RELAYS_UNSUPPORTED, 409, {});
+  const uncoded409 = new DoorkingApiError(
+    'Live relay control is not supported on Series 4E gates.',
+    409,
+    {},
+  );
   assert.throws(
     () => rethrowLiveRelayError(uncoded409),
     (err: unknown) => err === uncoded409,
@@ -2327,6 +2279,7 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
       const preview: SendPreview = {
         changedBlocks: { 'names.bin': [1] },
         residentCounts: [10],
+        diffHash: 'b'.repeat(64),
         changes: [
           {
             key: '101',
@@ -2353,14 +2306,13 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
     token: 'test',
     defaultGate: '5550900',
   });
-  const mcpServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: true,
-    allowPhysical: true,
-  });
-  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTx);
-  const mcp = new Client({ name: 'test', version: '1.0' });
-  await mcp.connect(clientTx);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: true,
+    }),
+  );
   try {
     const masked = await fetchPendingDiff(api, '5550900');
     assert.strictEqual(masked.changes[0]?.fields.find((f) => f.field === 'Entry code')?.to, '••••');
@@ -2386,7 +2338,7 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
     assert.match(getToolText(blocked), /not openable/i);
   } finally {
     await mcp.close();
-    await mcpServer.close();
+    srv.closeAllConnections();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
@@ -2394,9 +2346,9 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
 test('resident tools enforce 1812 maxRelays bounds and rs232 unavailable copy', async () => {
   await withMock1812Api(
     {
+      allowRead: false,
       allowWorkingCopyWrites: false,
       allowPhysical: false,
-      residentOnly: true,
       grantedRelays: { '5550181': [0, 7, 8] },
     },
     async ({ mcp }) => {
@@ -2419,7 +2371,12 @@ test('resident tools enforce 1812 maxRelays bounds and rs232 unavailable copy', 
   );
 
   await withMock1812Api(
-    { allowWorkingCopyWrites: false, allowPhysical: false, residentOnly: true },
+    {
+      allowRead: false,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      grantedRelays: { '5550181': [0] },
+    },
     async ({ mcp }) => {
       const listRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
       assert.ok(!listRes.isError, getToolText(listRes));
@@ -2529,15 +2486,14 @@ test('list_my_gate_entrances excludes gates whose granted relays are all outside
   await listening.promise;
   const { port } = srv.address() as AddressInfo;
   const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'test' });
-  const mcpServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-    residentOnly: true,
-  });
-  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTx);
-  const mcp = new Client({ name: 'test', version: '1.0' });
-  await mcp.connect(clientTx);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: false,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      grantedRelays: { '5550901': [0], '5550902': [0, 1] },
+    }),
+  );
   try {
     const listRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
     assert.ok(!listRes.isError, getToolText(listRes));
@@ -2555,14 +2511,14 @@ test('list_my_gate_entrances excludes gates whose granted relays are all outside
     assert.strictEqual(statusCalls, 1, 'must not fetch /status for excluded gate');
   } finally {
     await mcp.close();
-    await mcpServer.close();
+    srv.closeAllConnections();
     const closed = Promise.withResolvers<void>();
     srv.close(() => closed.resolve());
     await closed.promise;
   }
 });
 
-test('G-3: maskHistoryEvent and get_change_history mask deviceNumber strictly via fieldKey / devType', async () => {
+test('maskHistoryEvent and get_change_history mask deviceNumber strictly via fieldKey / devType', async () => {
   const withoutDevType = maskHistoryEvent({
     fields: [
       { fieldKey: 'deviceNumber', field: 'Device number', from: '12345', to: '67890' },
@@ -2643,13 +2599,13 @@ test('G-3: maskHistoryEvent and get_change_history mask deviceNumber strictly vi
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
   const port = (api.address() as AddressInfo).port;
   const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'test-key' });
-  const server = createDoorkingMcpServer(client, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-  });
-  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(client, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
   try {
     const histRes = await mcp.callTool({ name: 'get_change_history', arguments: {} });
     assert.ok(!histRes.isError, getToolText(histRes));
@@ -2669,12 +2625,13 @@ test('G-3: maskHistoryEvent and get_change_history mask deviceNumber strictly vi
       { fieldKey: 'name', field: 'Name', from: 'Bob Old', to: 'Bob Tx' },
     ]);
   } finally {
-    await Promise.all([mcp.close(), server.close()]);
+    await mcp.close();
+    api.closeAllConnections();
     await new Promise<void>((resolve) => api.close(() => resolve()));
   }
 });
 
-test('G-10: search_directory matches deviceNumber only for non-access_code rows', async () => {
+test('search_directory matches deviceNumber only for non-access_code rows', async () => {
   const rows: ResidentRow[] = [
     {
       directoryCode: '25',
@@ -2733,13 +2690,13 @@ test('G-10: search_directory matches deviceNumber only for non-access_code rows'
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
   const port = (api.address() as AddressInfo).port;
   const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'test-key' });
-  const server = createDoorkingMcpServer(client, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-  });
-  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(client, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
   try {
     const txRes = await mcp.callTool({ name: 'search_directory', arguments: { query: '77889' } });
     assert.ok(!txRes.isError, getToolText(txRes));
@@ -2755,12 +2712,13 @@ test('G-10: search_directory matches deviceNumber only for non-access_code rows'
     const codeJson = JSON.parse(getToolText(codeRes)) as { totalMatches: number };
     assert.strictEqual(codeJson.totalMatches, 0);
   } finally {
-    await Promise.all([mcp.close(), server.close()]);
+    await mcp.close();
+    api.closeAllConnections();
     await new Promise<void>((resolve) => api.close(() => resolve()));
   }
 });
 
-test('G2-1: maskHistoryEvent masks access_code:* on Flash code and Device filter diffs', () => {
+test('maskHistoryEvent masks access_code:* on Flash code and Device filter diffs', () => {
   const masked = maskHistoryEvent({
     details: [
       {
@@ -2781,7 +2739,7 @@ test('G2-1: maskHistoryEvent masks access_code:* on Flash code and Device filter
   ]);
 });
 
-test('Wave 2: list_portal_requests masks payload phone and entryCode unless includeSensitive is true', async () => {
+test('list_portal_requests masks payload phone and entryCode unless includeSensitive is true', async () => {
   const api = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (req.url === '/api/gates') {
@@ -2818,13 +2776,13 @@ test('Wave 2: list_portal_requests masks payload phone and entryCode unless incl
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
   const port = (api.address() as AddressInfo).port;
   const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'dks_test' });
-  const server = createDoorkingMcpServer(client, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-  });
-  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(client, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
   try {
     const maskedRes = await mcp.callTool({
       name: 'list_portal_requests',
@@ -2854,12 +2812,13 @@ test('Wave 2: list_portal_requests masks payload phone and entryCode unless incl
     assert.strictEqual(raw.requests[1]?.payload.areaCode, '214');
     assert.strictEqual(raw.requests[1]?.payload.phone, '5550199');
   } finally {
-    await Promise.all([mcp.close(), server.close()]);
+    await mcp.close();
+    api.closeAllConnections();
     await new Promise<void>((resolve) => api.close(() => resolve()));
   }
 });
 
-test('Wave 2: search_directory matches only masked phone/entryCode values; query_transactions forwards query, masks entryCode, and preserves nextCursor', async () => {
+test('search_directory matches only masked phone/entryCode values; query_transactions forwards query, masks entryCode, and preserves nextCursor', async () => {
   const seenDataUrls: string[] = [];
   const api = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2919,13 +2878,13 @@ test('Wave 2: search_directory matches only masked phone/entryCode values; query
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
   const port = (api.address() as AddressInfo).port;
   const client = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: 'dks_test' });
-  const server = createDoorkingMcpServer(client, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-  });
-  const mcp = new Client({ name: 'test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), mcp.connect(clientTransport)]);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(client, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
   try {
     // Raw hidden phone prefix digits must NOT match.
     const prefixRes = await mcp.callTool({
@@ -2968,12 +2927,13 @@ test('Wave 2: search_directory matches only masked phone/entryCode values; query
     assert.strictEqual(txJson.hasMore, true);
     assert.strictEqual(txJson.nextCursor, 99);
   } finally {
-    await Promise.all([mcp.close(), server.close()]);
+    await mcp.close();
+    api.closeAllConnections();
     await new Promise<void>((resolve) => api.close(() => resolve()));
   }
 });
 
-test('Wave 2: pulse_gate_relay forwards trimmed reason in PUT /relays body', async () => {
+test('pulse_gate_relay forwards trimmed reason in PUT /relays body', async () => {
   await withMockApi(
     { allowWorkingCopyWrites: false, allowPhysical: true },
     async ({ mcp, state }) => {
@@ -2999,7 +2959,7 @@ test('Wave 2: pulse_gate_relay forwards trimmed reason in PUT /relays body', asy
   );
 });
 
-test('Wave 2: fetchPendingDiff distinguishes NO_PENDING_CHANGES from send-blocker 409s', async () => {
+test('fetchPendingDiff distinguishes NO_PENDING_CHANGES from send-blocker 409s', async () => {
   const cases: Array<{
     status: number;
     body: Record<string, unknown>;
@@ -3071,7 +3031,7 @@ test('Wave 2: fetchPendingDiff distinguishes NO_PENDING_CHANGES from send-blocke
   }
 });
 
-test('Wave 2: rethrowLiveRelayError matches LIVE_RELAYS_UNAVAILABLE code first', () => {
+test('rethrowLiveRelayError matches LIVE_RELAYS_UNAVAILABLE code first', () => {
   const errWithCode = new DoorkingApiError('Board unavailable right now.', 409, {
     error: 'Board unavailable right now.',
     code: 'LIVE_RELAYS_UNAVAILABLE',
@@ -3096,7 +3056,7 @@ test('Wave 2: rethrowLiveRelayError matches LIVE_RELAYS_UNAVAILABLE code first',
   );
 });
 
-test('Wave 2: gate-summary resource normalizes gate metadata and strips link targets', async () => {
+test('gate-summary resource normalizes gate metadata and strips link targets', async () => {
   await withMockApi(
     { allowWorkingCopyWrites: false, allowPhysical: false },
     async ({ mcp }) => {
@@ -3114,72 +3074,127 @@ test('Wave 2: gate-summary resource normalizes gate metadata and strips link tar
   );
 });
 
-test('Wave 2: MCP tool HTTP routes match API MCP_SCOPE_ROUTES contract', (t) => {
+test('MCP tool HTTP routes match API MCP_SCOPE_ROUTES contract', (t) => {
   const requestsPath = path.resolve(import.meta.dirname, '../../api/web/requests.ts');
   if (!fs.existsSync(requestsPath)) {
+    if (process.env.CI) {
+      assert.fail(`expected sibling API route contract file at ${requestsPath} in CI`);
+    }
     t.skip('api/web/requests.ts not present in standalone checkout');
     return;
   }
   const src = fs.readFileSync(requestsPath, 'utf8');
-  const allowedRoutes = new Set<string>();
+  const alwaysAllowed = new Set<string>();
   const alwaysMatch = /const\s+MCP_ALWAYS_ALLOWED\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/.exec(src);
   if (alwaysMatch?.[1]) {
     for (const m of alwaysMatch[1].matchAll(/['"`]([^'"`]+)['"`]/g)) {
-      if (m[1]) allowedRoutes.add(m[1]);
+      if (m[1]) alwaysAllowed.add(m[1]);
     }
   }
   const scopeBlock = /const\s+MCP_SCOPE_ROUTES[^=]*=\s*\{([\s\S]*?)\n\};/.exec(src);
   assert.ok(scopeBlock?.[1], 'expected MCP_SCOPE_ROUTES in api/web/requests.ts');
-  for (const m of scopeBlock[1].matchAll(/[`'"](GET|POST|PUT|PATCH|DELETE)\s+([^`'"]+)[`'"]/g)) {
-    const method = m[1];
-    const pattern = (m[2] ?? '')
-      .replace(/\$\{G\}/g, '/api/gates/:phone')
-      .replace(/\$\{P\}/g, '/api/portal/gates/:phone');
-    allowedRoutes.add(`${method} ${pattern}`);
+  const scopeRoutes = new Map<string, Set<string>>();
+  for (const sm of scopeBlock[1].matchAll(
+    /['"](doorking:[^'"]+)['"]\s*:\s*new\s+Set\(\[([\s\S]*?)\]\)/g,
+  )) {
+    const scope = sm[1];
+    const body = sm[2];
+    if (!scope || !body) continue;
+    const routes = new Set<string>();
+    for (const m of body.matchAll(/[`'"](GET|POST|PUT|PATCH|DELETE)\s+([^`'"]+)[`'"]/g)) {
+      const method = m[1];
+      const pattern = (m[2] ?? '')
+        .replace(/\$\{G\}/g, '/api/gates/:phone')
+        .replace(/\$\{P\}/g, '/api/portal/gates/:phone');
+      routes.add(`${method} ${pattern}`);
+    }
+    scopeRoutes.set(scope, routes);
   }
 
-  const expectedMcpRoutes = [
-    'GET /api/gates',
-    'GET /api/gates/:phone',
-    'GET /api/gates/:phone/residents',
-    'GET /api/gates/:phone/residents/suggest-code',
-    'GET /api/gates/:phone/residents/:code',
-    'GET /api/gates/:phone/residents/:code/history',
-    'GET /api/gates/:phone/data',
-    'GET /api/gates/:phone/job',
-    'GET /api/gates/:phone/settings',
-    'GET /api/gates/:phone/prefs',
-    'GET /api/gates/:phone/audit',
-    'GET /api/gates/:phone/history',
-    'GET /api/gates/:phone/pull-archive',
-    'GET /api/gates/:phone/schedules',
-    'GET /api/gates/:phone/relays',
-    'GET /api/gates/:phone/send',
-    'GET /api/gates/:phone/working-copy',
-    'GET /api/gates/:phone/snapshots',
-    'GET /api/gates/:phone/resident-requests',
-    'GET /api/gates/:phone/bridges',
-    'POST /api/gates/:phone/pull',
-    'POST /api/gates/:phone/residents',
-    'PUT /api/gates/:phone/residents/:code',
-    'DELETE /api/gates/:phone/residents/:code',
-    'PUT /api/gates/:phone/residents/:code/note',
-    'PUT /api/gates/:phone/settings',
-    'DELETE /api/gates/:phone/working-copy',
-    'POST /api/gates/:phone/resident-requests/:id/review',
-    'POST /api/gates/:phone/send',
-    'PUT /api/gates/:phone/relays',
-    'GET /api/portal/gates/:phone/me',
-    'GET /api/portal/gates/:phone/status',
-    'GET /api/portal/gates/:phone/activity',
-    'POST /api/portal/gates/:phone/buzz',
+  const readRoutes = scopeRoutes.get('doorking:read') ?? new Set<string>();
+  const routesByCapability: Array<{
+    capability: 'read' | 'stage' | 'physical' | 'portal';
+    scope: string;
+    allowReadFallback: boolean;
+    routes: string[];
+  }> = [
+    {
+      capability: 'read',
+      scope: 'doorking:read',
+      allowReadFallback: false,
+      routes: [
+        'GET /api/gates',
+        'GET /api/gates/:phone',
+        'GET /api/gates/:phone/residents',
+        'GET /api/gates/:phone/residents/suggest-code',
+        'GET /api/gates/:phone/residents/:code',
+        'GET /api/gates/:phone/residents/:code/history',
+        'GET /api/gates/:phone/data',
+        'GET /api/gates/:phone/job',
+        'GET /api/gates/:phone/settings',
+        'GET /api/gates/:phone/prefs',
+        'GET /api/gates/:phone/audit',
+        'GET /api/gates/:phone/history',
+        'GET /api/gates/:phone/pull-archive',
+        'GET /api/gates/:phone/schedules',
+        'GET /api/gates/:phone/relays',
+        'GET /api/gates/:phone/send',
+        'GET /api/gates/:phone/working-copy',
+        'GET /api/gates/:phone/snapshots',
+        'GET /api/gates/:phone/resident-requests',
+        'GET /api/gates/:phone/bridges',
+      ],
+    },
+    {
+      capability: 'stage',
+      scope: 'doorking:stage',
+      allowReadFallback: true,
+      routes: [
+        'POST /api/gates/:phone/pull',
+        'POST /api/gates/:phone/residents',
+        'PUT /api/gates/:phone/residents/:code',
+        'DELETE /api/gates/:phone/residents/:code',
+        'PUT /api/gates/:phone/residents/:code/note',
+        'PUT /api/gates/:phone/settings',
+        'DELETE /api/gates/:phone/working-copy',
+        'POST /api/gates/:phone/resident-requests/:id/review',
+      ],
+    },
+    {
+      capability: 'physical',
+      scope: 'doorking:physical',
+      allowReadFallback: true,
+      routes: ['POST /api/gates/:phone/send', 'PUT /api/gates/:phone/relays'],
+    },
+    {
+      capability: 'portal',
+      scope: 'doorking:portal',
+      allowReadFallback: false,
+      routes: [
+        'GET /api/portal/gates/:phone/me',
+        'GET /api/portal/gates/:phone/status',
+        'GET /api/portal/gates/:phone/activity',
+        'POST /api/portal/gates/:phone/buzz',
+      ],
+    },
   ];
-  for (const route of expectedMcpRoutes) {
-    assert.ok(allowedRoutes.has(route), `Route missing from API MCP_SCOPE_ROUTES: ${route}`);
+  for (const { capability, scope, allowReadFallback, routes } of routesByCapability) {
+    const allowed = scopeRoutes.get(scope);
+    assert.ok(allowed, `expected scope ${scope} in API MCP_SCOPE_ROUTES`);
+    for (const route of routes) {
+      const ok =
+        allowed.has(route) ||
+        alwaysAllowed.has(route) ||
+        (allowReadFallback && readRoutes.has(route));
+      assert.ok(
+        ok,
+        `Capability "${capability}" route not allowed under "${scope}"${allowReadFallback ? ' / doorking:read' : ''} / MCP_ALWAYS_ALLOWED: ${route}`,
+      );
+    }
   }
 });
 
-test('Wave 2 parity: normalizeGateInfo sets systemFamilyLabel and preserves explicit false flags and missing supportsMemPlus', async () => {
+test('normalizeGateInfo sets systemFamilyLabel and preserves explicit false flags and missing supportsMemPlus', async () => {
   assert.strictEqual(systemFamilyLabel('series30'), 'Series 30');
   assert.strictEqual(systemFamilyLabel('series4e'), 'Series 4E (1803PC/1815/1817/1818)');
   assert.strictEqual(systemFamilyLabel('series1812'), 'Series 1812');
@@ -3285,14 +3300,13 @@ test('Wave 2 parity: normalizeGateInfo sets systemFamilyLabel and preserves expl
     baseUrl: `http://127.0.0.1:${addr.port}`,
     token: 'dks_test',
   });
-  const mcpServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-  });
-  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTx);
-  const mcp = new Client({ name: 'test', version: '1.0' });
-  await mcp.connect(clientTx);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
   try {
     const res = await mcp.callTool({ name: 'list_gates', arguments: {} });
     assert.ok(!res.isError, getToolText(res));
@@ -3304,14 +3318,15 @@ test('Wave 2 parity: normalizeGateInfo sets systemFamilyLabel and preserves expl
     assert.strictEqual(data.gates[1]?.systemFamilyLabel, 'Series 4E (1803PC/1815/1817/1818)');
     assert.strictEqual(data.gates[2]?.systemFamilyLabel, 'Series 1812');
   } finally {
-    await Promise.all([mcp.close(), mcpServer.close()]);
+    await mcp.close();
+    srv.closeAllConnections();
     const closeDone = Promise.withResolvers<void>();
     srv.close(() => closeDone.resolve());
     await closeDone.promise;
   }
 });
 
-test('Wave 2 parity: liveRelaysUnsupportedMessage covers boardRevision (staff vs resident), family, and connection', () => {
+test('liveRelaysUnsupportedMessage covers boardRevision (staff vs resident), family, and connection', () => {
   const staffRev = liveRelaysUnsupportedMessage('network_tcp', 'series30', 'boardRevision', 'B');
   assert.match(staffRev, /board revision B/i);
   assert.match(staffRev, /Gate connection in System Settings/i);
@@ -3331,7 +3346,7 @@ test('Wave 2 parity: liveRelaysUnsupportedMessage covers boardRevision (staff vs
 
   assert.strictEqual(
     liveRelaysUnsupportedMessage('im_server_modem', 'series4e', 'family'),
-    SERIES4E_LIVE_RELAYS_UNSUPPORTED,
+    'Live relay control is not supported on Series 4E gates.',
   );
   assert.strictEqual(
     liveRelaysUnsupportedMessage('dks_cellular', 'series30', 'family'),
@@ -3355,7 +3370,7 @@ test('Wave 2 parity: liveRelaysUnsupportedMessage covers boardRevision (staff vs
   );
 });
 
-test('Wave 2 parity: pulse_gate_relay allows release on boardRevision while blocking open and resident never leaks revision', async () => {
+test('pulse_gate_relay allows release on boardRevision while blocking open and resident never leaks revision', async () => {
   const calls: Array<{ method: string; url: string; body: unknown }> = [];
   const srv = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -3443,24 +3458,21 @@ test('Wave 2 parity: pulse_gate_relay allows release on boardRevision while bloc
     defaultGate: '5550105',
   });
 
-  const staffServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: true,
-  });
-  const [staffClientTx, staffServerTx] = InMemoryTransport.createLinkedPair();
-  await staffServer.connect(staffServerTx);
-  const staffMcp = new Client({ name: 'staff-test', version: '1.0' });
-  await staffMcp.connect(staffClientTx);
-
-  const resServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-    residentOnly: true,
-  });
-  const [resClientTx, resServerTx] = InMemoryTransport.createLinkedPair();
-  await resServer.connect(resServerTx);
-  const resMcp = new Client({ name: 'resident-test', version: '1.0' });
-  await resMcp.connect(resClientTx);
+  const staffMcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: true,
+    }),
+  );
+  const resMcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: false,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      grantedRelays: { '5550105': [0] },
+    }),
+  );
 
   try {
     const openRes = await staffMcp.callTool({
@@ -3498,18 +3510,20 @@ test('Wave 2 parity: pulse_gate_relay allows release on boardRevision while bloc
     assert.doesNotMatch(residentText, /revision B/i);
     assert.doesNotMatch(residentText, /System Settings/i);
   } finally {
-    await Promise.all([staffMcp.close(), staffServer.close(), resMcp.close(), resServer.close()]);
+    await Promise.all([staffMcp.close(), resMcp.close()]);
+    srv.closeAllConnections();
     const closeDone = Promise.withResolvers<void>();
     srv.close(() => closeDone.resolve());
     await closeDone.promise;
   }
 });
 
-test('Wave 2 parity: get_job_status returns errorCode, send_to_gate has no forceOverwrite, preview_pending_changes returns profileBlockers, and draft/upsert pass through', async () => {
+test('get_job_status returns errorCode, send_to_gate has no forceOverwrite, preview_pending_changes returns profileBlockers, and draft/upsert pass through', async () => {
   const calls: Array<{ method: string; url: string; body: unknown }> = [];
   const preview: SendPreview = {
     changedBlocks: { 'names.bin': [0] },
     residentCounts: [1],
+    diffHash: 'c'.repeat(64),
     changes: [
       {
         key: '101',
@@ -3603,14 +3617,13 @@ test('Wave 2 parity: get_job_status returns errorCode, send_to_gate has no force
     token: 'dks_test',
     defaultGate: '5550100',
   });
-  const mcpServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: true,
-    allowPhysical: true,
-  });
-  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTx);
-  const mcp = new Client({ name: 'test', version: '1.0' });
-  await mcp.connect(clientTx);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: true,
+    }),
+  );
 
   try {
     const listed = await mcp.listTools();
@@ -3663,7 +3676,10 @@ test('Wave 2 parity: get_job_status returns errorCode, send_to_gate has no force
     });
     assert.ok(!sendRes.isError, getToolText(sendRes));
     const sendCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/send'));
-    assert.deepStrictEqual(sendCall?.body, { confirm: true });
+    assert.deepStrictEqual(sendCall?.body, {
+      confirm: true,
+      expectedDiffHash: diffMasked.diffHash,
+    });
 
     const settingRes = await mcp.callTool({
       name: 'update_board_setting_draft',
@@ -3697,7 +3713,8 @@ test('Wave 2 parity: get_job_status returns errorCode, send_to_gate has no force
     );
     assert.deepStrictEqual(postRes.body.cards, ['0000']);
   } finally {
-    await Promise.all([mcp.close(), mcpServer.close()]);
+    await mcp.close();
+    srv.closeAllConnections();
     const closeDone = Promise.withResolvers<void>();
     srv.close(() => closeDone.resolve());
     await closeDone.promise;
@@ -3748,14 +3765,13 @@ test('pulse_gate_relay allows release when relay is outside openableRelays while
     token: 'test',
     defaultGate: '5551834',
   });
-  const mcpServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: true,
-  });
-  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTx);
-  const mcp = new Client({ name: 'test', version: '1.0' });
-  await mcp.connect(clientTx);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: true,
+    }),
+  );
   try {
     const blockedOpen = await mcp.callTool({
       name: 'pulse_gate_relay',
@@ -3789,7 +3805,8 @@ test('pulse_gate_relay allows release when relay is outside openableRelays while
       reason: 'Emergency release of relay 0',
     });
   } finally {
-    await Promise.all([mcp.close(), mcpServer.close()]);
+    await mcp.close();
+    srv.closeAllConnections();
     const closeDone = Promise.withResolvers<void>();
     srv.close(() => closeDone.resolve());
     await closeDone.promise;
@@ -3860,15 +3877,14 @@ test('list_my_gate_entrances omits boardRevision letter and System Settings guid
   const addr = srv.address();
   assert.ok(addr && typeof addr === 'object');
   const api = new DoorkingApiClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'test' });
-  const mcpServer = createDoorkingMcpServer(api, {
-    allowWorkingCopyWrites: false,
-    allowPhysical: false,
-    residentOnly: true,
-  });
-  const [clientTx, serverTx] = InMemoryTransport.createLinkedPair();
-  await mcpServer.connect(serverTx);
-  const mcp = new Client({ name: 'test', version: '1.0' });
-  await mcp.connect(clientTx);
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: false,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+      grantedRelays: { '5550917': [0] },
+    }),
+  );
   try {
     const listRes = await mcp.callTool({ name: 'list_my_gate_entrances', arguments: {} });
     assert.ok(!listRes.isError, getToolText(listRes));
@@ -3899,9 +3915,206 @@ test('list_my_gate_entrances omits boardRevision letter and System Settings guid
     assert.doesNotMatch(openText, /Gate login/i);
     assert.doesNotMatch(openText, /Web Serial/i);
   } finally {
-    await Promise.all([mcp.close(), mcpServer.close()]);
+    await mcp.close();
+    srv.closeAllConnections();
     const closeDone = Promise.withResolvers<void>();
     srv.close(() => closeDone.resolve());
     await closeDone.promise;
+  }
+});
+
+test('preview_pending_changes redacts raw workingCopy conflicts unless includeSensitive is true', async () => {
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/working-copy') {
+      res.end(
+        JSON.stringify({
+          exists: true,
+          edited: true,
+          conflicts: [{ kind: 'field', key: '101', label: 'Entry', gate: '1234', mine: '5678' }],
+          cache: {
+            conflicts: [
+              { kind: 'field', key: '102', label: 'Phone', gate: '5551111', mine: '5552222' },
+            ],
+          },
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+      res.end(
+        JSON.stringify({
+          changedBlocks: { 'names.bin': [1] },
+          residentCounts: [1],
+          diffHash: 'd'.repeat(64),
+          changes: [],
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listening = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listening.resolve());
+  await listening.promise;
+  const addr = srv.address() as AddressInfo;
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
+  try {
+    const maskedRes = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
+    const maskedText = getToolText(maskedRes);
+    assert.ok(!maskedText.includes('1234'));
+    assert.ok(!maskedText.includes('5678'));
+    assert.ok(!maskedText.includes('5551111'));
+    assert.ok(!maskedText.includes('5552222'));
+    assert.match(maskedText, /\[redacted\]/);
+
+    const rawRes = await mcp.callTool({
+      name: 'preview_pending_changes',
+      arguments: { includeSensitive: true },
+    });
+    const rawText = getToolText(rawRes);
+    assert.ok(rawText.includes('1234'));
+    assert.ok(rawText.includes('5678'));
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test('gate-recent-transactions resource strips raw payload field', async () => {
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url?.startsWith('/api/gates/5550100/data')) {
+      res.end(
+        JSON.stringify({
+          transactions: {
+            updated: '2026-12-01T00:00:00Z',
+            rows: [
+              {
+                ts: 1700000000,
+                date: '2026-12-01',
+                time: '12:00:00',
+                eventType: 'Entry Code',
+                lookup: 'entryCode',
+                number: '4829',
+                raw: 'RAW-SENSITIVE-RECORD-4829',
+              },
+            ],
+          },
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listening = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listening.resolve());
+  await listening.promise;
+  const addr = srv.address() as AddressInfo;
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
+  try {
+    const res = await mcp.readResource({ uri: 'doorking://gates/5550100/transactions/recent' });
+    const text = res.contents[0]?.text ?? '';
+    assert.ok(!text.includes('RAW-SENSITIVE-RECORD'));
+    assert.ok(!text.includes('"raw"'));
+    assert.ok(text.includes('••••'));
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test('non-digit phone strings are rejected explicitly instead of falling back to defaultGate', async () => {
+  assert.throws(() => cleanPhone('abc'), /Invalid gate phone/);
+  assert.throws(() => cleanPhone('555-0100'), /Invalid gate phone/);
+  assert.strictEqual(cleanPhone(''), '');
+  assert.strictEqual(cleanPhone('5550100'), '5550100');
+
+  const api = new DoorkingApiClient({
+    baseUrl: 'http://127.0.0.1:1',
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  await assert.rejects(() => api.resolveGate('not-a-phone'), /Invalid gate phone/);
+  await assert.rejects(() => api.resolveGate('555abc'), /Invalid gate phone/);
+  assert.strictEqual(await api.resolveGate(undefined), '5550100');
+});
+
+test('send_to_gate fails closed when server omits diffHash', async () => {
+  const calls: string[] = [];
+  const srv = http.createServer((req, res) => {
+    calls.push(`${req.method} ${req.url}`);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates/5550100') {
+      res.end(JSON.stringify(syntheticGate()));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+      res.end(JSON.stringify({ changedBlocks: { 'names.bin': [1] }, residentCounts: [1] }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listening = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listening.resolve());
+  await listening.promise;
+  const addr = srv.address() as AddressInfo;
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: true,
+    }),
+  );
+  try {
+    const res = await mcp.callTool({
+      name: 'send_to_gate',
+      arguments: { phone: '5550100', expectedDiffHash: 'a'.repeat(64) },
+    });
+    assert.strictEqual(res.isError, true);
+    assert.match(getToolText(res), /did not return a diffHash/i);
+    assert.ok(!calls.some((c) => c.startsWith('POST ')));
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
   }
 });

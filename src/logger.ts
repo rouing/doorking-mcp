@@ -6,9 +6,12 @@
  */
 import type { NextFunction, Request, Response } from 'express';
 
+const TOKEN_RE = /dk[msrg]_[A-Za-z0-9._-]+/gi;
+const CONSENT_PATH_RE = /^\/oauth\/consent\/[^/]+/i;
+
 function formatErr(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
+  if (err instanceof Error) return err.message.replace(TOKEN_RE, 'dk[redacted]');
+  return String(err).replace(TOKEN_RE, 'dk[redacted]');
 }
 
 export function logInfo(area: string, message: string): void {
@@ -24,12 +27,14 @@ export function logError(area: string, message: string, err?: unknown): void {
   process.stderr.write(`[doorking-mcp:${area}] ERROR ${message}${suffix}\n`);
 }
 
-function sanitizePath(rawUrl: string): string {
-  const pathOnly = rawUrl.split('?')[0] || '/';
-  return pathOnly.replace(/^\/oauth\/consent\/[^/]+$/, '/oauth/consent/:id');
+/** Strips query/fragment, collapses consent paths, and redacts embedded DoorKing tokens from log paths. */
+export function sanitizePath(rawUrl: string): string {
+  const pathOnly = rawUrl.split(/[?#]/, 1)[0] || '/';
+  if (CONSENT_PATH_RE.test(pathOnly)) return '/oauth/consent/:id';
+  return pathOnly.replace(TOKEN_RE, 'dk[redacted]');
 }
 
-/** Express request logger writing method, path (no query/headers/consent ID), status, and duration to stderr. */
+/** Express request logger writing method, path (no query/headers/consent ID/tokens), status, and duration to stderr. */
 export function createRequestLogger() {
   return (req: Request, res: Response, next: NextFunction): void => {
     const start = Date.now();

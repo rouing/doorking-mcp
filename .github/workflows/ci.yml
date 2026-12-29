@@ -16,13 +16,29 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: mcp
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rouing/doorking-api
+          ref: main
+          path: api
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: web/requests.ts
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: npm
+          cache-dependency-path: mcp/package-lock.json
           registry-url: 'https://npm.pkg.github.com'
           scope: '@rouing'
 

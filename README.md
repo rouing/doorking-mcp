@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/icon.png" alt="DoorKing Gate Manager" width="96" />
   <h1>DoorKing Gate Manager — MCP Server</h1>
-  <p><em>Model Context Protocol (MCP) server (<code>@rouing/doorking-mcp</code>) exposing guarded AI-agent access to DoorKing gates over stdio and Streamable HTTP (OAuth 2.1 + PKCE).</em></p>
+  <p><em>Stateless Model Context Protocol (MCP) Resource Server (<code>@rouing/doorking-mcp</code>) built on <code>@modelcontextprotocol/server</code> v2 and <code>@modelcontextprotocol/node</code>, exposing guarded AI-agent access to DoorKing gates over stdio and Streamable HTTP.</em></p>
   <p>
     <a href="https://github.com/rouing/doorking-mcp/actions/workflows/docker.yml"><img src="https://img.shields.io/github/actions/workflow/status/rouing/doorking-mcp/docker.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=GHCR%20build" alt="GHCR Build" /></a>
     <a href="https://github.com/rouing/doorking-mcp/actions/workflows/publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/rouing/doorking-mcp/publish.yml?style=flat-square&logo=npm&logoColor=white&label=npm%20publish" alt="npm Publish" /></a>
@@ -22,17 +22,17 @@
 
 ## About
 
-`@rouing/doorking-mcp` is the Model Context Protocol (MCP) server for [DoorKing Gate Manager](https://github.com/rouing/doorking-api). It connects AI assistants (Claude Desktop, Cursor, Auggie, and remote MCP clients) to DoorKing telephone-entry gates strictly through the `doorking-api` REST interface, supporting both **local `stdio`** with scoped API keys and **remote Streamable HTTP** with interactive **OAuth 2.1 + PKCE** user consent.
+`@rouing/doorking-mcp` is a stateless, thin Model Context Protocol (MCP) Resource Server for [DoorKing Gate Manager](https://github.com/rouing/doorking-api), built on `@modelcontextprotocol/server` v2 and `@modelcontextprotocol/node`. It connects AI assistants (Claude Desktop, Cursor, Auggie, and remote MCP clients) to DoorKing telephone-entry gates strictly through the `doorking-api` REST interface, supporting both **local `stdio`** with scoped API keys and **remote Streamable HTTP** backed by OAuth 2.1 + PKCE bearer tokens. The OAuth 2.1 Authorization Server, Dynamic Client Registration (DCR), consent UI, refresh tokens, and rate limiting all live in `doorking-api`.
 
 ## Safety, Consent & Guardrails
 
-- **2-Step OAuth 2.1 Consent Flow (`/oauth/consent/:id` → `/oauth/approve`):**
+- **2-Step OAuth 2.1 Consent Flow (hosted by `doorking-api` at `/oauth/consent/:id` → `/oauth/approve`):**
   - **Step 1 (Authentication):** Supports WebAuthn Passkey sign-in, per-gate OIDC Single Sign-On (with email-first discovery via `POST /api/auth/lookup` as the user enters their username or work email, hiding the password box when SSO is required), Resident Social Login (Google, Microsoft, Apple, Facebook, LinkedIn via `/api/social/start` when enabled on the server and gate), Username/Password, or automatic reuse of an existing same-origin DoorKing browser session.
   - **Step 2 (Granular Permissions):** Users choose exact per-relay Buzz Me In permissions across their accessible gates, optional access to their own recent gate activity, and (for Admins and Editors in a full `authClass === 'full'` session when server-enabled) working-copy staging edits (`doorking:stage`) and Tier 2 physical gate control (`doorking:physical`). Sessions authenticated via Resident Social Login (`authClass === 'social_resident'`) are strictly scoped to `doorking:portal` on eligible resident gates and never expose staff/admin scopes or hidden staff gates.
-  - **Multi-Origin & Per-Gate Custom Domain Support:** Polls `doorking-api` (`GET /internal/allowed-hosts`) every 30 seconds (plus on-miss refresh with a 2-second cooldown) so any verified per-gate custom domain (`community.example.org`) is automatically accepted by `Host` validation, served dynamic per-origin OAuth 2.1 metadata (`/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource` with bounded LRU caching), rendered with that gate's custom branding on `/oauth/consent/:id` (`GET /api/session?domain=<host>`), and recorded as `mcpGrant.origin` on `POST /api/session/mint-bearer`.
-  - **Fail-Closed Origin Binding:** Both authorization code exchange (`/token`, RFC 9207 mix-up protection) and every `/mcp` bearer request verify that `mcpGrant.origin === reqOrigin`—failing closed whenever `mcpGrant.origin` is missing or does not match the active request origin.
-  - **Consent Hardening:** Displays the client's `redirect_uri` host, binds the consent session with an `HttpOnly; SameSite=Lax` CSRF cookie (`dk_mcp_consent`), enforces `Origin` validation on `POST /oauth/approve` against the active request origin, sets `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`frame-ancestors 'none'`), and rate-limits `/oauth/consent/:id` (60/15m) and `/oauth/approve` (30/15m).
-- **Persistent Grants & Instant Revocation:** Per-relay and scope grants are stored in PostgreSQL (`sessions.mcp_grant`), survive server restarts, and are verified live against `GET /api/session` on every MCP request (zero verify cache) so revoking a client in **User Settings → Connected AI & Voice Clients** (`GET/DELETE /api/me/ai-clients`, covering both MCP AI assistants and optional [Amazon Alexa](https://github.com/rouing/doorking-alexa) voice links) or `/revoke` takes effect immediately.
+  - **Multi-Origin & Per-Gate Custom Domain Support:** `doorking-mcp` polls `doorking-api` (`GET /internal/allowed-hosts`) every 30 seconds (plus on-miss refresh with a 2-second cooldown) so any verified per-gate custom domain (`community.example.org`) is automatically accepted by `Host` validation and served dynamic per-origin RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` with bounded LRU caching). `doorking-api` serves `/.well-known/oauth-authorization-server`, renders custom branding on `/oauth/consent/:id`, and records the grant origin in PostgreSQL (`oauth_grants.grant_data`).
+  - **Fail-Closed Origin Binding:** Authorization code exchange (`/token` in `doorking-api`, RFC 9207 mix-up protection) and every `/mcp` bearer request (verified via `POST /internal/mcp/verify-token` with `X-Doorking-Mcp-Origin` forwarded on internal-host requests) verify that the grant origin matches the active request origin—failing closed whenever the origin is missing or does not match.
+  - **Consent Hardening:** Enforced by `doorking-api`: displays the client's `redirect_uri` host, binds the consent session with an `HttpOnly; SameSite=Lax` CSRF cookie (`dk_mcp_consent`), enforces `Origin` validation on `POST /oauth/approve` against the active request origin, sets `X-Frame-Options: DENY` and a strict `Content-Security-Policy` (`frame-ancestors 'none'`), and applies rate limiting to `/oauth/consent/:id`, `/oauth/approve`, and `/token`.
+- **Stateless Resource Server, Persistent Grants & Instant Revocation:** `doorking-mcp` stores no local files or database state. Per-relay and scope grants live in PostgreSQL (`oauth_grants.grant_data`) with `dkm_` access tokens and `dkr_` refresh tokens, survive server restarts, and are verified live against `POST /internal/mcp/verify-token` on every MCP request (zero verify cache) so revoking a client in **User Settings → Connected AI & Voice Clients** (`GET/DELETE /api/me/ai-clients`, covering both MCP AI assistants and optional [Amazon Alexa](https://github.com/rouing/doorking-alexa) voice links) or `/revoke` takes effect immediately.
 - **Role-Isolated Toolsets:** Resident-only accounts only ever receive their authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`, and optional `get_my_recent_activity`)—never staff tools or keypad entry codes.
 - **Read-Only by Default:** Working-copy mutations (`doorking:stage`) and physical gate operations (`doorking:physical`) are disabled unless explicitly opted in via environment variables, granted during OAuth consent, and enforced server-side on both the MCP server and `doorking-api`.
 - **Working-Copy Staging:** Directory and board-setting edits modify the server's local working copy only and never contact physical gate hardware directly.
@@ -176,7 +176,7 @@ Add `@rouing/doorking-mcp` to your MCP client configuration:
 
 ### 2. Remote Streamable HTTP (OAuth 2.1 + PKCE)
 
-Start the HTTP server (serves `/mcp`, `/mcp/health`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`, `/register`, `/authorize`, `/oauth/consent/:id`, `/oauth/approve`, `/token`, and `/revoke`):
+Start the stateless HTTP Resource Server (serves `/mcp`, `/mcp/health`, `/.well-known/oauth-protected-resource`, and `/.well-known/oauth-protected-resource/mcp`):
 
 ```bash
 DOORKING_API_URL=http://127.0.0.1:8080 \
@@ -188,7 +188,17 @@ DOORKING_ALLOW_WRITES=true \
 npm run start:http
 ```
 
-Reverse-proxy `/mcp`, `/authorize`, `/oauth/*`, `/token`, `/register`, `/revoke`, and `/.well-known/oauth-*` on the same domain as `doorking-api`. Remote MCP clients authenticate interactively via the 2-step OAuth 2.1 + PKCE consent flow without storing raw admin API keys on client devices, and issued grants persist in PostgreSQL until revoked from **User Settings → Connected AI & Voice Clients**.
+On every `/mcp` bearer request, `doorking-mcp` calls `POST /internal/mcp/verify-token` on `DOORKING_API_URL` and forwards the verified public origin via `X-Doorking-Mcp-Origin` on internal-host requests (both Docker/Kubernetes service URLs such as `http://api:8080` and loopback `http://127.0.0.1:8080` deployments) so `dkm_` origin binding works behind a reverse proxy.
+
+Configure your reverse proxy with this same-origin split:
+
+| Path Match                                                                                            | Upstream    | Notes                                                  |
+| ----------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------ |
+| `/internal`, `/internal/*`                                                                            | _(blocked)_ | Return `404` at the edge; never expose publicly        |
+| `/.well-known/oauth-authorization-server`, `/authorize`, `/token`, `/register`, `/revoke`, `/oauth/*` | `api:8080`  | OAuth 2.1 AS, DCR, consent UI, and refresh tokens      |
+| `/mcp`, `/mcp/*`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/*`  | `mcp:8081`  | Streamable HTTP SSE (`flush_interval -1`) and RFC 9728 |
+
+Remote MCP clients authenticate interactively via the 2-step OAuth 2.1 + PKCE consent flow without storing raw admin API keys on client devices. Issued grants (`oauth_grants.grant_data`) and tokens (`dkm_` / `dkr_`) persist in PostgreSQL until revoked from **User Settings → Connected AI & Voice Clients** or `/revoke`.
 
 ### 3. Running with Docker
 
@@ -215,7 +225,7 @@ Verified against [`src/config.ts`](src/config.ts):
 | Variable                  | Default                                                      | Description                                                                                                                                                                                                                                          |
 | ------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DOORKING_API_URL`        | `http://127.0.0.1:8080`                                      | Base URL of `doorking-api`                                                                                                                                                                                                                           |
-| `DOORKING_API_KEY`        | _(empty)_                                                    | Scoped gate API key (`dkg_...`) for `stdio` mode                                                                                                                                                                                                     |
+| `DOORKING_API_KEY`        | _(empty)_                                                    | Scoped gate API key (`dkg_...` or `dkm_...`) for `stdio` mode                                                                                                                                                                                        |
 | `DOORKING_DEFAULT_GATE`   | _(empty)_                                                    | Default gate phone digits when callers omit `phone`                                                                                                                                                                                                  |
 | `DOORKING_ALLOW_WRITES`   | `false`                                                      | Enable working-copy write & pull tools (`doorking:stage`)                                                                                                                                                                                            |
 | `DOORKING_ALLOW_PHYSICAL` | `false`                                                      | Enable physical gate hardware tools (`send_to_gate`, `pulse_gate_relay`)                                                                                                                                                                             |
@@ -224,7 +234,6 @@ Verified against [`src/config.ts`](src/config.ts):
 | `MCP_PUBLIC_URL`          | `http://127.0.0.1:<port>`                                    | Primary external HTTPS issuer URL for OAuth 2.1 metadata                                                                                                                                                                                             |
 | `MCP_ALLOWED_HOSTS`       | `[<MCP_PUBLIC_URL host>, 127.0.0.1, localhost]`              | Comma-separated static allowed `Host` headers (for example `hub.example.com,app.example.com,127.0.0.1,localhost`), merged automatically at runtime with verified per-gate custom domains polled from `GET /internal/allowed-hosts` on `doorking-api` |
 | `MCP_TRUST_PROXY`         | `true` on loopback (`127.0.0.1`/`::1`), `false` on `0.0.0.0` | Trust 1 reverse-proxy hop (`X-Forwarded-For`) for rate limiting and request logging                                                                                                                                                                  |
-| `MCP_CLIENTS_FILE`        | `./data/oauth-clients.json`                                  | JSON file path for persisting dynamic OAuth 2.1 client registrations across restarts                                                                                                                                                                 |
 | `MCP_ICON_URL`            | _(derived from `MCP_PUBLIC_URL`)_                            | Optional custom icon URL advertised in MCP server metadata                                                                                                                                                                                           |
 
 ## Development & Tests
@@ -269,4 +278,4 @@ DoorKing Gate Manager is an independent open-source project and is not affiliate
 
 Licensed under the [MIT License](LICENSE).
 
-_Last reviewed: 2026-12-28_
+_Last reviewed: 2026-12-29_

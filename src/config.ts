@@ -1,11 +1,11 @@
 /**
  * @module config
  *
- * Environment parsing, port validation, and frozen runtime configuration for stdio and HTTP MCP entrypoints.
+ * Environment parsing, zod validation, and frozen runtime configuration for stdio and HTTP MCP entrypoints.
  */
 import fs from 'node:fs';
-import path from 'node:path';
-import type { McpPolicy } from './tools/common.ts';
+import * as z from 'zod';
+import type { HttpOperatorPolicy, McpPolicy } from './tools/common.ts';
 
 const pkgJson = JSON.parse(
   // eslint-disable-next-line security/detect-non-literal-fs-filename -- Static package.json path resolved relative to import.meta.url.
@@ -38,6 +38,36 @@ export function parsePort(raw: string | undefined, fallback = 8081): number {
   return port;
 }
 
+const httpUrlSchema = z
+  .url()
+  .refine((v) => v.startsWith('http://') || v.startsWith('https://'), 'Must be an http(s) URL');
+
+const stdioConfigSchema = z.object({
+  baseUrl: httpUrlSchema,
+  token: z.string(),
+  defaultGate: z.string().regex(/^\d*$/, 'DOORKING_DEFAULT_GATE must contain digits only'),
+  policy: z.object({
+    allowRead: z.boolean(),
+    allowWorkingCopyWrites: z.boolean(),
+    allowPhysical: z.boolean(),
+  }),
+});
+
+const httpConfigSchema = z.object({
+  port: z.number().int().min(1).max(65535),
+  host: z.string().min(1),
+  apiBaseUrl: httpUrlSchema,
+  publicIssuerUrl: httpUrlSchema,
+  defaultGate: z.string().regex(/^\d*$/, 'DOORKING_DEFAULT_GATE must contain digits only'),
+  allowedHosts: z.array(z.string().min(1)).readonly(),
+  trustProxy: z.boolean().optional(),
+  iconUrl: httpUrlSchema.optional(),
+  policy: z.object({
+    allowWorkingCopyWrites: z.boolean(),
+    allowPhysical: z.boolean(),
+  }),
+});
+
 export interface StdioConfig {
   readonly baseUrl: string;
   readonly token: string;
@@ -46,14 +76,17 @@ export interface StdioConfig {
 }
 
 export function loadStdioConfig(): Readonly<StdioConfig> {
-  const baseUrl = process.env.DOORKING_API_URL || 'http://127.0.0.1:8080';
-  const token = process.env.DOORKING_API_KEY || '';
-  const defaultGate = process.env.DOORKING_DEFAULT_GATE || '';
-  const policy: Readonly<McpPolicy> = Object.freeze({
-    allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),
-    allowPhysical: boolEnv('DOORKING_ALLOW_PHYSICAL', false),
+  const parsed = stdioConfigSchema.parse({
+    baseUrl: (process.env.DOORKING_API_URL || 'http://127.0.0.1:8080').trim(),
+    token: process.env.DOORKING_API_KEY || '',
+    defaultGate: (process.env.DOORKING_DEFAULT_GATE || '').trim(),
+    policy: {
+      allowRead: true,
+      allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),
+      allowPhysical: boolEnv('DOORKING_ALLOW_PHYSICAL', false),
+    },
   });
-  return Object.freeze({ baseUrl, token, defaultGate, policy });
+  return Object.freeze({ ...parsed, policy: Object.freeze(parsed.policy) });
 }
 
 export interface HttpConfig {
@@ -63,43 +96,32 @@ export interface HttpConfig {
   readonly publicIssuerUrl: string;
   readonly defaultGate: string;
   readonly allowedHosts: readonly string[];
-  readonly trustProxy: boolean | undefined;
-  readonly clientsFile: string;
-  readonly iconUrl: string | undefined;
-  readonly policy: Readonly<McpPolicy>;
+  readonly trustProxy?: boolean | undefined;
+  readonly iconUrl?: string | undefined;
+  readonly policy: Readonly<HttpOperatorPolicy>;
 }
 
 export function loadHttpConfig(): Readonly<HttpConfig> {
   const port = parsePort(process.env.MCP_PORT, 8081);
-  const host = (process.env.MCP_HOST || '127.0.0.1').trim() || '127.0.0.1';
-  const apiBaseUrl = process.env.DOORKING_API_URL || 'http://127.0.0.1:8080';
-  const publicIssuerUrl = process.env.MCP_PUBLIC_URL || `http://127.0.0.1:${port}`;
-  const defaultGate = process.env.DOORKING_DEFAULT_GATE || '';
-  const allowedHosts = Object.freeze(
-    (process.env.MCP_ALLOWED_HOSTS || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
-  const trustProxy = optionalBoolEnv('MCP_TRUST_PROXY');
-  const clientsFile =
-    (process.env.MCP_CLIENTS_FILE || '').trim() ||
-    path.resolve(process.cwd(), 'data', 'oauth-clients.json');
-  const iconUrl = (process.env.MCP_ICON_URL || '').trim() || undefined;
-  const policy: Readonly<McpPolicy> = Object.freeze({
-    allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),
-    allowPhysical: boolEnv('DOORKING_ALLOW_PHYSICAL', false),
-  });
-  return Object.freeze({
+  const iconRaw = (process.env.MCP_ICON_URL || '').trim();
+  const parsed = httpConfigSchema.parse({
     port,
-    host,
-    apiBaseUrl,
-    publicIssuerUrl,
-    defaultGate,
-    allowedHosts,
-    trustProxy,
-    clientsFile,
-    iconUrl,
-    policy,
+    host: (process.env.MCP_HOST || '127.0.0.1').trim() || '127.0.0.1',
+    apiBaseUrl: (process.env.DOORKING_API_URL || 'http://127.0.0.1:8080').trim(),
+    publicIssuerUrl: (process.env.MCP_PUBLIC_URL || `http://127.0.0.1:${port}`).trim(),
+    defaultGate: (process.env.DOORKING_DEFAULT_GATE || '').trim(),
+    allowedHosts: Object.freeze(
+      (process.env.MCP_ALLOWED_HOSTS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+    trustProxy: optionalBoolEnv('MCP_TRUST_PROXY'),
+    iconUrl: iconRaw || undefined,
+    policy: {
+      allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),
+      allowPhysical: boolEnv('DOORKING_ALLOW_PHYSICAL', false),
+    },
   });
+  return Object.freeze({ ...parsed, policy: Object.freeze(parsed.policy) });
 }

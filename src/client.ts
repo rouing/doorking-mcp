@@ -4,7 +4,6 @@
  * Thin REST API client for DoorKing Gate Manager (`api/`).
  * Never touches PostgreSQL, config files, DKS Cloud, or direct gate links — every operation is an authenticated HTTP call.
  */
-import crypto from 'node:crypto';
 import type {
   ApiKeyScope,
   BoardInfo,
@@ -62,9 +61,6 @@ export const LIVE_RELAYS_UNSUPPORTED =
 
 export const LOCAL_SERIAL_LIVE_RELAYS_UNSUPPORTED =
   'Server-side live relays are not available for Local RS-232 gates. Plug in via Web Serial from a desktop browser to test relays on-site.';
-
-export const SERIES4E_LIVE_RELAYS_UNSUPPORTED =
-  'Live relay control is not supported on Series 4E gates.';
 
 export const BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT =
   'Live relay control is not available on this gate.';
@@ -464,6 +460,7 @@ export interface SendPreview {
   residentCounts: number[];
   changes?: SendChange[];
   profileBlockers?: SendChange[];
+  diffHash?: string | null;
 }
 
 export class DoorkingApiError extends Error {
@@ -485,19 +482,25 @@ export interface DoorkingClientOptions {
   token: string;
   defaultGate?: string;
   timeoutMs?: number;
+  /** Verified public origin carried on internal-host requests for `dkm_` origin binding. */
+  mcpOrigin?: string;
+}
+
+/** Safely parses a Fetch JSON body as a plain object, returning `{}` for `null`, arrays, or invalid JSON. */
+export async function parseJsonObject(res: Response): Promise<Record<string, unknown>> {
+  const raw: unknown = await res.json().catch(() => null);
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
 }
 
 export function cleanPhone(phone: string): string {
-  return String(phone || '').replace(/\D/g, '');
-}
-
-/** Deterministic hash of a SendPreview used to confirm the exact pending diff before `send_to_gate`. */
-export function hashSendPreview(preview: SendPreview): string {
-  const canonical = JSON.stringify({
-    changedBlocks: preview.changedBlocks || {},
-    changes: preview.changes || [],
-  });
-  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+  const trimmed = String(phone || '').trim();
+  if (!trimmed) return '';
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid gate phone "${trimmed}": must contain digits only.`);
+  }
+  return trimmed;
 }
 
 export class DoorkingApiClient {
@@ -505,12 +508,14 @@ export class DoorkingApiClient {
   private readonly token: string;
   readonly defaultGate: string;
   readonly timeoutMs: number;
+  private readonly mcpOrigin: string;
 
   constructor(opts: DoorkingClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.token = opts.token.trim();
     this.defaultGate = cleanPhone(opts.defaultGate || '');
     this.timeoutMs = opts.timeoutMs ?? 20_000;
+    this.mcpOrigin = typeof opts.mcpOrigin === 'string' ? opts.mcpOrigin.trim() : '';
     if (!this.baseUrl) throw new Error('DOORKING_API_URL is required');
     if (!this.token) throw new Error('DOORKING_API_KEY is required');
   }
@@ -532,6 +537,7 @@ export class DoorkingApiClient {
         Authorization: `Bearer ${this.token}`,
         Accept: 'application/json',
       };
+      if (this.mcpOrigin) headers['X-Doorking-Mcp-Origin'] = this.mcpOrigin;
       const sendBody = method !== 'GET' && !(method === 'DELETE' && body === undefined);
       if (sendBody) headers['Content-Type'] = 'application/json';
       const res = await fetch(`${this.baseUrl}${urlPath}`, {
@@ -540,7 +546,7 @@ export class DoorkingApiClient {
         body: sendBody ? JSON.stringify(body ?? {}) : undefined,
         signal: controller.signal,
       });
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const data = await parseJsonObject(res);
       if (!res.ok) {
         const msg =
           typeof data.error === 'string'
