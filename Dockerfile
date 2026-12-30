@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-slim AS runtime
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/rouing/doorking-mcp" \
       org.opencontainers.image.description="Model Context Protocol (MCP) server for DoorKing telephone-entry gates"
 WORKDIR /app
