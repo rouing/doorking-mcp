@@ -1,0 +1,61 @@
+---
+title: 'HostRegistry'
+description: 'Dynamic Host header validation, 30s polling, 5s on-miss cooldown, and fallback resilience for custom gate domains.'
+---
+
+`HostRegistry` (`src/hosts.ts`) validates every incoming HTTP `Host` header on `doorking-mcp-http` so verified per-gate custom domains (such as `community.example.com`) work automatically without restarting the MCP server.
+
+## How `Host` Parsing Works
+
+`normalizeHostHeader()` parses `req.headers.host` directly — never `req.hostname` or `X-Forwarded-Host`:
+
+- Rejects missing headers, values over 260 characters, whitespace, `/`, `\`, `@`, `?`, `#`, `,`, and control characters.
+- Supports IPv4, domain names, and bracketed IPv6 (`[::1]:8081`); rejects unbracketed IPv6 and extra colons.
+- Validates explicit ports in `1..65535`.
+- Lowercases hostnames and strips a single trailing dot (rejecting values that still end with `.`).
+
+## Static vs Dynamic Allowlist
+
+Every hostname checked by `isHostnameAllowed()` matches the union of:
+
+1. **Static hosts (`MCP_ALLOWED_HOSTS`):** When unset, `src/http.ts` populates `[issuerUrl.hostname, '127.0.0.1', 'localhost', '[::1]']`.
+2. **Dynamic hosts (`GET /internal/allowed-hosts`):** Fetched from `DOORKING_API_URL` and normalized through the same `normalizeHostHeader()` helper.
+
+### Port & Origin Derivation Rules
+
+- **Loopback (`127.0.0.1`, `localhost`, `[::1]`):** Any valid port is allowed; `deriveOrigin()` preserves `issuerUrl.protocol` and omits the default port (`80` or `443`).
+- **Primary issuer hostname:** Only `issuerUrl`'s explicit or default port is allowed; `deriveOrigin()` uses `issuerUrl.protocol`.
+- **Dynamic custom domains:** Only omitted port or explicit `:443` is allowed; `deriveOrigin()` always returns `https://<hostname>`.
+
+## Polling, On-Miss Refresh & Resilience
+
+| Constant                      | Default     | Purpose                                                                                                                     |
+| ----------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `DEFAULT_POLL_MS`             | `30_000` ms | Background interval polling `GET <apiBaseUrl>/internal/allowed-hosts`. Timer calls `.unref()` so shutdown is never blocked. |
+| `DEFAULT_ON_MISS_COOLDOWN_MS` | `5_000` ms  | Rate limit for `refreshOnMiss()` triggered when a request arrives for an unknown `Host` header.                             |
+| `FETCH_TIMEOUT_MS`            | `5_000` ms  | Timeout per `/internal/allowed-hosts` request via `AbortSignal.any(...)`.                                                   |
+
+<Check>
+  **Single-flight deduplication:** Concurrent polls or unknown-host misses share one in-flight
+  `Promise` so a burst of invalid `Host` headers cannot amplify load on `doorking-api`.
+</Check>
+
+<Warning>
+  **Fail-safe retention:** On any network error, timeout, non-OK HTTP status, or malformed payload
+  (where `data.hosts` is not an array), `HostRegistry` logs a warning to stderr and **keeps the
+  last-known good dynamic host set**. It never wipes active custom domains on transient API blips.
+</Warning>
+
+## Rejection Responses
+
+If `hostRegistry.resolve(req.headers.host)` returns `null` (or `req.headers.host` is missing), `src/http.ts` responds immediately before reaching MCP or OAuth handlers:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "error": { "code": -32000, "message": "Invalid Host: unknown.example.com" },
+  "id": null
+}
+```
+
+HTTP status is `403`.

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "DoorKing MCP Server",
+  "description": "Stateless Model Context Protocol (MCP) server (@rouing/doorking-mcp) backed by the DoorKing Gate Manager REST API over stdio and Streamable HTTP.",
+  "branch": "main",
+  "folders": ["docs7"],
+  "excludeFolders": ["dist", "test", "node_modules"],
+  "rules": [
+    "DoorKing MCP is a stateless REST resource server; OAuth 2.1 authorization, Dynamic Client Registration, and token storage live in doorking-api.",
+    "Stdio mode writes MCP JSON-RPC frames on stdout and sends all logs exclusively to stderr.",
+    "DOORKING_ALLOW_WRITES and DOORKING_ALLOW_PHYSICAL default to false and gate staff tools only (plus matching doorking:stage / doorking:physical OAuth scopes in Streamable HTTP mode, or API key permissions in stdio mode).",
+    "Resident open_my_gate is governed only by doorking:portal and per-relay user OAuth consent (grantedRelays) and remains available even when DOORKING_ALLOW_PHYSICAL=false.",
+    "Clients consume server-published GateCapabilities from doorking-api; send_to_gate requires expectedDiffHash from preview_pending_changes and rejects forceOverwrite."
+  ]
+}

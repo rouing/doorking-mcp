@@ -1,0 +1,68 @@
+---
+title: 'Staff Physical Action Tools'
+description: 'Reference for the 2 guarded physical hardware tools (send_to_gate and pulse_gate_relay) and their safety interlocks.'
+---
+
+The 2 physical hardware tools live in `registerPhysicalTools()` inside `src/tools/staff.ts`. They are registered only when `policy.allowPhysical` is `true`:
+
+- **Stdio mode:** `DOORKING_ALLOW_PHYSICAL=true`.
+- **Streamable HTTP mode:** Non-resident session **and** `DOORKING_ALLOW_PHYSICAL=true` **and** OAuth scope `doorking:physical`.
+
+<Visibility for="agents">
+
+Physical actuation safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
+
+- These are the **only** staff tools that actuate or overwrite physical gate hardware.
+- `send_to_gate` requires the exact `expectedDiffHash` from `preview_pending_changes` and re-fetches `GET /send` before issuing `POST /send`. If the hash changed, it aborts without writing.
+- `send_to_gate` NEVER accepts `forceOverwrite`. If a job fails with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, recover over MCP by calling `start_gate_pull` with `what: "residents"` first; admin overwrite is restricted to the web and native apps.
+- `send_to_gate` rejects gates where `capabilities.serverInitiated` is `false` (`local_serial`) or `capabilities.writesEnabled` is `false` (`dks.enable1812Writes`, env override `DKS_ENABLE_1812_WRITES`, off). Upstream `409` refusals (for example while `profileBlockers` is non-empty) return an MCP error envelope (`isError: true`) with text content such as `DoorKing API error (409): ...`.
+- `pulse_gate_relay` forbids indefinite holds: `state: "open"` enforces a mandatory `1..15` minute auto-release timer (default `1`) and requires an audit `reason` (3–200 chars).
+- When `capabilities.liveRelaysReason === "boardRevision"`, `pulse_gate_relay` still forwards `state: "release"` to the server so an already-open relay can be closed.
+
+</Visibility>
+
+## `send_to_gate`
+
+Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud, Network (TCP), RS-232 Direct, or Serial Bridge).
+
+- **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: true`.
+- **Parameters:**
+
+| Parameter          | Type                   | Required | Description                                                             |
+| ------------------ | ---------------------- | -------- | ----------------------------------------------------------------------- |
+| `phone`            | `string` (digits)      | No       | Gate phone number (optional if `DOORKING_DEFAULT_GATE` or single gate). |
+| `expectedDiffHash` | `string` (min 8 chars) | Yes      | Exact `diffHash` returned by `preview_pending_changes`.                 |
+
+- **Pre-flight checks performed in `src/tools/staff.ts`:**
+  1. Verifies `capabilities.serverInitiated === true` (refuses `local_serial` gates).
+  2. Verifies `capabilities.writesEnabled === true` (when `dks.enable1812Writes`, env override `DKS_ENABLE_1812_WRITES`, is off, returns `isError: true` with text stating that 1812 flash writes are disabled and sending changes is blocked).
+  3. Re-reads `GET /api/gates/{phone}/send` and confirms `preview.diffHash === expectedDiffHash.trim()`.
+  4. Sends `POST /api/gates/{phone}/send` with `{ confirm: true, expectedDiffHash: actualHash }`.
+- **Out-of-band recovery:** Poll `get_job_status` after sending. If the job stops with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, the gate was programmed from another PC since the last pull. Call `start_gate_pull` with `what: "residents"` to resync. MCP intentionally omits `forceOverwrite`.
+
+## `pulse_gate_relay`
+
+Opens a physical gate relay with a mandatory auto-release timer or releases it immediately.
+
+- **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: true`.
+- **Parameters:**
+
+| Parameter     | Type                    | Required | Description                                                                                                          |
+| ------------- | ----------------------- | -------- | -------------------------------------------------------------------------------------------------------------------- |
+| `phone`       | `string` (digits)       | No       | Gate phone number.                                                                                                   |
+| `relay`       | `integer >= 0`          | Yes      | Relay index (`0` = main entry gate), bounded by `capabilities.maxRelays - 1` (`0..18` on Series 30, `0..7` on 1812). |
+| `state`       | `"open"` \| `"release"` | No       | `"open"` holds open with auto-release timer; `"release"` closes immediately (default `"open"`).                      |
+| `holdMinutes` | `integer (1..15)`       | No       | Auto-release timer in minutes when `state="open"` (default `1`).                                                     |
+| `reason`      | `string (3..200 chars)` | Yes      | Human-readable audit reason recorded with the relay command.                                                         |
+
+- **Pre-flight checks:**
+  1. Calls `assertLiveRelays(gate)` — except when `state === "release"` and `capabilities.liveRelaysReason === "boardRevision"`, which forwards the release command to the server.
+  2. Rejects `relay >= capabilities.maxRelays`.
+  3. For `state === "open"`, verifies `gate.openableRelays.includes(relay)`.
+  4. Sends `PUT /api/gates/{phone}/relays` with `{ [relay]: !isRelease, reason, ...(isRelease ? {} : { holdMinutes }) }`.
+
+<Warning>
+  Clearing recorded relay holds (**Remove record**) and `forceOverwrite` are deliberately excluded
+  from MCP. Both actions require a gate admin signed in to the web or native app; API keys and MCP
+  sessions are refused by `doorking-api`.
+</Warning>

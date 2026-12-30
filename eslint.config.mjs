@@ -105,6 +105,14 @@ export default defineConfig(
     ...tseslint.configs.disableTypeChecked,
   },
 
+  // Docs7 validator reads docs files by dynamic repository paths passed via CLI.
+  {
+    files: ['scripts/validate-docs7.mjs'],
+    rules: {
+      'security/detect-non-literal-fs-filename': 'off',
+    },
+  },
+
   // 5. Prettier compatibility (must be last)
   eslintConfigPrettier,
 );

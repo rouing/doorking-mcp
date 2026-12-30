@@ -1,0 +1,94 @@
+---
+title: 'Configuration'
+description: 'Complete reference for all 11 environment variables in src/config.ts for stdio and Streamable HTTP modes.'
+---
+
+Environment parsing and validation live in `src/config.ts` using `zod`. Both entrypoints return a frozen config object (`loadStdioConfig()` and `loadHttpConfig()`) and fail fast at startup if a URL, port, or default gate value is invalid.
+
+<Visibility for="agents">
+
+Configuration parsing invariants from `src/config.ts` and `src/http.ts`:
+
+- Boolean flags parsed by `boolEnv` (`DOORKING_ALLOW_WRITES`, `DOORKING_ALLOW_PHYSICAL`) treat trimmed case-insensitive `1`, `true`, and `yes` as `true`; empty or any other value becomes `false` (default `false`). They gate **staff** tools only and do not disable resident `open_my_gate`.
+- `MCP_TRUST_PROXY` uses `optionalBoolEnv`: empty/unset leaves it `undefined`, so `src/http.ts` enables `trust proxy = 1` on loopback hosts (`127.0.0.1`, `::1`, `[::1]`) and disables it otherwise (including `0.0.0.0`).
+- `DOORKING_DEFAULT_GATE` must match `/^\d*$/` (digits only or empty string).
+- `MCP_PORT` must be an integer in `1..65535` (default `8081`).
+- `DOORKING_API_URL`, `MCP_PUBLIC_URL`, and `MCP_ICON_URL` must be valid `http://` or `https://` URLs.
+- When `MCP_ALLOWED_HOSTS` is empty, `src/http.ts` defaults to `[issuerUrl.hostname, '127.0.0.1', 'localhost', '[::1]']`.
+- Runtime container image `Dockerfile` overrides `MCP_HOST` to `0.0.0.0` (source default is `127.0.0.1`).
+
+</Visibility>
+
+## Shared Variables (Both Transports)
+
+These 4 variables apply to both `doorking-mcp` (stdio) and `doorking-mcp-http` (Streamable HTTP):
+
+| Variable                  | Type          | Default                 | Description                                                                                                                 |
+| ------------------------- | ------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `DOORKING_API_URL`        | `http(s)` URL | `http://127.0.0.1:8080` | Base URL of the `doorking-api` REST server. Trailing slashes are trimmed.                                                   |
+| `DOORKING_DEFAULT_GATE`   | Digits only   | `""` (empty)            | Default gate phone number used when tool callers omit `phone`. Must match `/^\d*$/`.                                        |
+| `DOORKING_ALLOW_WRITES`   | Boolean       | `false`                 | Gates **staff** working-copy staging tools and pulls (`doorking:stage`). Accepts `1`, `true`, `yes`.                        |
+| `DOORKING_ALLOW_PHYSICAL` | Boolean       | `false`                 | Gates **staff** physical tools (`send_to_gate`, `pulse_gate_relay`; `doorking:physical`). Does **not** gate `open_my_gate`. |
+
+<Warning>
+  `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` gate **staff** tools only. In Streamable
+  HTTP mode, they act as server-wide **ceilings** paired with the matching OAuth scope
+  (`doorking:stage` or `doorking:physical`); in stdio mode, staff tools are controlled by these
+  flags plus the configured API key's permissions (no HTTP OAuth scope check). Resident
+  `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent
+  (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false`.
+</Warning>
+
+## Stdio-Only Variables
+
+Used exclusively by `loadStdioConfig()` in `src/index.ts`:
+
+| Variable           | Type   | Default                 | Description                                                                                                       |
+| ------------------ | ------ | ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `DOORKING_API_KEY` | String | `""` (required at boot) | Bearer credential (`dkg_...` scoped gate API key or `dkm_...` MCP token). Process exits with status `1` if empty. |
+
+<Note>
+  Stdio mode always sets `allowRead: true` in its `McpPolicy`. Actual access on each REST call is
+  still enforced by `doorking-api` against the key's role and scopes.
+</Note>
+
+## Streamable HTTP-Only Variables
+
+Used exclusively by `loadHttpConfig()` in `src/http.ts`:
+
+| Variable            | Type                   | Default                                        | Description                                                                                                                                                                                                           |
+| ------------------- | ---------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MCP_PORT`          | Integer `1..65535`     | `8081`                                         | TCP listen port for the Express 5 HTTP server.                                                                                                                                                                        |
+| `MCP_HOST`          | Host string            | `127.0.0.1`                                    | Bind address. `Dockerfile` sets `MCP_HOST=0.0.0.0` for container networking.                                                                                                                                          |
+| `MCP_PUBLIC_URL`    | `http(s)` URL          | `http://127.0.0.1:<port>`                      | Primary external issuer URL used for RFC 9728 metadata and default allowed host derivation.                                                                                                                           |
+| `MCP_ICON_URL`      | Optional `http(s)` URL | Unset                                          | Custom icon URL advertised in MCP server metadata. When unset, icons derive from the request origin (`/pwa-512x512.png`, `/pwa-192x192.png`, `/pwa-64x64.png`, `/icon.svg`) or fall back to an embedded SVG data URI. |
+| `MCP_TRUST_PROXY`   | Optional boolean       | `true` on loopback; `false` otherwise          | When `true`, enables Express `app.set('trust proxy', 1)` for a single reverse-proxy hop (`X-Forwarded-For`).                                                                                                          |
+| `MCP_ALLOWED_HOSTS` | Comma-separated list   | `[<issuer host>, 127.0.0.1, localhost, [::1]]` | Static allowed HTTP `Host` header hostnames. Merged at runtime with verified custom domains polled from `GET /internal/allowed-hosts`.                                                                                |
+
+## Example Profiles
+
+<CodeGroup>
+```bash Stdio (read-only)
+DOORKING_API_URL=https://gate.example.com \
+DOORKING_API_KEY=dkg_your_scoped_api_key \
+DOORKING_DEFAULT_GATE=5550100100 \
+doorking-mcp
+```
+
+```bash Streamable HTTP (behind Caddy/Nginx)
+DOORKING_API_URL=http://127.0.0.1:8080 \
+MCP_HOST=127.0.0.1 \
+MCP_PORT=8081 \
+MCP_PUBLIC_URL=https://gate.example.com \
+MCP_ALLOWED_HOSTS=gate.example.com,app.example.com,127.0.0.1,localhost \
+MCP_TRUST_PROXY=true \
+DOORKING_ALLOW_WRITES=false \
+DOORKING_ALLOW_PHYSICAL=false \
+doorking-mcp-http
+```
+
+</CodeGroup>
+
+## Upgrading from 1.1.1 or earlier
+
+Version `2.0.0` is completely stateless: OAuth 2.1 clients, grants, and tokens live in `doorking-api`'s PostgreSQL 18 database. Installations upgrading from `1.1.1` or earlier that used the legacy file-backed OAuth client store (`MCP_CLIENTS_FILE`) no longer need `MCP_CLIENTS_FILE` or the `/data` (`mcp-data`) volume, and remote clients registered against that legacy store must re-authorize once after upgrading.

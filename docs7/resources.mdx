@@ -1,0 +1,36 @@
+---
+title: 'MCP Resources'
+description: 'Reference for the 1 static doorking://gates resource and 4 doorking:// resource templates in src/tools/resources.ts.'
+---
+
+When `policy.allowRead` is `true` (`stdio` mode or non-resident Streamable HTTP sessions with `doorking:read`), `src/tools/resources.ts` registers **5 read-only JSON resources**: 1 static resource and 4 URI templates. All return `application/json` payloads and delegate through `DoorkingApiClient`.
+
+## Static Resource (1)
+
+### `doorking://gates`
+
+- **Name:** `gates-list`
+- **Title:** DoorKing Gates
+- **Description:** Accessible DoorKing gates and roles.
+- **Backing call:** `client.listGates()` (strips admin-only link target fields and normalizes `GateCapabilities` fail-closed).
+
+## Resource Templates (4)
+
+Each template uses `ResourceTemplate` with `{ list: undefined }` and resolves `{phone}` through `client.resolveGate()`.
+
+| URI Template                                   | Name                       | Title                    | Backing Calls & Redaction                                                                                                                                                                        |
+| ---------------------------------------------- | -------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `doorking://gates/{phone}/summary`             | `gate-summary`             | Gate Summary             | Fetches gate info, `/residents`, and `/job` in parallel. Returns `residentsCount`, `vendorsCount`, `edited`, `conflictCount`, `duplicateCount`, `pulledAt`, and `jobState`.                      |
+| `doorking://gates/{phone}/pending-diff`        | `gate-pending-diff`        | Pending Gate Diff        | Uses shared `fetchPendingDiff(client, phone)` helper. Returns `hasPendingChanges`, `diffHash`, `changeCount`, masked `changes`, masked `profileBlockers`, `changedBlocks`, and `residentCounts`. |
+| `doorking://gates/{phone}/transactions/recent` | `gate-recent-transactions` | Recent Gate Transactions | Calls `GET /data?limit=50`. Drops `raw` fields and masks `number` via `maskEntryCode()` whenever `lookup === 'entryCode'`. Returns `{ updated, rows }`.                                          |
+| `doorking://gates/{phone}/settings`            | `gate-settings`            | Gate Board Settings      | Calls `GET /settings`. Masks `value` and `gate` when `f.secret` is `true` and adds `modified: f.value !== f.gate`. Returns `{ pulled, fields }`.                                                 |
+
+<Info>
+  Resources never accept `includeSensitive`. If an operator explicitly needs unmasked directory
+  fields or diffs, use the `get_resident_details` or `preview_pending_changes` tools with
+  `includeSensitive: true`.
+</Info>
+
+## Error Handling
+
+Errors raised by resource handlers are wrapped through `formatErrorMessage()`, preserving DoorKing HTTP statuses (`DoorKing API error (<status>): <message>`) and attaching the original error as `{ cause: err }`.

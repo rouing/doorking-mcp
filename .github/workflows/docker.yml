@@ -75,6 +75,15 @@ jobs:
           cache-from: type=gha,scope=build-${{ matrix.pair }}
           cache-to: type=gha,mode=max,scope=build-${{ matrix.pair }}
 
+      - name: Verify image excludes docs and scripts
+        env:
+          IMAGE: ${{ env.REGISTRY_IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          docker run --rm --entrypoint sh "$IMAGE" -c '
+            for p in docs7 context7.json scripts; do
+              if [ -e "/app/$p" ]; then echo "Forbidden path in image: /app/$p" >&2; exit 1; fi
+            done'
+
       - name: Export digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}

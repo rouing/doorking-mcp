@@ -1,0 +1,93 @@
+---
+title: 'Cursor & VS Code'
+description: 'Configure Cursor and VS Code MCP integrations for DoorKing Gate Manager over stdio or Streamable HTTP.'
+---
+
+Both Cursor and VS Code support DoorKing MCP over local `stdio` (`doorking-mcp`) and remote Streamable HTTP (`https://gate.example.com/mcp`).
+
+## Cursor
+
+Add the server to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (workspace):
+
+<Tabs>
+  <Tab title="Local stdio">
+    ```json
+    {
+      "mcpServers": {
+        "doorking": {
+          "command": "doorking-mcp",
+          "env": {
+            "DOORKING_API_URL": "https://gate.example.com",
+            "DOORKING_API_KEY": "dkg_your_scoped_api_key",
+            "DOORKING_DEFAULT_GATE": "5550100100",
+            "DOORKING_ALLOW_WRITES": "false",
+            "DOORKING_ALLOW_PHYSICAL": "false"
+          }
+        }
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Remote Streamable HTTP">
+    ```json
+    {
+      "mcpServers": {
+        "doorking": {
+          "url": "https://gate.example.com/mcp"
+        }
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## VS Code
+
+Add the server to `.vscode/mcp.json` (or your user MCP settings). For `stdio`, use an input prompt so you never commit a `DOORKING_API_KEY` into a repository:
+
+<Tabs>
+  <Tab title="Local stdio (with input secret)">
+    ```json
+    {
+      "inputs": [
+        {
+          "type": "promptString",
+          "id": "doorking-api-key",
+          "description": "DoorKing scoped API key (dkg_...)",
+          "password": true
+        }
+      ],
+      "servers": {
+        "doorking": {
+          "type": "stdio",
+          "command": "doorking-mcp",
+          "env": {
+            "DOORKING_API_URL": "https://gate.example.com",
+            "DOORKING_API_KEY": "${input:doorking-api-key}",
+            "DOORKING_DEFAULT_GATE": "5550100100",
+            "DOORKING_ALLOW_WRITES": "false",
+            "DOORKING_ALLOW_PHYSICAL": "false"
+          }
+        }
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Remote Streamable HTTP">
+    ```json
+    {
+      "servers": {
+        "doorking": {
+          "type": "http",
+          "url": "https://gate.example.com/mcp"
+        }
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  Never commit real `dkg_`, `dkm_`, `dkr_`, or `dks_` tokens into `.cursor/mcp.json` or
+  `.vscode/mcp.json`. Use environment variables, IDE secret prompts, or OAuth 2.1 Streamable HTTP.
+</Warning>

@@ -5,3 +5,6 @@ data
 .env.*
 *.log
 test
+docs7
+context7.json
+scripts

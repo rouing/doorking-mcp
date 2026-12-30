@@ -50,6 +50,9 @@ jobs:
       - name: Verify TypeScript 7 compiler binary
         run: ./node_modules/.bin/tsc --version | grep -q '^Version 7\.'
 
+      - name: Validate Docs7 site
+        run: node scripts/validate-docs7.mjs
+
       - name: Format check
         run: npm run format:check
 
@@ -61,6 +64,25 @@ jobs:
 
       - name: Build package
         run: npm run build
+
+      - name: Verify npm tarball excludes docs and scripts
+        run: |
+          node -e "
+            const { execFileSync } = require('node:child_process');
+            const out = execFileSync('npm', ['pack', '--dry-run', '--json', '--foreground-scripts=false'], { encoding: 'utf8' });
+            const parsed = JSON.parse(out);
+            const packs = Array.isArray(parsed) ? parsed : Object.values(parsed);
+            const paths = packs.flatMap((pack) => (pack.files ?? []).map((f) => f.path));
+            if (paths.length === 0) {
+              console.error('Unexpected empty npm pack output');
+              process.exit(1);
+            }
+            const bad = paths.filter((p) => p.startsWith('docs7/') || p.startsWith('context7.json') || p.startsWith('scripts/'));
+            if (bad.length > 0) {
+              console.error('Forbidden files in npm tarball:', bad);
+              process.exit(1);
+            }
+          "
 
       - name: Test
         run: npm test

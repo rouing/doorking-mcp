@@ -1,0 +1,75 @@
+---
+title: 'Docker & Compose'
+description: 'Run ghcr.io/rouing/doorking-mcp standalone or alongside doorking-api in Docker Compose behind a reverse proxy.'
+---
+
+The official multi-arch image `ghcr.io/rouing/doorking-mcp:latest` (`linux/amd64`, `linux/arm64`) runs `node src/http.ts` as the non-root `node` user on port `8081` with a built-in `/mcp/health` `HEALTHCHECK`.
+
+## Quick `docker run`
+
+Attach the container to the same Docker network as `doorking-api` so `http://api:8080` is reachable, and keep port `8081` private on that network (add `-p 127.0.0.1:8081:8081` only if a host reverse proxy must reach it):
+
+```bash
+docker run -d --name doorking-mcp \
+  --network <compose-network> \
+  -e DOORKING_API_URL=http://api:8080 \
+  -e MCP_PUBLIC_URL=https://gate.example.com \
+  -e MCP_ALLOWED_HOSTS=gate.example.com,127.0.0.1,localhost \
+  -e MCP_HOST=0.0.0.0 \
+  -e MCP_TRUST_PROXY=true \
+  -e DOORKING_ALLOW_WRITES=false \
+  -e DOORKING_ALLOW_PHYSICAL=false \
+  ghcr.io/rouing/doorking-mcp:latest
+```
+
+<Note>
+  The built-in `/mcp/health` `HEALTHCHECK` checks MCP process health only and does not prove
+  upstream `doorking-api` reachability.
+</Note>
+
+## Docker Compose Snippet
+
+Combine `doorking-mcp` with `doorking-api` on an internal Compose network so `DOORKING_API_URL` uses the private service name `http://api:8080` and never exposes port `8081` directly to the internet:
+
+```yaml
+services:
+  mcp:
+    image: ghcr.io/rouing/doorking-mcp:latest
+    restart: unless-stopped
+    environment:
+      DOORKING_API_URL: http://api:8080
+      MCP_HOST: '0.0.0.0'
+      MCP_PORT: '8081'
+      MCP_PUBLIC_URL: https://gate.example.com
+      MCP_ALLOWED_HOSTS: gate.example.com,127.0.0.1,localhost
+      MCP_TRUST_PROXY: 'true'
+      DOORKING_ALLOW_WRITES: 'false'
+      DOORKING_ALLOW_PHYSICAL: 'false'
+    depends_on:
+      - api
+    expose:
+      - '8081'
+```
+
+## Reverse Proxy Routing (Caddy Example)
+
+Route OAuth 2.1 endpoints to `api:8080`, MCP endpoints to `mcp:8081` (with `flush_interval -1` for Streamable HTTP SSE), and block `/internal/*`:
+
+```caddyfile
+gate.example.com {
+  @internal path /internal /internal/*
+  respond @internal 404
+
+  @oauth path /.well-known/oauth-authorization-server /authorize /token /register /revoke /oauth/*
+  reverse_proxy @oauth api:8080
+
+  @mcp path /mcp /mcp/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/*
+  reverse_proxy @mcp mcp:8081 {
+    flush_interval -1
+  }
+}
+```
+
+## Upgrading from 1.1.1 or earlier
+
+No persistent volume is required for `doorking-mcp` `2.0.0`: all OAuth 2.1 clients, grants, and tokens live in `doorking-api`'s PostgreSQL 18 database. Only installations that used the legacy file-backed OAuth client store (`MCP_CLIENTS_FILE`) need to remove the `/data` (`mcp-data`) volume and have remote clients re-authorize once after upgrading.

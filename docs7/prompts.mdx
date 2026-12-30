@@ -1,0 +1,58 @@
+---
+title: 'MCP Prompts'
+description: 'Reference for the 4 guided workflow prompts registered in src/tools/resources.ts when doorking:read is enabled.'
+---
+
+When `policy.allowRead` is `true`, `src/tools/resources.ts` registers **4 guided workflow prompts** that return structured user messages directing an AI assistant through safe DoorKing tool sequences.
+
+## Summary
+
+| Prompt Name            | Title                                     | Required Args                | Optional Args                    |
+| ---------------------- | ----------------------------------------- | ---------------------------- | -------------------------------- |
+| `onboard-resident`     | Onboard a new resident                    | `residentName`, `unitOrCode` | `phone`                          |
+| `audit-dormant-access` | Audit dormant credentials & unknown cards | _(none)_                     | `phone`, `days` (default `"60"`) |
+| `investigate-event`    | Investigate a gate access event           | `clue`                       | `phone`                          |
+| `review-before-send`   | Review pending changes before Send        | _(none)_                     | `phone`                          |
+
+## Prompt Details
+
+### `onboard-resident`
+
+Guides collecting resident info, generating a safe entry code, staging in the working copy, and preparing a diff for human Send:
+
+- **Arguments:** `phone?`, `residentName` (max 15 ASCII chars), `unitOrCode` (target directory code).
+- **Workflow steps:**
+  1. Call `search_directory` to confirm the directory code is free.
+  2. Call `generate_safe_entry_code` (4 digits on Series 30, 5 digits on DoorKing 1812).
+  3. If working-copy writes are enabled, stage with `upsert_directory_entry` (never call `send_to_gate` without human confirmation).
+  4. Call `preview_pending_changes` and present the diff checklist.
+
+### `audit-dormant-access`
+
+Read-only review of dormant residents/vendors, unknown cards, and flagged entry codes:
+
+- **Arguments:** `phone?`, `days?` (lookback window in days, default `"60"`).
+- **Workflow steps:**
+  1. Call `get_access_insights` with the requested lookback window.
+  2. Summarize traffic volume, dormant credentials, unknown card numbers, and flagged/off-hours entry codes.
+  3. Propose a prioritized cleanup checklist without deleting any entries automatically.
+
+### `investigate-event`
+
+Correlates transactions around a date, person, or unit with directory details and camera snapshot metadata:
+
+- **Arguments:** `phone?`, `clue` (name, directory code, card number, or date/time clue).
+- **Workflow steps:**
+  1. Call `query_transactions` with the clue and `search_directory` to match the resident/vendor.
+  2. For relevant minutes where `hasCameraEligibility` is `true`, call `get_transaction_media_info`.
+  3. Produce a concise timeline and highlight anomalies.
+
+### `review-before-send`
+
+Builds a pre-send Go/No-Go checklist before writing staged edits to gate hardware:
+
+- **Arguments:** `phone?`.
+- **Workflow steps:**
+  1. Call `preview_pending_changes` and `get_job_status`.
+  2. Highlight deletions, security-level changes, hold-open changes, conflicts, or duplicate codes/cards.
+  3. Output the exact `diffHash` and a Go/No-Go checklist for human confirmation.

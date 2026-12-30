@@ -1,0 +1,89 @@
+---
+title: 'OAuth 2.1 & Scopes'
+description: 'OAuth 2.1 + PKCE token verification, granular mcpGrant relay scopes, origin binding, and instant revocation.'
+---
+
+`doorking-mcp` is a **stateless Resource Server**. It never issues tokens, stores refresh tokens, or renders login screens. `doorking-api` hosts the entire OAuth 2.1 Authorization Server, PostgreSQL-backed Dynamic Client Registration (DCR), 2-step consent UI (`/oauth/consent/:id` → `/oauth/approve`), persistent grants (`oauth_grants.grant_data`), and rate limiting.
+
+<Visibility for="agents">
+
+Security and verification invariants (`src/auth-verifier.ts`, `src/http.ts`, `src/client.ts`):
+
+- Zero verify cache: every `POST /mcp`, `GET /mcp`, and `DELETE /mcp` call invokes `POST <DOORKING_API_URL>/internal/mcp/verify-token` with `redirect: 'error'` and a `10_000` ms timeout (`DEFAULT_VERIFY_TIMEOUT_MS`).
+- Fail-closed checks: `src/auth-verifier.ts` verifies HTTP `200`, `active === true`, non-empty `clientId`, finite numeric `expiresAt`, and parses `data.resource` as a valid URL. Exact `<requestOrigin>/mcp` matching (`expectedResource`) is enforced by `verifyBearerToken()` in `src/http.ts`.
+- Origin binding: `DoorkingApiClient` forwards the verified public origin in the `X-Doorking-Mcp-Origin` header on API calls so `dkm_` tokens cannot be replayed across different custom domains or origins.
+- Resident isolation: if `auth.extra.isResidentOnly === true` or `auth.extra.authClass === 'social_resident'`, staff read, staging, and physical policies are forced to `false` regardless of scopes or server flags.
+
+</Visibility>
+
+## Authentication & Verification Flow
+
+```mermaid
+sequenceDiagram
+    participant Client as MCP Client
+    participant Proxy as Reverse Proxy
+    participant MCP as doorking-mcp-http
+    participant API as doorking-api
+
+    Client->>Proxy: POST /mcp (no token)
+    Proxy->>MCP: POST /mcp
+    MCP-->>Client: 401 + WWW-Authenticate (RFC 9728 metadata URL)
+    Client->>Proxy: GET /.well-known/oauth-protected-resource/mcp
+    Proxy->>MCP: Fetch metadata for request origin
+    MCP-->>Client: resource + authorization_servers + scopes_supported
+    Client->>API: OAuth 2.1 + PKCE (/authorize -> /oauth/consent/:id -> /token)
+    API-->>Client: dkm_ access token + dkr_ refresh token (origin-bound)
+    Client->>Proxy: POST /mcp (Authorization: Bearer dkm_...)
+    Proxy->>MCP: Validate Host via HostRegistry
+    MCP->>API: POST /internal/mcp/verify-token {token, origin, resource}
+    API-->>MCP: {active, clientId, scopes, expiresAt, resource, extra.mcpGrant}
+    MCP->>API: REST call + X-Doorking-Mcp-Origin
+    API-->>MCP: Gate response (scoped & masked)
+    MCP-->>Client: MCP tool result
+```
+
+## Supported OAuth Scopes
+
+`scopes_supported` returned in RFC 9728 metadata always includes `doorking:read` and `doorking:portal`, and conditionally advertises `doorking:stage` and `doorking:physical` only when the matching environment flag is enabled:
+
+| Scope               | Policy Gate                                   | Granted Capabilities                                                                                                                                                                    |
+| ------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `doorking:portal`   | Always advertised                             | Enables authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`) when `mcpGrant.relays` is non-empty, plus `get_my_recent_activity` when `mcpGrant.allowActivity === true`. |
+| `doorking:read`     | Non-resident session                          | Enables 16 staff read-only tools (15 for `dkg_` API keys), 1 static resource, 4 resource templates, and 4 prompts.                                                                      |
+| `doorking:stage`    | Non-resident + `DOORKING_ALLOW_WRITES=true`   | Enables 6 working-copy staging and pull tools (5 for `dkg_` API keys). Working-copy edits stay on the server; `start_gate_pull` opens a read-only connection to the board.              |
+| `doorking:physical` | Non-resident + `DOORKING_ALLOW_PHYSICAL=true` | Enables `send_to_gate` (requires `expectedDiffHash`) and `pulse_gate_relay` (1–15 min auto-release or immediate release).                                                               |
+
+## Per-Relay `mcpGrant` Structure
+
+During OAuth consent, `doorking-api` stores the user's approved grant in PostgreSQL (`oauth_grants.grant_data`). On verification, `auth.extra.mcpGrant` delivers:
+
+```ts
+export interface McpGrantData {
+  clientName: string;
+  scopes: string[];
+  relays: Record<string, number[]>; // gate phone -> allowed relay indexes
+  allowActivity: boolean;
+  origin?: string;
+}
+```
+
+- `open_my_gate` and `list_my_gate_entrances` intersect `mcpGrant.relays[phone]` with the gate's `openableRelays` list, so even a previously granted relay disappears if the gate no longer allows it.
+- `get_my_recent_activity` is registered **only** when `doorking:portal` is present **and** `mcpGrant.allowActivity === true`.
+
+## Origin Binding & `X-Doorking-Mcp-Origin`
+
+Multi-tenant custom domains share one stateless `doorking-mcp-http` process:
+
+1. `HostRegistry` validates `req.headers.host` and derives `requestOrigin`.
+2. `createApiTokenVerifier()` sends `{ token, origin: reqOrigin, resource: "<reqOrigin>/mcp" }` to `POST /internal/mcp/verify-token`.
+3. `createDoorkingHttpApp()` passes `mcpOrigin: reqOrigin` to `DoorkingApiClient`, which attaches `X-Doorking-Mcp-Origin: <reqOrigin>` to every downstream REST call.
+4. `doorking-api` fails closed whenever a token's bound origin is missing or does not match the active request origin.
+
+<Note>
+  In `createApiTokenVerifier()`, if `doorking-api` is unreachable or returns a non-200 status, the
+  verifier throws `OAuthError(ServerError)` and never falls back to cached auth state.
+</Note>
+
+## Instant Revocation
+
+Because every `/mcp` request verifies the bearer token live with zero cache, revoking a client in **User Settings → Connected AI & Voice Clients** (`DELETE /api/me/ai-clients/{id}`) or calling `/revoke` takes effect on the very next MCP request.

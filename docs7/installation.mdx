@@ -1,0 +1,92 @@
+---
+title: 'Installation'
+description: 'Install @rouing/doorking-mcp from GitHub Packages, pull the multi-arch GHCR Docker image, or build from source.'
+---
+
+`@rouing/doorking-mcp` ships two binaries declared in `package.json`:
+
+- `doorking-mcp` (`./dist/index.js`) — local `stdio` transport.
+- `doorking-mcp-http` (`./dist/http.js`) — stateless Streamable HTTP transport.
+
+## Requirements
+
+- **Node.js:** `>= 26` (runs TypeScript natively with Node 26 type stripping when started from source).
+- **Backend:** A running `doorking-api` instance reachable over HTTP or HTTPS.
+- **Credentials:** A scoped gate API key (`dkg_...`) or MCP access token (`dkm_...`) for `stdio`, or OAuth 2.1 + PKCE sign-in for Streamable HTTP.
+
+## Choose an Install Method
+
+<Tabs>
+  <Tab title="GitHub Packages (npm)">
+    Configure npm for the `@rouing` scope in `.npmrc` with a GitHub personal access token that has
+    `read:packages`:
+
+    ```ini
+    @rouing:registry=https://npm.pkg.github.com
+    //npm.pkg.github.com/:_authToken=<GITHUB_TOKEN_WITH_READ_PACKAGES>
+    ```
+
+    Install globally or invoke directly with `npx`:
+
+    ```bash
+    npm install -g @rouing/doorking-mcp
+    # Or run without global install:
+    npx @rouing/doorking-mcp
+    ```
+
+    Global installation exposes both `doorking-mcp` and `doorking-mcp-http` on your `PATH`.
+
+  </Tab>
+
+  <Tab title="Docker (GHCR)">
+    Multi-arch images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry:
+
+    ```bash
+    docker pull ghcr.io/rouing/doorking-mcp:latest
+    ```
+
+    To build locally from source, run:
+
+    ```bash
+    docker build -t doorking-mcp .
+    ```
+
+    <Info>
+      The `Dockerfile` runs `npm ci --omit=dev` and runs `node src/http.ts` directly. Because
+      `@rouing/doorking-protocol` is a type-only `devDependency`, Docker builds do not require a
+      GitHub Packages BuildKit secret mount.
+    </Info>
+
+  </Tab>
+
+  <Tab title="From Source">
+    The repo-local `.npmrc` already points `@rouing` to `https://npm.pkg.github.com`. Add your
+    `read:packages` token to `~/.npmrc` so npm can install the `@rouing/doorking-protocol`
+    `devDependency`, then restrict permissions:
+
+    ```ini
+    //npm.pkg.github.com/:_authToken=<GITHUB_TOKEN_WITH_READ_PACKAGES>
+    ```
+
+    ```bash
+    chmod 600 ~/.npmrc
+    git clone https://github.com/rouing/doorking-mcp.git
+    cd doorking-mcp
+    npm install
+    npm run build
+    ```
+
+    From source, you can start either entrypoint directly without compiling first:
+
+    ```bash
+    npm start        # runs node src/index.ts (stdio)
+    npm run start:http # runs node src/http.ts (Streamable HTTP)
+    ```
+
+  </Tab>
+</Tabs>
+
+## Next Steps
+
+- Review [Configuration](/configuration) for all 11 environment variables.
+- Configure [Local stdio](/transports/stdio) or [Streamable HTTP](/transports/streamable-http).

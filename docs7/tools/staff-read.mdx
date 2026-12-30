@@ -1,0 +1,56 @@
+---
+title: 'Staff Read-Only Tools'
+description: 'Reference for all 16 staff read-only MCP tools in src/tools/staff.ts, credential gating, and PII masking.'
+---
+
+The 16 read-only staff tools live in `registerReadOnlyStaffTools()` inside `src/tools/staff.ts`. They are registered whenever `policy.allowRead` is `true` — which is always true in `stdio` mode and true in Streamable HTTP mode for non-resident sessions holding the `doorking:read` scope.
+
+<Note>
+  `list_portal_requests` is registered **only** when `client.isGateApiKey` is `false` (user OAuth or
+  `dkm_` bearer tokens). Per-gate API keys (`dkg_...`) receive the other 15 read-only tools.
+</Note>
+
+## Tool Availability Matrix
+
+| Credential / Session                               | Tools Registered                                        |
+| -------------------------------------------------- | ------------------------------------------------------- |
+| Resident-only / `social_resident` OAuth            | `0` staff read tools (resident tools only).             |
+| Per-gate API key (`dkg_...`)                       | `15` staff read tools (`list_portal_requests` omitted). |
+| User OAuth (`doorking:read`) or `dkm_` stdio token | All `16` staff read tools.                              |
+
+## Directory, Discovery & Jobs
+
+| Tool                       | Key Parameters                                                                                                                                | Behavior & Notes                                                                                                                                                                                                                                                                                    |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_gates`               | _(none)_                                                                                                                                      | Lists accessible gates with `systemFamily`, `boardModel`, `boardRevision`, `memPlus`, `boardInfo`, `openableRelays`, `connType` / `connTypeLabel`, normalized `capabilities`, and active `policy` flags. Strips `netHost`, `netPort`, `serialDevice`, `serialBaud`, `dksPhone`, and `bridgeDevice`. |
+| `get_job_status`           | `phone?`                                                                                                                                      | Returns current/latest pull or send job state, timestamps, `errorCode` (e.g. `BOARD_CHANGED_OUT_OF_BAND`), `linkOffline`, and last 40 log lines.                                                                                                                                                    |
+| `search_directory`         | `phone?`, `query?`, `kind?` (`all`\|`resident`\|`vendor`\|`device`), `securityLevel?` (`0..31`), `limit?` (`1..100`, default `25`), `offset?` | Searches the local working copy. Masks phones, keypad entry codes, and 1812 `access_code` device numbers by default (`maskResident()`).                                                                                                                                                             |
+| `get_resident_details`     | `phone?`, `directoryCode`, `includeSensitive?`                                                                                                | Fetches one directory entry plus up to 10 recent change events. Accepts digits or `dev-51`..`dev-100`. Masks phone, entry code, 1812 `access_code` device number, and email unless `includeSensitive: true`.                                                                                        |
+| `generate_safe_entry_code` | `phone?`                                                                                                                                      | Calls `GET /api/gates/{phone}/residents/suggest-code` to suggest a non-colliding, non-weak code (4 digits on Series 30/4E, 5 digits on DoorKing 1812).                                                                                                                                              |
+
+## Transactions, Media & Audit
+
+| Tool                         | Key Parameters                                                                                                                  | Behavior & Notes                                                                                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `query_transactions`         | `phone?`, `eventType?`, `cardNumber?`, `directoryCode?`, `from?`, `to?`, `query?`, `before?`, `limit?` (`1..100`, default `25`) | Server-side filtered transaction query with cursor pagination (`nextCursor` / `hasMore`). Masks `entryCode` numbers and returns `hasCameraEligibility`. |
+| `get_access_insights`        | `phone?`, `days?` (`1..730`, default `30`), `limitPerSection?` (`1..50`, default `20`)                                          | Returns traffic stats, dormant credentials, unknown cards, and flagged entry codes. Masks `entryCode` values.                                           |
+| `get_transaction_media_info` | `phone?`, `minute` (`YYYYMMDD-HHMM`)                                                                                            | Checks saved camera snapshots/clips for a transaction minute. Returns metadata and API paths only (no binary blobs).                                    |
+| `get_change_history`         | `phone?`, `limit?` (`1..100`, default `25`)                                                                                     | Returns newest gate audit events with sensitive diffs always masked by `maskHistoryEvent()`.                                                            |
+| `list_past_pulls`            | `phone?`                                                                                                                        | Lists archived pull snapshots available for comparison or restore (`GET /pull-archive`).                                                                |
+
+## Working Copy, Settings & Hardware Status
+
+| Tool                      | Key Parameters                                                                                         | Behavior & Notes                                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `preview_pending_changes` | `phone?`, `includeSensitive?`                                                                          | Computes diff between working copy and last pull, `profileBlockers`, `changedBlocks`, and `diffHash` required by `send_to_gate`. Redacts `conflicts[].gate` and `conflicts[].mine` and masks sensitive fields unless `includeSensitive: true`.                                                                                                |
+| `get_board_settings`      | `phone?`, `group?`, `onlyModified?`                                                                    | Reads working copy vs last pulled gate settings. Masks `secret: true` fields, includes `boardInfo`, and returns plain-English `firmwareHints` when present.                                                                                                                                                                                   |
+| `list_schedules`          | `phone?`                                                                                               | Lists recurring automatic pull, send, and snapshot schedules.                                                                                                                                                                                                                                                                                 |
+| `get_relay_status`        | `phone?`                                                                                               | Reads live relay states (with configured labels and `Unknown` / code `"2"` preserved for 1812 expansion relays) and active auto-release timers. Requires `capabilities.liveRelays: true`.                                                                                                                                                     |
+| `get_bridge_status`       | `phone?`                                                                                               | Reads the active `Serial Bridge` (`serial_bridge`) record: `deviceId`, `name`, `online`, `serialReady`, `boardVariant`, `chipRev`, `keySource`, `radio`, `firmware`, `serialBaud`, `serialBaudWarning`, `features`, and `wifiRssi` (included only when `"wifi"` is in `features`). Returns `"Not available to this AI client"` on HTTP `403`. |
+| `list_portal_requests`    | `phone?`, `status?` (`all`\|`pending`\|`approved`\|`rejected`, default `pending`), `includeSensitive?` | Lists resident self-service change requests (max `100` rows). Masks phone/areaCode and entryCode payloads unless `includeSensitive: true`. **User tokens only** (`!client.isGateApiKey`).                                                                                                                                                     |
+
+<Info>
+  When calling any tool with an optional `phone` parameter, `DoorkingApiClient.resolveGate()` uses
+  the explicit value first, then `DOORKING_DEFAULT_GATE`, then the single accessible gate (or
+  `/api/key-info` for `dkg_` keys).
+</Info>

@@ -1,0 +1,62 @@
+---
+title: 'Stdio Transport'
+description: 'Run doorking-mcp over standard input/output for local MCP clients while preserving strict stderr-only logging.'
+---
+
+The `stdio` transport (`src/index.ts`, binary `doorking-mcp`) connects a local MCP client such as Claude Desktop, Cursor, or VS Code directly to `doorking-api` using a bearer token from `DOORKING_API_KEY`.
+
+<Visibility for="agents">
+
+Stdio transport invariants (`src/index.ts`, `src/logger.ts`, `eslint.config.mjs`):
+
+- `stdout` is strictly reserved for MCP JSON-RPC frames over `StdioServerTransport`.
+- ESLint blocks `console.log` (and all `console.*` except `warn`/`error`) and any `process.stdout` member access across `src/**/*.ts`.
+- `src/logger.ts` writes all log lines exclusively via `process.stderr.write` with token redaction (`dk[msrg]_...` -> `dk[redacted]`).
+- If `DOORKING_API_KEY` is missing or blank, `src/index.ts` logs to stderr and exits with code `1`.
+- Graceful shutdown handles `SIGINT` and `SIGTERM`, closing both `transport` and `server` before exiting `0`.
+
+</Visibility>
+
+## How Stdio Mode Works
+
+1. `loadStdioConfig()` validates `DOORKING_API_URL`, `DOORKING_API_KEY`, `DOORKING_DEFAULT_GATE`, `DOORKING_ALLOW_WRITES`, and `DOORKING_ALLOW_PHYSICAL`.
+2. A `DoorkingApiClient` is constructed with the bearer token and optional default gate (`20_000` ms request timeout).
+3. `createDoorkingMcpServer()` registers tools, resources, and prompts using `allowRead: true` plus your configured write and physical flags.
+4. `StdioServerTransport` attaches to stdin/stdout. All diagnostic logs go to stderr:
+
+```text
+[doorking-mcp:stdio] INFO Running on stdio -> https://gate.example.com (writes=false, physical=false)
+```
+
+## Credential Behavior in Stdio Mode
+
+Stdio mode accepts either a per-gate API key (`dkg_...`) or an MCP access token (`dkm_...`):
+
+- **Per-gate API key (`dkg_...`):** `client.isGateApiKey` is `true`. `list_gates` resolves the single gate from `DOORKING_DEFAULT_GATE` or `GET /api/key-info`. User-session-only tools (`list_portal_requests`, `review_portal_request`) are **not registered**.
+- **User/MCP token (`dkm_...`):** `client.isGateApiKey` is `false`. `list_gates` calls `GET /api/gates`, and `list_portal_requests` / `review_portal_request` are registered when their tier flag is enabled.
+
+<Note>
+  Stdio mode does not pass `grantedRelays` or `allowResidentActivity` into `McpPolicy`, so the 3
+  resident entrance tools (`list_my_gate_entrances`, `open_my_gate`, `get_my_recent_activity`) are
+  only registered in OAuth Streamable HTTP sessions that grant `doorking:portal`.
+</Note>
+
+## Smoke Testing Locally
+
+Run the server directly with a scoped read-only key and inspect stderr (never pipe diagnostic expectations to stdout):
+
+```bash
+DOORKING_API_URL=https://gate.example.com \
+DOORKING_API_KEY=dkg_your_scoped_api_key \
+DOORKING_ALLOW_WRITES=false \
+DOORKING_ALLOW_PHYSICAL=false \
+doorking-mcp
+```
+
+Press `Ctrl+C` (`SIGINT`) to confirm clean shutdown on stderr.
+
+## Troubleshooting
+
+- **`Set DOORKING_API_KEY (dkg_... or dkm_...)` and exit code `1`:** Ensure the client passes `DOORKING_API_KEY` inside its `env` block.
+- **`Multiple gates available ... pass the "phone" parameter`:** Set `DOORKING_DEFAULT_GATE` to digits only (for example `5550100100`) or pass `phone` explicitly in tool calls.
+- **Malformed JSON-RPC errors in the client:** Check whether a shell profile or wrapper script prints a banner to stdout before launching `doorking-mcp`.

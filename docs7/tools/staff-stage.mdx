@@ -1,0 +1,78 @@
+---
+title: 'Staff Staging Tools'
+description: 'Reference for the 6 working-copy write and pull MCP tools gated by DOORKING_ALLOW_WRITES and doorking:stage.'
+---
+
+The 6 staging tools live in `registerStagingTools()` inside `src/tools/staff.ts`. They are registered only when `policy.allowWorkingCopyWrites` is `true`:
+
+- **Stdio mode:** `DOORKING_ALLOW_WRITES=true`.
+- **Streamable HTTP mode:** Non-resident session **and** `DOORKING_ALLOW_WRITES=true` **and** OAuth scope `doorking:stage`.
+
+Additionally, `review_portal_request` is registered **only** when `client.isGateApiKey` is `false` (user OAuth or `dkm_` bearer tokens). Per-gate API keys (`dkg_...`) receive the other 5 staging tools.
+
+<Visibility for="agents">
+
+Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
+
+- Directory and board-setting edits (`upsert_directory_entry`, `delete_directory_entry`, `update_board_setting_draft`, `discard_working_copy_changes`) touch the **local working copy only** and NEVER transmit to physical gate hardware.
+- On DoorKing 1812 gates where `dks.enable1812Writes` (env override `DKS_ENABLE_1812_WRITES`) is off on the API server, staging tools still succeed, and **only** `upsert_directory_entry` and `update_board_setting_draft` return `writesEnabled: false` alongside `writesDisabledNote`. Calling `send_to_gate` returns an MCP error (`isError: true`).
+- Upstream API failures return `isError: true` with text `DoorKing API error (<status>): <message>`. The status appears only in that text, not as a structured field.
+- `start_gate_pull` opens a read-only connection to the board requiring `capabilities.serverInitiated: true` (rejected on `local_serial` gates with Web Serial guidance). It returns immediately; poll `get_job_status` for completion.
+- Always follow staging edits with `preview_pending_changes` before recommending a human-approved `send_to_gate`.
+
+</Visibility>
+
+## Tool Summary (6 Tools)
+
+| Tool                           | Destructive Hint                | Scope / Credential Notes                                                                                   |
+| ------------------------------ | ------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `upsert_directory_entry`       | `false`                         | Creates or updates a resident, vendor, or 1812 device-only slot in the working copy.                       |
+| `delete_directory_entry`       | `true`                          | Clears a directory code in the working copy (reversible until Send).                                       |
+| `update_board_setting_draft`   | `false`                         | Stages board setting key/value pairs in the working copy.                                                  |
+| `discard_working_copy_changes` | `true`                          | Resets unsent working-copy edits back to the last pulled gate snapshot.                                    |
+| `start_gate_pull`              | `false` (`openWorldHint: true`) | Starts an async pull (`residents` or `transactions`) over the gate's server connection.                    |
+| `review_portal_request`        | `false`                         | Approves (into working copy) or rejects a resident request. **User tokens only** (`!client.isGateApiKey`). |
+
+## Detailed Parameters
+
+### `upsert_directory_entry`
+
+- **Required:** `mode` (`"create"` \| `"update"`), `directoryCode` (digits or `dev-51`..`dev-100`).
+- **Optional:**
+  - `phone` (digits), `name` (max 15 ASCII chars), `type` (`"Resident"` \| `"Vendor"` \| `"Device"`, used on create), `hidden` (boolean).
+  - `areaCode` (max 4 chars), `phoneNumber` (max 20 chars; 7 local digits on Series 30, up to 20 chars on 1812 `DirCode` `24..50`).
+  - `entryCode` (max 8 chars — schema cap across families; 4 digits on Series 30, 5 digits on DoorKing 1812 per `capabilities.entryCodeDigits`, or `""` to clear).
+  - `securityLevel` (`0..31`), `cards` (up to 25 strings; `"0000"` / `"00000"` accepted, server validates `00000`–`65405`).
+  - 1812 device fields: `devType` (`"card"` \| `"transmitter"` \| `"access_code"` \| `"other"` \| `""`), `deviceNumber` (max 8 chars; `0`–`65535` for card/transmitter, `0`–`16777214` for access_code/other), `timeZones` (array of up to 7 ints `0..6`), `relayMode` (`"momentary"` \| `"hold"`).
+  - `note` (max 500 chars; stored separately via `PUT /residents/{code}/note` and never sent to the gate).
+- **1812 write-status metadata:** Returns `writesEnabled` and (when `false`) `writesDisabledNote`. Only `upsert_directory_entry` and `update_board_setting_draft` include these fields.
+- **Profile errors:** When editing cards, security level, floor, or elevator reference on a board profile that removes them (clearing is allowed), the tool returns an MCP error envelope (`isError: true`) with text content such as `DoorKing API error (409): ...`.
+
+### `delete_directory_entry`
+
+- **Parameters:** `phone?`, `directoryCode` (digits or `dev-51`..`dev-100`).
+- Calls `DELETE /api/gates/{phone}/residents/{code}` on the working copy only.
+
+### `update_board_setting_draft`
+
+- **Parameters:** `phone?`, `changes` (`Record<string, string>`, e.g. `{ "talkTime": "1:30" }`).
+- Enforces a strict 27-character cap on `systemMessage`.
+- Supports `relay0EntryCodeRangeFrom`/`To`, `relay1EntryCodeRangeFrom`/`To`, and `relay2EntryCodeRangeFrom`/`To` with cross-field validation (both or neither, `From <= To`, no inclusive overlap across relays).
+- Returns `writesEnabled` and (when `false`) `writesDisabledNote`. Only `upsert_directory_entry` and `update_board_setting_draft` include these fields.
+- Returns an MCP error envelope (`isError: true`) with text content such as `DoorKing API error (409): ...` on board-profile refusals (clearing is allowed).
+
+### `discard_working_copy_changes`
+
+- **Parameters:** `phone?`.
+- Calls `DELETE /api/gates/{phone}/working-copy`.
+
+### `start_gate_pull`
+
+- **Parameters:** `phone?`, `what` (`"residents"` \| `"transactions"`).
+- Checks `assertServerInitiated(gate)` before calling `POST /api/gates/{phone}/pull`.
+- Poll `get_job_status` until the pull completes. On `local_serial` gates, returns instructions to sync via Web Serial in a desktop Chromium browser.
+
+### `review_portal_request`
+
+- **Parameters:** `phone?`, `requestId` (positive int), `decision` (`"approve"` \| `"reject"`), `note?` (max 300 chars), `apply?` (boolean, default `true`).
+- Calls `POST /api/gates/{phone}/resident-requests/{requestId}/review`.

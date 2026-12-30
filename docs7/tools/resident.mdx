@@ -1,0 +1,71 @@
+---
+title: 'Resident Entrance Tools'
+description: 'Reference for the 3 resident and authorized-entrance MCP tools gated by doorking:portal and per-relay mcpGrant.'
+---
+
+The 3 resident tools live in `src/tools/resident.ts` and are registered strictly for OAuth Streamable HTTP sessions that carry the `doorking:portal` scope and matching `mcpGrant` permissions. They never expose keypad entry codes, staff tools, or admin link fields.
+
+## Runtime Registration Rules
+
+| Tool                     | Registered When                                                                                                 |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `list_my_gate_entrances` | `doorking:portal` scope is active **and** `mcpGrant.relays` has at least one gate with a non-empty relay array. |
+| `open_my_gate`           | Same condition as `list_my_gate_entrances`.                                                                     |
+| `get_my_recent_activity` | `doorking:portal` scope is active **and** `mcpGrant.allowActivity === true`.                                    |
+
+<Info>
+  In `stdio` mode, `grantedRelays` and `allowResidentActivity` are not set, so none of these 3 tools
+  are registered. Resident-only accounts and `social_resident` sessions in Streamable HTTP receive
+  **only** these tools (staff tools are never registered).
+</Info>
+
+<Warning>
+  `open_my_gate` is governed only by the `doorking:portal` OAuth scope and per-relay user consent
+  (`grantedRelays`). It is **not** disabled by `DOORKING_ALLOW_PHYSICAL=false` (which gates staff
+  physical tools only).
+</Warning>
+
+## `list_my_gate_entrances`
+
+Lists gate entrances (relays) authorized for the active AI client along with live availability, cooldown seconds, connection type, and whether live relays are supported.
+
+- **Annotations:** `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`.
+- **Parameters:** None (`{}`).
+- **Behavior:**
+  - Intersects `mcpGrant.relays[phone]` with the gate's `openableRelays`.
+  - Queries `GET /api/portal/gates/{phone}/me` and (when `capabilities.liveRelays` is `true`) `GET /api/portal/gates/{phone}/status`.
+  - Computes human-readable `status`: `Ready`, `Busy <percent>%`, `Wait <cooldownSeconds>s`, `Offline`, `Unknown`, or a plain unsupported label.
+  - Omits board revision letters and System Settings instructions when `liveRelaysReason` is `"boardRevision"` (returns `"Not supported on this board revision"`).
+
+## `open_my_gate`
+
+Momentarily pulses an authorized gate entrance relay (Buzz Me In) with fail-safe auto-release and a 30-second cooldown.
+
+- **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: true`.
+- **Parameters:**
+
+| Parameter   | Type           | Required | Description                                                                                                    |
+| ----------- | -------------- | -------- | -------------------------------------------------------------------------------------------------------------- |
+| `relayName` | `string`       | No       | Entrance/relay name (e.g. `"Entry"` or `"Exit"`). Case-insensitive exact match first, then substring fallback. |
+| `relay`     | `integer >= 0` | No       | Numeric relay index bounded by `capabilities.maxRelays - 1`.                                                   |
+| `gateName`  | `string`       | No       | Site name or phone substring when multiple gates are authorized.                                               |
+
+- **Guardrails:**
+  - Rejects out-of-range relay indexes (`relay >= maxRelays`).
+  - Fails with an ambiguity error when multiple entrances match.
+  - Refuses gates where `liveRelaysSupported` is `false` with a plain message (`"Live relay control is not available on this gate."` for `boardRevision`), never exposing board revision letters or admin instructions.
+  - Calls `POST /api/portal/gates/{phone}/buzz` with `{ relay, code: unitCode }`.
+
+## `get_my_recent_activity`
+
+Lists recent gate activity strictly for the authenticated user's own linked unit. Never exposes keypad entry codes or other residents.
+
+- **Annotations:** `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`.
+- **Parameters:**
+
+| Parameter  | Type              | Required | Description                                                        |
+| ---------- | ----------------- | -------- | ------------------------------------------------------------------ |
+| `gateName` | `string`          | No       | Optional site name or phone filter when multiple gates are linked. |
+| `limit`    | `integer (1..50)` | No       | Maximum entries returned (default `15`).                           |
+
+- **Backend call:** `GET /api/portal/gates/{phone}/activity?code={unitCode}`. Portal-triggered events default `eventType` to `"Portal Open"` when blank.
