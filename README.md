@@ -11,7 +11,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/github/license/rouing/doorking-mcp?style=flat-square&color=blue" alt="License: MIT" /></a>
   </p>
   <p>
-    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 24" /></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D26-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 26" /></a>
     <a href="#2-remote-streamable-http-oauth-21--pkce"><img src="https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE-0078D4?style=flat-square" alt="Auth: OAuth 2.1 + PKCE" /></a>
     <a href="#usage"><img src="https://img.shields.io/badge/Transports-stdio%20%C2%B7%20Streamable%20HTTP-5A0FC8?style=flat-square&logo=modelcontextprotocol&logoColor=white" alt="Transports: stdio · Streamable HTTP" /></a>
     <img src="https://img.shields.io/badge/Arch-ARM64%20%C2%B7%20x64-0078D4?style=flat-square" alt="Arch ARM64 · x64" />
@@ -123,7 +123,7 @@ When `doorking:read` is enabled, the server exposes **5 read-only resources** an
 
 ## Requirements
 
-- **Node.js:** `>= 24` (runs TypeScript natively with Node 24's built-in type stripping)
+- **Node.js:** `>= 26` (runs TypeScript natively with Node 26's built-in type stripping)
 - **Backend:** Running [`doorking-api`](https://github.com/rouing/doorking-api) instance and either a scoped per-gate API key (`dkg_...`) or OAuth 2.1 sign-in
 
 ## Installation

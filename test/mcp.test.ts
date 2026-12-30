@@ -3182,7 +3182,7 @@ test('MCP tool HTTP routes match API MCP_SCOPE_ROUTES contract', (t) => {
     const allowed = scopeRoutes.get(scope);
     assert.ok(allowed, `expected scope ${scope} in API MCP_SCOPE_ROUTES`);
     for (const route of routes) {
-      const ok =
+      const ok: boolean =
         allowed.has(route) ||
         alwaysAllowed.has(route) ||
         (allowReadFallback && readRoutes.has(route));
