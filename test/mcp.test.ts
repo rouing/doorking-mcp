@@ -77,6 +77,8 @@ function syntheticCapabilities(
     localRelays: systemFamily === 'series30',
     manualRelayRefreshOnly: false,
     liveRelaysMessage: null,
+    supportsDkCloud: false,
+    supportsLocalSerialSend: true,
     ...overrides,
   };
 }
@@ -195,6 +197,7 @@ async function withMockApi(
       changedBlocks: { 'names.bin': [1] },
       residentCounts: [1, 0],
       diffHash: 'a'.repeat(64),
+      sendBlockers: [],
       changes: [
         {
           key: '101',
@@ -547,7 +550,7 @@ test('default read-only MCP hides write/physical tools, masks PII in search, and
       assert.ok(!tools.includes('pulse_gate_relay'), 'Tier 2 relay tool hidden in read-only mode');
 
       // Clean working copy (409 from GET /send) returns hasPendingChanges: false without isError
-      state.preview = { changedBlocks: {}, residentCounts: [1, 0], changes: [] };
+      state.preview = { changedBlocks: {}, residentCounts: [1, 0], sendBlockers: [], changes: [] };
       const cleanPrev = await mcp.callTool({ name: 'preview_pending_changes', arguments: {} });
       assert.ok(!cleanPrev.isError);
       const cleanJson = JSON.parse(getToolText(cleanPrev)) as {
@@ -1319,6 +1322,8 @@ test('normalizeGateCapabilities matches @rouing/doorking-protocol and normalizeG
         serialBauds: [-9600, 1.5, 0, 19200],
         liveRelaysReason: 'bogus',
         liveRelaysMessage: 123,
+        supportsDkCloud: 'yes',
+        supportsLocalSerialSend: 1,
       } as unknown as Partial<GateCapabilities>,
       fallback: 'series1812',
     },
@@ -1328,6 +1333,8 @@ test('normalizeGateCapabilities matches @rouing/doorking-protocol and normalizeG
         liveRelays: false,
         liveRelaysReason: 'boardRevision',
         liveRelaysMessage: 'Rev A board',
+        supportsDkCloud: true,
+        supportsLocalSerialSend: false,
       }),
     },
   ];
@@ -2042,7 +2049,7 @@ test('1812 upsert_directory_entry supports dev-51..dev-100, 20-char phone, 5-8 d
 
       const settingRes = await mcp.callTool({
         name: 'update_board_setting_draft',
-        arguments: { changes: { relay0Name: 'Main Gate' } },
+        arguments: { changes: { relay0Name: 'Main Gate' }, expectedRevision: 'rev-1' },
       });
       assert.ok(!settingRes.isError, getToolText(settingRes));
       const settingJson = JSON.parse(getToolText(settingRes)) as {
@@ -2280,6 +2287,7 @@ test('series4e preservation, capability pass-through, liveRelaysUnavailableLabel
         changedBlocks: { 'names.bin': [1] },
         residentCounts: [10],
         diffHash: 'b'.repeat(64),
+        sendBlockers: [],
         changes: [
           {
             key: '101',
@@ -3518,7 +3526,7 @@ test('pulse_gate_relay allows release on boardRevision while blocking open and r
   }
 });
 
-test('get_job_status returns errorCode, send_to_gate has no forceOverwrite, preview_pending_changes returns profileBlockers, and draft/upsert pass through', async () => {
+test('get_job_status returns errorCode, send_to_gate has no forceOverwrite, preview_pending_changes returns sendBlockers, and draft/upsert pass through', async () => {
   const calls: Array<{ method: string; url: string; body: unknown }> = [];
   const preview: SendPreview = {
     changedBlocks: { 'names.bin': [0] },
@@ -3532,12 +3540,17 @@ test('get_job_status returns errorCode, send_to_gate has no forceOverwrite, prev
         fields: [{ field: 'Name', from: 'Ada', to: 'Ada B' }],
       },
     ],
-    profileBlockers: [
+    sendBlockers: [
       {
-        key: '101',
-        label: '101 Ada',
-        change: 'changed',
-        fields: [{ fieldKey: 'entryCode', field: 'Entry code', from: '1234', to: '5678' }],
+        source: 'dk_cloud',
+        code: 'CLOUD_ENTRY_CODE_UNSUPPORTED',
+        change: {
+          key: '101',
+          label: '101 Ada',
+          change: 'changed',
+          fields: [{ fieldKey: 'entryCode', field: 'Entry code', from: '1234', to: '5678' }],
+        },
+        message: 'Entry code cannot be changed through DK Cloud.',
       },
     ],
   };
@@ -3656,19 +3669,19 @@ test('get_job_status returns errorCode, send_to_gate has no forceOverwrite, prev
     assert.ok(!diffMaskedRes.isError, getToolText(diffMaskedRes));
     const diffMasked = JSON.parse(getToolText(diffMaskedRes)) as {
       diffHash: string;
-      profileBlockers: Array<{ fields: Array<{ to: string }> }>;
+      sendBlockers: Array<{ change?: { fields: Array<{ to: string }> } }>;
     };
-    assert.strictEqual(diffMasked.profileBlockers.length, 1);
-    assert.strictEqual(diffMasked.profileBlockers[0]?.fields[0]?.to, '••••');
+    assert.strictEqual(diffMasked.sendBlockers.length, 1);
+    assert.strictEqual(diffMasked.sendBlockers[0]?.change?.fields[0]?.to, '••••');
 
     const diffRawRes = await mcp.callTool({
       name: 'preview_pending_changes',
       arguments: { phone: '5550100', includeSensitive: true },
     });
     const diffRaw = JSON.parse(getToolText(diffRawRes)) as {
-      profileBlockers: Array<{ fields: Array<{ to: string }> }>;
+      sendBlockers: Array<{ change?: { fields: Array<{ to: string }> } }>;
     };
-    assert.strictEqual(diffRaw.profileBlockers[0]?.fields[0]?.to, '5678');
+    assert.strictEqual(diffRaw.sendBlockers[0]?.change?.fields[0]?.to, '5678');
 
     const sendRes = await mcp.callTool({
       name: 'send_to_gate',
@@ -3685,6 +3698,7 @@ test('get_job_status returns errorCode, send_to_gate has no forceOverwrite, prev
       name: 'update_board_setting_draft',
       arguments: {
         phone: '5550100',
+        expectedRevision: 'rev-1',
         changes: {
           relay0EntryCodeRangeFrom: '1000',
           relay0EntryCodeRangeTo: '2000',
@@ -4110,6 +4124,564 @@ test('send_to_gate fails closed when server omits diffHash', async () => {
     assert.strictEqual(res.isError, true);
     assert.match(getToolText(res), /did not return a diffHash/i);
     assert.ok(!calls.some((c) => c.startsWith('POST ')));
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test('DK Cloud: strips dkCloudEntrySystemId, exposes dkCloudEnabled & pending flags, relays diffHash without changes, and returns recovery guidance', async () => {
+  const hashReconcile = 'd'.repeat(64);
+  const hashNonBinary = 'e'.repeat(64);
+  let activePreview: Record<string, unknown> = {
+    changedBlocks: {},
+    residentCounts: [1],
+    changes: [],
+    sendBlockers: [],
+    diffHash: hashReconcile,
+    portalReconcilePending: true,
+    nonBinaryPending: false,
+    clockWarning: true,
+  };
+  let sendStatus = 200;
+  let sendErrorBody: Record<string, unknown> = {};
+  let workingCopyStatus = 200;
+  let workingCopyBody: Record<string, unknown> = {
+    edited: false,
+    dkCloudEntrySystemId: 'wc-secret-entry',
+    nestedObj: { dkCloudEntrySystemId: 'wc-nested-obj-secret' },
+    nestedArr: [{ dkCloudEntrySystemId: 'wc-nested-arr-secret', label: 'kept' }],
+  };
+  let activeJob: Record<string, unknown> = {
+    state: 'failed',
+    what: 'send',
+    error: 'Conflict with token dks_supersecret123',
+    errorCode: 'CLOUD_STATE_CONFLICT',
+    recovery: 'overwrite',
+    conflicts: [
+      {
+        kind: 'resident',
+        directoryCode: '101',
+        fields: ['name', 'phone'],
+        value: 'should-be-stripped',
+        portalId: 'pid-999',
+      },
+      { kind: 'bogus', fields: ['x'] },
+    ],
+    log: ['Portal mismatch dkg_anothersecret456'],
+  };
+  const sendBodies: unknown[] = [];
+
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as unknown) : undefined;
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/gates') {
+        res.end(
+          JSON.stringify({
+            gates: [
+              {
+                ...syntheticGate({
+                  phoneNumber: '5550100',
+                  systemFamily: 'series30',
+                  connType: 'dks_cellular',
+                  capabilities: { supportsDkCloud: true, supportsLocalSerialSend: false },
+                }),
+                dkCloudEnabled: true,
+                dkCloudEntrySystemId: 'top-secret-entry',
+                meta: {
+                  dkCloudEntrySystemId: 'gate-nested-obj-secret',
+                  items: [{ dkCloudEntrySystemId: 'gate-nested-arr-secret' }],
+                },
+              },
+              {
+                ...syntheticGate({
+                  phoneNumber: '5550101',
+                  systemFamily: 'series30',
+                  connType: 'dks_cellular',
+                }),
+                dkCloudEnabled: 'yes',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100') {
+        res.end(
+          JSON.stringify({
+            ...syntheticGate({
+              phoneNumber: '5550100',
+              systemFamily: 'series30',
+              connType: 'dks_cellular',
+              capabilities: { supportsDkCloud: true, supportsLocalSerialSend: false },
+            }),
+            dkCloudEnabled: true,
+            dkCloudEntrySystemId: 'top-secret-entry',
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/residents') {
+        res.end(
+          JSON.stringify({
+            rows: [],
+            cache: {
+              exists: true,
+              edited: false,
+              portalReconcilePending: true,
+              nonBinaryPending: true,
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/working-copy') {
+        res.statusCode = workingCopyStatus;
+        res.end(JSON.stringify(workingCopyBody));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+        res.statusCode = sendStatus;
+        res.end(JSON.stringify(sendStatus === 200 ? activePreview : sendErrorBody));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/gates/5550100/send') {
+        sendBodies.push(body);
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/job') {
+        res.end(JSON.stringify(activeJob));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dks_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: true,
+    }),
+  );
+
+  try {
+    const gatesText = getToolText(await mcp.callTool({ name: 'list_gates', arguments: {} }));
+    assert.ok(!gatesText.includes('dkCloudEntrySystemId'));
+    assert.ok(!gatesText.includes('top-secret-entry'));
+    assert.ok(!gatesText.includes('gate-nested-obj-secret'));
+    assert.ok(!gatesText.includes('gate-nested-arr-secret'));
+    const gatesData = JSON.parse(gatesText) as {
+      gates: Array<{ dkCloudEnabled: boolean; capabilities: GateCapabilities }>;
+    };
+    assert.strictEqual(gatesData.gates[0]?.dkCloudEnabled, true);
+    assert.strictEqual(gatesData.gates[0]?.capabilities.supportsDkCloud, true);
+    assert.strictEqual(gatesData.gates[0]?.capabilities.supportsLocalSerialSend, false);
+    assert.strictEqual(gatesData.gates[1]?.dkCloudEnabled, false);
+
+    const dirRes = await mcp.callTool({
+      name: 'search_directory',
+      arguments: { phone: '5550100' },
+    });
+    const dir = JSON.parse(getToolText(dirRes)) as {
+      edited: boolean;
+      portalReconcilePending: boolean;
+      nonBinaryPending: boolean;
+    };
+    assert.strictEqual(dir.edited, false);
+    assert.strictEqual(dir.portalReconcilePending, true);
+    assert.strictEqual(dir.nonBinaryPending, true);
+
+    // Only portalReconcilePending set -> hasPendingChanges true, clockWarning true, send relays exact diffHash
+    const prev1Text = getToolText(
+      await mcp.callTool({ name: 'preview_pending_changes', arguments: { phone: '5550100' } }),
+    );
+    assert.ok(!prev1Text.includes('dkCloudEntrySystemId'));
+    assert.ok(!prev1Text.includes('wc-secret-entry'));
+    assert.ok(!prev1Text.includes('wc-nested-obj-secret'));
+    assert.ok(!prev1Text.includes('wc-nested-arr-secret'));
+    const prev1SensitiveText = getToolText(
+      await mcp.callTool({
+        name: 'preview_pending_changes',
+        arguments: { phone: '5550100', includeSensitive: true },
+      }),
+    );
+    assert.ok(!prev1SensitiveText.includes('dkCloudEntrySystemId'));
+    assert.ok(!prev1SensitiveText.includes('wc-secret-entry'));
+    assert.ok(!prev1SensitiveText.includes('wc-nested-obj-secret'));
+    assert.ok(!prev1SensitiveText.includes('wc-nested-arr-secret'));
+    assert.ok(prev1SensitiveText.includes('"label": "kept"'));
+    const prev1 = JSON.parse(prev1Text) as {
+      hasPendingChanges: boolean;
+      portalReconcilePending: boolean;
+      nonBinaryPending: boolean;
+      clockWarning?: true;
+      diffHash: string;
+    };
+    assert.strictEqual(prev1.hasPendingChanges, true);
+    assert.strictEqual(prev1.portalReconcilePending, true);
+    assert.strictEqual(prev1.nonBinaryPending, false);
+    assert.strictEqual(prev1.clockWarning, true);
+    assert.strictEqual(prev1.diffHash, hashReconcile);
+
+    const send1 = await mcp.callTool({
+      name: 'send_to_gate',
+      arguments: { phone: '5550100', expectedDiffHash: hashReconcile },
+    });
+    assert.ok(!send1.isError, getToolText(send1));
+
+    // Only nonBinaryPending set -> hasPendingChanges true, send relays exact diffHash
+    activePreview = {
+      changedBlocks: {},
+      residentCounts: [1],
+      changes: [],
+      sendBlockers: [],
+      diffHash: hashNonBinary,
+      portalReconcilePending: false,
+      nonBinaryPending: true,
+    };
+    const prev2 = JSON.parse(
+      getToolText(
+        await mcp.callTool({ name: 'preview_pending_changes', arguments: { phone: '5550100' } }),
+      ),
+    ) as {
+      hasPendingChanges: boolean;
+      portalReconcilePending: boolean;
+      nonBinaryPending: boolean;
+      clockWarning?: true;
+    };
+    assert.strictEqual(prev2.hasPendingChanges, true);
+    assert.strictEqual(prev2.portalReconcilePending, false);
+    assert.strictEqual(prev2.nonBinaryPending, true);
+    assert.strictEqual(prev2.clockWarning, undefined);
+
+    const send2 = await mcp.callTool({
+      name: 'send_to_gate',
+      arguments: { phone: '5550100', expectedDiffHash: hashNonBinary },
+    });
+    assert.ok(!send2.isError, getToolText(send2));
+    assert.deepStrictEqual(sendBodies, [
+      { confirm: true, expectedDiffHash: hashReconcile },
+      { confirm: true, expectedDiffHash: hashNonBinary },
+    ]);
+
+    // Clean preview with diffHash must be rejected before POST /send
+    const cleanHash = 'f'.repeat(64);
+    activePreview = {
+      changedBlocks: {},
+      residentCounts: [1],
+      changes: [],
+      sendBlockers: [],
+      diffHash: cleanHash,
+      portalReconcilePending: false,
+      nonBinaryPending: false,
+    };
+    const sendClean = await mcp.callTool({
+      name: 'send_to_gate',
+      arguments: { phone: '5550100', expectedDiffHash: cleanHash },
+    });
+    assert.strictEqual(sendClean.isError, true);
+    assert.match(getToolText(sendClean), /No pending changes/i);
+    assert.strictEqual(sendBodies.length, 2);
+
+    // 409 conflict refusal preserves real pending flags from /working-copy in tool and resource
+    sendStatus = 409;
+    sendErrorBody = { code: 'CONFLICTS_UNRESOLVED', error: 'Resolve conflicts before sending.' };
+    for (const flags of [
+      { portalReconcilePending: true, nonBinaryPending: false },
+      { portalReconcilePending: false, nonBinaryPending: true },
+    ]) {
+      workingCopyBody = { edited: false, ...flags };
+      const blockedTool = JSON.parse(
+        getToolText(
+          await mcp.callTool({ name: 'preview_pending_changes', arguments: { phone: '5550100' } }),
+        ),
+      ) as {
+        blocked: boolean;
+        portalReconcilePending?: boolean;
+        nonBinaryPending?: boolean;
+      };
+      assert.strictEqual(blockedTool.blocked, true);
+      assert.strictEqual(blockedTool.portalReconcilePending, flags.portalReconcilePending);
+      assert.strictEqual(blockedTool.nonBinaryPending, flags.nonBinaryPending);
+
+      const blockedRes = await mcp.readResource({
+        uri: 'doorking://gates/5550100/pending-diff',
+      });
+      const blockedResJson = JSON.parse(blockedRes.contents[0]?.text || '{}') as {
+        blocked: boolean;
+        portalReconcilePending?: boolean;
+        nonBinaryPending?: boolean;
+      };
+      assert.strictEqual(blockedResJson.blocked, true);
+      assert.strictEqual(blockedResJson.portalReconcilePending, flags.portalReconcilePending);
+      assert.strictEqual(blockedResJson.nonBinaryPending, flags.nonBinaryPending);
+    }
+
+    // When /working-copy fails during a 409 refusal, flags are omitted instead of falsely false
+    workingCopyStatus = 500;
+    workingCopyBody = { error: 'cache read failed' };
+    const unknownFlagsRes = await mcp.readResource({
+      uri: 'doorking://gates/5550100/pending-diff',
+    });
+    const unknownFlagsJson = JSON.parse(unknownFlagsRes.contents[0]?.text || '{}') as Record<
+      string,
+      unknown
+    >;
+    assert.strictEqual(unknownFlagsJson.blocked, true);
+    assert.strictEqual('portalReconcilePending' in unknownFlagsJson, false);
+    assert.strictEqual('nonBinaryPending' in unknownFlagsJson, false);
+    sendStatus = 200;
+    workingCopyStatus = 200;
+
+    // Cloud job errors & recovery guidance + conflict sanitization + token redaction
+    const cases: Array<{ errorCode: string; recovery: string; match: RegExp }> = [
+      { errorCode: 'CLOUD_STATE_CONFLICT', recovery: 'overwrite', match: /web app/i },
+      { errorCode: 'CLOUD_PARTIAL_APPLY', recovery: 'retry', match: /send_to_gate/i },
+      { errorCode: 'CLOUD_STATE_CONFLICT', recovery: 'repair_in_portal', match: /DK Cloud/i },
+      { errorCode: 'CLOUD_TRANSMIT_UNKNOWN', recovery: 'check_pull', match: /Pull residents/i },
+    ];
+    for (const c of cases) {
+      activeJob = {
+        ...activeJob,
+        errorCode: c.errorCode,
+        recovery: c.recovery,
+      };
+      const jobText = getToolText(
+        await mcp.callTool({ name: 'get_job_status', arguments: { phone: '5550100' } }),
+      );
+      assert.ok(!jobText.includes('dks_supersecret123'));
+      assert.ok(!jobText.includes('dkg_anothersecret456'));
+      assert.ok(!jobText.includes('should-be-stripped'));
+      assert.ok(!jobText.includes('pid-999'));
+      const job = JSON.parse(jobText) as {
+        errorCode: string;
+        recovery: string;
+        recoveryGuidance: string;
+        conflicts: Array<Record<string, unknown>>;
+      };
+      assert.strictEqual(job.errorCode, c.errorCode);
+      assert.strictEqual(job.recovery, c.recovery);
+      assert.match(job.recoveryGuidance, c.match);
+      assert.deepStrictEqual(job.conflicts, [
+        { kind: 'resident', directoryCode: '101', fields: ['name', 'phone'] },
+      ]);
+    }
+
+    // Unknown recovery and raw conflicts are stripped even for non-cloud error codes
+    activeJob = {
+      ...activeJob,
+      errorCode: 'BOARD_CHANGED_OUT_OF_BAND',
+      recovery: 'magic_unknown_recovery',
+    };
+    const nonCloudJobText = getToolText(
+      await mcp.callTool({ name: 'get_job_status', arguments: { phone: '5550100' } }),
+    );
+    assert.ok(!nonCloudJobText.includes('magic_unknown_recovery'));
+    assert.ok(!nonCloudJobText.includes('should-be-stripped'));
+    const nonCloudJob = JSON.parse(nonCloudJobText) as Record<string, unknown>;
+    assert.strictEqual('recovery' in nonCloudJob, false);
+    assert.strictEqual('recoveryGuidance' in nonCloudJob, false);
+    assert.deepStrictEqual(nonCloudJob.conflicts, [
+      { kind: 'resident', directoryCode: '101', fields: ['name', 'phone'] },
+    ]);
+
+    const listed = await mcp.listTools();
+    assert.match(
+      listed.tools.find((t) => t.name === 'send_to_gate')?.description || '',
+      /DK Cloud Web/i,
+    );
+    assert.match(
+      listed.tools.find((t) => t.name === 'start_gate_pull')?.description || '',
+      /DK Cloud Web/i,
+    );
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test('get_board_settings and gate-settings expose revision; update_board_setting_draft requires expectedRevision and maps 409 SETTINGS_CHANGED', async () => {
+  const putBodies: unknown[] = [];
+  let settingsRevision: string | undefined = 'rev-1';
+  let putStatus = 200;
+  let putResponse: Record<string, unknown> = { ok: true, revision: 'rev-2' };
+
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as unknown) : undefined;
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/gates/5550100') {
+        res.end(
+          JSON.stringify(
+            syntheticGate({
+              phoneNumber: '5550100',
+              systemFamily: 'series30',
+              connType: 'network_tcp',
+              capabilities: { writesEnabled: true },
+            }),
+          ),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/settings') {
+        res.end(
+          JSON.stringify({
+            pulled: '2026-12-30T00:00:00Z',
+            saved: '2026-12-30T00:01:00Z',
+            ...(settingsRevision !== undefined ? { revision: settingsRevision } : {}),
+            fields: [
+              {
+                key: 'talkTime',
+                group: 'Timers',
+                name: 'Talk time',
+                value: '1:00',
+                gate: '1:00',
+                editable: true,
+                kind: 'string',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/gates/5550100/settings') {
+        putBodies.push(body);
+        res.statusCode = putStatus;
+        res.end(JSON.stringify(putResponse));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dks_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: false,
+    }),
+  );
+
+  try {
+    const readTool = JSON.parse(
+      getToolText(
+        await mcp.callTool({ name: 'get_board_settings', arguments: { phone: '5550100' } }),
+      ),
+    ) as { revision?: string };
+    assert.strictEqual(readTool.revision, 'rev-1');
+
+    const readRes = await mcp.readResource({ uri: 'doorking://gates/5550100/settings' });
+    const readResJson = JSON.parse(readRes.contents[0]?.text || '{}') as { revision?: string };
+    assert.strictEqual(readResJson.revision, 'rev-1');
+
+    // Passed on unchanged and returns new revision
+    const withRev = JSON.parse(
+      getToolText(
+        await mcp.callTool({
+          name: 'update_board_setting_draft',
+          arguments: {
+            phone: '5550100',
+            changes: { talkTime: '1:30' },
+            expectedRevision: 'rev-1',
+          },
+        }),
+      ),
+    ) as { revision?: string };
+    assert.strictEqual(withRev.revision, 'rev-2');
+    assert.deepStrictEqual(putBodies[0], { talkTime: '1:30', expectedRevision: 'rev-1' });
+
+    // Missing or blank expectedRevision is refused without sending any PUT
+    const missing = await mcp.callTool({
+      name: 'update_board_setting_draft',
+      arguments: {
+        phone: '5550100',
+        changes: { talkTime: '2:00' },
+      },
+    });
+    assert.strictEqual(missing.isError, true);
+    assert.match(getToolText(missing), /expectedRevision/i);
+    assert.strictEqual(putBodies.length, 1);
+
+    const blank = await mcp.callTool({
+      name: 'update_board_setting_draft',
+      arguments: {
+        phone: '5550100',
+        changes: { talkTime: '2:00' },
+        expectedRevision: '   ',
+      },
+    });
+    assert.strictEqual(blank.isError, true);
+    assert.match(getToolText(blank), /update the DoorKing API server/i);
+    assert.strictEqual(putBodies.length, 1);
+
+    // Older server omitting revision surfaces revisionNote on read tool and resource
+    settingsRevision = undefined;
+    const oldTool = JSON.parse(
+      getToolText(
+        await mcp.callTool({ name: 'get_board_settings', arguments: { phone: '5550100' } }),
+      ),
+    ) as { revision?: string; revisionNote?: string };
+    assert.strictEqual(oldTool.revision, undefined);
+    assert.match(oldTool.revisionNote || '', /update the DoorKing API server/i);
+
+    const oldRes = await mcp.readResource({ uri: 'doorking://gates/5550100/settings' });
+    const oldResJson = JSON.parse(oldRes.contents[0]?.text || '{}') as {
+      revision?: string;
+      revisionNote?: string;
+    };
+    assert.strictEqual(oldResJson.revision, undefined);
+    assert.match(oldResJson.revisionNote || '', /update the DoorKing API server/i);
+
+    // 409 SETTINGS_CHANGED maps to clear error with no retry
+    settingsRevision = 'rev-1';
+    putStatus = 409;
+    putResponse = { code: 'SETTINGS_CHANGED', error: 'Settings changed' };
+    const stale = await mcp.callTool({
+      name: 'update_board_setting_draft',
+      arguments: {
+        phone: '5550100',
+        changes: { talkTime: '2:30' },
+        expectedRevision: 'rev-1',
+      },
+    });
+    assert.strictEqual(stale.isError, true);
+    assert.match(getToolText(stale), /read.*settings again.*repeat/i);
+    assert.strictEqual(putBodies.length, 2);
   } finally {
     await mcp.close();
     srv.closeAllConnections();

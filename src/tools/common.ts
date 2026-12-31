@@ -11,7 +11,7 @@ import {
   liveRelaysUnsupportedMessage,
   type BoardInfo,
   type GateInfo,
-  type SendChange,
+  type SendBlocker,
   type SendPreview,
 } from '../client.ts';
 import { maskHistoryEvent } from '../masking.ts';
@@ -126,17 +126,33 @@ export interface PendingDiffResult {
   diffHash: string | null;
   changeCount: number;
   changes: NonNullable<SendPreview['changes']>;
-  profileBlockers: SendChange[];
+  sendBlockers: SendBlocker[];
+  portalReconcilePending?: boolean;
+  nonBinaryPending?: boolean;
+  clockWarning?: true;
   changedBlocks: Record<string, number[]>;
   residentCounts?: number[];
   message?: string;
+}
+
+/** Shared predicate: true when a send preview has edits/changed blocks or either DK Cloud pending flag. */
+export function hasPendingPreview(preview: SendPreview): boolean {
+  const changeCount =
+    (preview.changes?.length ?? 0) ||
+    Object.values(preview.changedBlocks || {}).reduce((n, b) => n + b.length, 0);
+  return (
+    changeCount > 0 || preview.portalReconcilePending === true || preview.nonBinaryPending === true
+  );
 }
 
 /** Shared helper for `preview_pending_changes` tool and `gate-pending-diff` resource. */
 export async function fetchPendingDiff(
   client: DoorkingApiClient,
   phone: string,
-  opts?: { includeSensitive?: boolean },
+  opts?: {
+    includeSensitive?: boolean;
+    workingCopy?: Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
+  },
 ): Promise<PendingDiffResult> {
   try {
     const preview = await client.request<SendPreview>('GET', client.gatePath(phone, '/send'));
@@ -144,19 +160,25 @@ export async function fetchPendingDiff(
     const changes = opts?.includeSensitive
       ? rawChanges
       : rawChanges.map((c) => maskHistoryEvent(c));
-    const rawBlockers = preview.profileBlockers ?? [];
-    const profileBlockers = opts?.includeSensitive
+    const rawBlockers = Array.isArray(preview.sendBlockers) ? preview.sendBlockers : [];
+    const sendBlockers = opts?.includeSensitive
       ? rawBlockers
-      : rawBlockers.map((c) => maskHistoryEvent(c));
+      : rawBlockers.map((b) => (b.change ? { ...b, change: maskHistoryEvent(b.change) } : b));
     const changedBlocks = preview.changedBlocks || {};
     const changeCount =
       rawChanges.length || Object.values(changedBlocks).reduce((n, b) => n + b.length, 0);
+    const portalReconcilePending = preview.portalReconcilePending === true;
+    const nonBinaryPending = preview.nonBinaryPending === true;
+    const clockWarning = preview.clockWarning === true;
     return {
-      hasPendingChanges: true,
+      hasPendingChanges: hasPendingPreview(preview),
       diffHash: typeof preview.diffHash === 'string' && preview.diffHash ? preview.diffHash : null,
       changeCount,
       changes,
-      profileBlockers,
+      sendBlockers,
+      portalReconcilePending,
+      nonBinaryPending,
+      ...(clockWarning ? { clockWarning: true as const } : {}),
       changedBlocks,
       residentCounts: preview.residentCounts,
     };
@@ -168,10 +190,28 @@ export async function fetchPendingDiff(
           diffHash: null,
           changeCount: 0,
           changes: [],
-          profileBlockers: [],
+          sendBlockers: [],
+          portalReconcilePending: false,
+          nonBinaryPending: false,
           changedBlocks: {},
           message: err.message,
         };
+      }
+      const status =
+        opts?.workingCopy !== undefined
+          ? await opts.workingCopy
+          : await client
+              .request<Record<string, unknown>>('GET', client.gatePath(phone, '/working-copy'))
+              .catch(() => null);
+      const pendingFlags: Pick<PendingDiffResult, 'portalReconcilePending' | 'nonBinaryPending'> =
+        {};
+      if (status && typeof status === 'object') {
+        if (typeof status.portalReconcilePending === 'boolean') {
+          pendingFlags.portalReconcilePending = status.portalReconcilePending;
+        }
+        if (typeof status.nonBinaryPending === 'boolean') {
+          pendingFlags.nonBinaryPending = status.nonBinaryPending;
+        }
       }
       return {
         hasPendingChanges: err.code !== 'SEND_BLOCKED_MISSING_FILES',
@@ -180,7 +220,8 @@ export async function fetchPendingDiff(
         diffHash: null,
         changeCount: 0,
         changes: [],
-        profileBlockers: [],
+        sendBlockers: [],
+        ...pendingFlags,
         changedBlocks: {},
         message: err.message,
       };

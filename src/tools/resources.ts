@@ -63,6 +63,8 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
           residentsCount: rows.filter((r) => r.type === 'Resident').length,
           vendorsCount: rows.filter((r) => r.type === 'Vendor').length,
           edited: Boolean(residents.cache?.edited),
+          portalReconcilePending: Boolean(residents.cache?.portalReconcilePending),
+          nonBinaryPending: Boolean(residents.cache?.nonBinaryPending),
           conflictCount: residents.cache?.conflicts?.length || 0,
           duplicateCount: residents.duplicates?.length || 0,
           pulledAt: residents.pulled,
@@ -132,7 +134,18 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
           gate: f.secret ? maskEntryCode(f.gate) : f.gate,
           modified: f.value !== f.gate,
         }));
-        return { pulled: data.pulled, fields };
+        const revision =
+          typeof data.revision === 'string' && data.revision.trim() ? data.revision : null;
+        return {
+          pulled: data.pulled,
+          ...(revision
+            ? { revision }
+            : {
+                revisionNote:
+                  'Server did not return a settings revision. Update the DoorKing API server before staging board setting changes.',
+              }),
+          fields,
+        };
       }),
   );
 

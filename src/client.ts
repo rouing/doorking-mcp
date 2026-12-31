@@ -8,6 +8,8 @@ import type {
   ApiKeyScope,
   BoardInfo,
   BoardRevision,
+  CloudConflictItem,
+  CloudRecoveryAction,
   ConnType,
   GateCapabilities,
   GateInfo,
@@ -15,7 +17,9 @@ import type {
   GateSettingKind,
   GateSettingOption,
   Job,
+  JobErrorCode,
   LiveRelaysReason,
+  SendBlocker,
   SendChange,
   SendDiffField,
   SystemFamily,
@@ -23,11 +27,15 @@ import type {
 
 export type {
   BoardInfo,
+  CloudConflictItem,
+  CloudRecoveryAction,
   ConnType,
   GateCapabilities,
   GateInfo,
   Job,
+  JobErrorCode,
   LiveRelaysReason,
+  SendBlocker,
   SendChange,
   SendDiffField,
   SystemFamily,
@@ -54,6 +62,7 @@ const LINK_TARGET_FIELDS = [
   'serialBaud',
   'dksPhone',
   'bridgeDevice',
+  'dkCloudEntrySystemId',
 ] as const;
 
 export const LIVE_RELAYS_UNSUPPORTED =
@@ -221,6 +230,8 @@ export function normalizeGateCapabilities(
     localRelays: boolOrFalse(input.localRelays),
     manualRelayRefreshOnly: boolOrFalse(input.manualRelayRefreshOnly),
     liveRelaysMessage: typeof input.liveRelaysMessage === 'string' ? input.liveRelaysMessage : null,
+    supportsDkCloud: boolOrFalse(input.supportsDkCloud),
+    supportsLocalSerialSend: boolOrFalse(input.supportsLocalSerialSend),
   };
   if (liveRelaysReason !== undefined) out.liveRelaysReason = liveRelaysReason;
   return out;
@@ -235,6 +246,7 @@ export function normalizeGateInfo(gate: GateInfo): NormalizedGateInfo {
     : gate.connType;
   return {
     ...(safe as unknown as GateInfo),
+    dkCloudEnabled: boolOrFalse(safe.dkCloudEnabled),
     capabilities: normalizeGateCapabilities(gate.capabilities, gate.systemFamily),
     openableRelays: [...gate.openableRelays],
     systemFamilyLabel: systemFamilyLabel(gate.systemFamily),
@@ -273,6 +285,8 @@ export interface ResidentRow {
 export interface WorkingCopyCache {
   exists?: boolean;
   edited?: boolean;
+  portalReconcilePending?: boolean;
+  nonBinaryPending?: boolean;
   conflicts?: Array<{ kind: string; key: string; label: string; gate: string; mine: string }>;
 }
 
@@ -348,6 +362,7 @@ export interface SettingsReply {
   boardInfo?: BoardInfo | null;
   pulled?: string;
   saved?: string;
+  revision?: string;
   cache?: { exists?: boolean; edited?: boolean };
 }
 
@@ -459,8 +474,11 @@ export interface SendPreview {
   changedBlocks: Record<string, number[]>;
   residentCounts: number[];
   changes?: SendChange[];
-  profileBlockers?: SendChange[];
+  sendBlockers: SendBlocker[];
   diffHash?: string | null;
+  portalReconcilePending?: boolean;
+  nonBinaryPending?: boolean;
+  clockWarning?: true;
 }
 
 export class DoorkingApiError extends Error {
@@ -486,12 +504,24 @@ export interface DoorkingClientOptions {
   mcpOrigin?: string;
 }
 
+/** Deletes `dkCloudEntrySystemId` recursively in place from freshly parsed JSON payloads. */
+function stripDkCloudEntrySystemId(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) stripDkCloudEntrySystemId(item);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  const rec = value as Record<string, unknown>;
+  delete rec.dkCloudEntrySystemId;
+  for (const nested of Object.values(rec)) stripDkCloudEntrySystemId(nested);
+}
+
 /** Safely parses a Fetch JSON body as a plain object, returning `{}` for `null`, arrays, or invalid JSON. */
 export async function parseJsonObject(res: Response): Promise<Record<string, unknown>> {
   const raw: unknown = await res.json().catch(() => null);
-  return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? (raw as Record<string, unknown>)
-    : {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  stripDkCloudEntrySystemId(raw);
+  return raw as Record<string, unknown>;
 }
 
 export function cleanPhone(phone: string): string {

@@ -9,9 +9,14 @@ import type { NextFunction, Request, Response } from 'express';
 const TOKEN_RE = /dk[msrg]_[A-Za-z0-9._-]+/gi;
 const CONSENT_PATH_RE = /^\/oauth\/consent\/[^/]+/i;
 
+/** Redacts embedded DoorKing API tokens from user-facing or logged text. */
+export function redactTokens(text: string): string {
+  return text.replace(TOKEN_RE, 'dk[redacted]');
+}
+
 function formatErr(err: unknown): string {
-  if (err instanceof Error) return err.message.replace(TOKEN_RE, 'dk[redacted]');
-  return String(err).replace(TOKEN_RE, 'dk[redacted]');
+  if (err instanceof Error) return redactTokens(err.message);
+  return redactTokens(String(err));
 }
 
 export function logInfo(area: string, message: string): void {
@@ -31,7 +36,7 @@ export function logError(area: string, message: string, err?: unknown): void {
 export function sanitizePath(rawUrl: string): string {
   const pathOnly = rawUrl.split(/[?#]/, 1)[0] || '/';
   if (CONSENT_PATH_RE.test(pathOnly)) return '/oauth/consent/:id';
-  return pathOnly.replace(TOKEN_RE, 'dk[redacted]');
+  return redactTokens(pathOnly);
 }
 
 /** Express request logger writing method, path (no query/headers/consent ID/tokens), status, and duration to stderr. */

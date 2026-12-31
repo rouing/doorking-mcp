@@ -9,8 +9,11 @@ import {
   DoorkingApiClient,
   DoorkingApiError,
   WRITES_1812_DISABLED,
+  type CloudConflictItem,
+  type CloudRecoveryAction,
   type HistoryEvent,
   type Job,
+  type JobErrorCode,
   type Relay,
   type ResidentRow,
   type ResidentsReply,
@@ -18,6 +21,7 @@ import {
   type SendPreview,
   type SettingsReply,
 } from '../client.ts';
+import { redactTokens } from '../logger.ts';
 import {
   formatSensitiveResident,
   maskEntryCode,
@@ -35,6 +39,7 @@ import {
   boardFirmwareHints,
   directoryCodeField,
   fetchPendingDiff,
+  hasPendingPreview,
   phoneField,
   rethrowLiveRelayError,
   runTool,
@@ -64,6 +69,51 @@ function redactWorkingCopy(status: Record<string, unknown>): Record<string, unkn
   return out;
 }
 
+const CLOUD_ERROR_CODES: Partial<Record<JobErrorCode, true>> = {
+  CLOUD_STATE_CONFLICT: true,
+  CLOUD_PARTIAL_APPLY: true,
+  CLOUD_TRANSMIT_UNKNOWN: true,
+};
+
+const CLOUD_RECOVERY_GUIDANCE: Record<CloudRecoveryAction, string> = {
+  overwrite:
+    'A gate admin must overwrite in the web app because MCP cannot overwrite (this is a full transfer that also sets the board clock).',
+  retry: 'Send again the normal way by previewing pending changes and calling send_to_gate.',
+  repair_in_portal: 'Fix the unreadable or conflicting item in DK Cloud, then send again.',
+  check_pull:
+    'Pull residents to check what the gate holds because it is not known whether the change arrived.',
+};
+
+function isCloudRecoveryAction(value: unknown): value is CloudRecoveryAction {
+  return typeof value === 'string' && Object.hasOwn(CLOUD_RECOVERY_GUIDANCE, value);
+}
+
+function sanitizeCloudConflicts(raw: unknown): CloudConflictItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CloudConflictItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const kind = rec.kind;
+    if (
+      kind !== 'resident' &&
+      kind !== 'vendor' &&
+      kind !== 'card' &&
+      kind !== 'setting' &&
+      kind !== 'schedule'
+    ) {
+      continue;
+    }
+    const fields = Array.isArray(rec.fields)
+      ? rec.fields.filter((f): f is string => typeof f === 'string')
+      : [];
+    const entry: CloudConflictItem = { kind, fields };
+    if (typeof rec.directoryCode === 'string') entry.directoryCode = rec.directoryCode;
+    out.push(entry);
+  }
+  return out;
+}
+
 function registerReadOnlyStaffTools(
   server: McpServer,
   client: DoorkingApiClient,
@@ -74,7 +124,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'List accessible gates',
       description:
-        'Lists DoorKing gates accessible with the configured credential, including systemFamily (series30, series4e, or series1812), systemFamilyLabel, boardModel, boardRevision, memPlus, boardInfo (1812 boardId/fwRev/compatSuffix when known), role, site name, connection type (connType / connTypeLabel), openableRelays, and full capabilities (liveRelays, liveRelaysReason, fullImageSync, incrementalTransactions, serverInitiated, maxRelays, maxDirectorySlots, writesEnabled, entryCodeDigits, feature flags, allowedConnTypes).',
+        'Lists DoorKing gates accessible with the configured credential, including systemFamily (series30, series4e, or series1812), systemFamilyLabel, boardModel, boardRevision, memPlus, boardInfo (1812 boardId/fwRev/compatSuffix when known), role, site name, connection type (connType / connTypeLabel), dkCloudEnabled, openableRelays, and full capabilities (liveRelays, liveRelaysReason, fullImageSync, incrementalTransactions, serverInitiated, maxRelays, maxDirectorySlots, writesEnabled, entryCodeDigits, supportsDkCloud, supportsLocalSerialSend, feature flags, allowedConnTypes).',
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     () =>
@@ -92,7 +142,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'Get gate connection job status',
       description:
-        "Returns the current or latest gate connection job (pull or send over DKS Cloud, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, errorCode (e.g. 'BOARD_CHANGED_OUT_OF_BAND' when a send stopped because the gate was programmed from another PC — recover over MCP with start_gate_pull what='residents'), and log tail.",
+        "Returns the current or latest gate connection job (pull or send over DKS Cloud, DK Cloud Web, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, errorCode (e.g. 'BOARD_CHANGED_OUT_OF_BAND', 'CLOUD_STATE_CONFLICT', 'CLOUD_PARTIAL_APPLY', 'CLOUD_TRANSMIT_UNKNOWN'), recovery and recoveryGuidance/conflicts for cloud errors, and log tail.",
       inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
@@ -100,7 +150,27 @@ function registerReadOnlyStaffTools(
       runTool(async () => {
         const p = await client.resolveGate(phone);
         const job = await client.request<Job>('GET', client.gatePath(p, '/job'));
-        return { phone: p, ...job, log: (job.log || []).slice(-40) };
+        const {
+          error: rawError,
+          log: rawLog,
+          recovery: rawRecovery,
+          conflicts: rawConflicts,
+          ...rest
+        } = job;
+        const error = typeof rawError === 'string' ? redactTokens(rawError) : rawError;
+        const log = (rawLog || []).slice(-40).map((line) => redactTokens(String(line)));
+        const recovery = isCloudRecoveryAction(rawRecovery) ? rawRecovery : undefined;
+        const isCloudError =
+          typeof job.errorCode === 'string' && Object.hasOwn(CLOUD_ERROR_CODES, job.errorCode);
+        const hasSanitizedConflicts = isCloudError || rawConflicts !== undefined;
+        return {
+          phone: p,
+          ...rest,
+          ...(error !== undefined ? { error } : {}),
+          log,
+          ...(recovery ? { recovery, recoveryGuidance: CLOUD_RECOVERY_GUIDANCE[recovery] } : {}),
+          ...(hasSanitizedConflicts ? { conflicts: sanitizeCloudConflicts(rawConflicts) } : {}),
+        };
       }),
   );
 
@@ -171,6 +241,8 @@ function registerReadOnlyStaffTools(
           limit: pageSize,
           hasMore: start + pageSize < filtered.length,
           edited: Boolean(data.cache?.edited),
+          portalReconcilePending: Boolean(data.cache?.portalReconcilePending),
+          nonBinaryPending: Boolean(data.cache?.nonBinaryPending),
           conflictCount: data.cache?.conflicts?.length || 0,
           duplicateCount: data.duplicates?.length || 0,
           entries: filtered.slice(start, start + pageSize).map((r) => maskResident(r)),
@@ -446,7 +518,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'Preview unsent working-copy changes',
       description:
-        'Returns the exact human-readable diff between the local working copy and the last gate pull, any `profileBlockers` preventing send, plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
+        'Returns the exact human-readable diff between the local working copy and the last gate pull, any `sendBlockers` preventing send, `portalReconcilePending`, `nonBinaryPending`, `clockWarning` (when the next cloud send sets the board clock), plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
       inputSchema: z.object({
         phone: phoneField,
         includeSensitive: z
@@ -461,9 +533,16 @@ function registerReadOnlyStaffTools(
     ({ phone, includeSensitive }) =>
       runTool(async () => {
         const p = await client.resolveGate(phone);
+        const statusPromise = client.request<Record<string, unknown>>(
+          'GET',
+          client.gatePath(p, '/working-copy'),
+        );
         const [status, diff] = await Promise.all([
-          client.request<Record<string, unknown>>('GET', client.gatePath(p, '/working-copy')),
-          fetchPendingDiff(client, p, { includeSensitive }),
+          statusPromise,
+          fetchPendingDiff(client, p, {
+            includeSensitive,
+            workingCopy: statusPromise.catch(() => null),
+          }),
         ]);
         return {
           phone: p,
@@ -472,7 +551,14 @@ function registerReadOnlyStaffTools(
           diffHash: diff.diffHash,
           changeCount: diff.changeCount,
           changes: diff.changes,
-          profileBlockers: diff.profileBlockers,
+          sendBlockers: diff.sendBlockers,
+          ...(diff.portalReconcilePending !== undefined
+            ? { portalReconcilePending: diff.portalReconcilePending }
+            : {}),
+          ...(diff.nonBinaryPending !== undefined
+            ? { nonBinaryPending: diff.nonBinaryPending }
+            : {}),
+          ...(diff.clockWarning ? { clockWarning: true } : {}),
           changedBlocks: diff.changedBlocks,
           workingCopy: includeSensitive ? status : redactWorkingCopy(status),
           ...(diff.message ? { message: diff.message } : {}),
@@ -515,10 +601,18 @@ function registerReadOnlyStaffTools(
         });
         const boardInfo = data.boardInfo ?? null;
         const firmwareHints = boardFirmwareHints(boardInfo);
+        const revision =
+          typeof data.revision === 'string' && data.revision.trim() ? data.revision : null;
         return {
           phone: p,
           pulled: data.pulled,
           saved: data.saved,
+          ...(revision
+            ? { revision }
+            : {
+                revisionNote:
+                  'Server did not return a settings revision. Update the DoorKing API server before staging board setting changes.',
+              }),
           boardInfo,
           ...(firmwareHints.length ? { firmwareHints } : {}),
           count: fields.length,
@@ -913,12 +1007,22 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     {
       title: 'Stage board setting changes in working copy',
       description:
-        'Stages one or more DoorKing board setting key/value pairs in the LOCAL WORKING COPY only. Does NOT send to the gate. Supports relay0EntryCodeRangeFrom/To, relay1EntryCodeRangeFrom/To, and relay2EntryCodeRangeFrom/To (cross-field validation requires both From and To or neither, From <= To, and no inclusive overlap across relays, ignoring untouched invalid peers). Returns 409 on board-profile refusals (clearing is allowed). Enforces a strict 27-char cap on systemMessage.',
+        'Stages one or more DoorKing board setting key/value pairs in the LOCAL WORKING COPY only. Does NOT send to the gate. Supports relay0EntryCodeRangeFrom/To, relay1EntryCodeRangeFrom/To, and relay2EntryCodeRangeFrom/To (cross-field validation requires both From and To or neither, From <= To, and no inclusive overlap across relays, ignoring untouched invalid peers). Requires `expectedRevision` from `get_board_settings` or the `gate-settings` resource to avoid overwriting another admin’s newer changes. If the server did not return a revision, update the DoorKing API server first. Returns 409 on board-profile refusals (clearing is allowed) or stale revisions. Enforces a strict 27-char cap on systemMessage.',
       inputSchema: z.object({
         phone: phoneField,
         changes: z
           .record(z.string(), z.string())
           .describe('Map of setting keys to new string values (e.g. { "talkTime": "1:30" }).'),
+        expectedRevision: z
+          .string()
+          .trim()
+          .min(
+            1,
+            'expectedRevision is required. Read get_board_settings or gate-settings first; if no revision is returned, update the DoorKing API server.',
+          )
+          .describe(
+            'Required opaque revision returned by get_board_settings or the gate-settings resource; pass the one you read so stale saves are refused.',
+          ),
       }),
       annotations: {
         readOnlyHint: false,
@@ -927,21 +1031,32 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
         openWorldHint: false,
       },
     },
-    ({ phone, changes }) =>
+    ({ phone, changes, expectedRevision }) =>
       runTool(async () => {
         const p = await client.resolveGate(phone);
         const gate = await client.getGate(p);
-        const res = await client.request<Record<string, unknown>>(
-          'PUT',
-          client.gatePath(p, '/settings'),
-          changes,
-        );
+        const payload = { ...changes, expectedRevision };
+        const res = await client
+          .request<Record<string, unknown>>('PUT', client.gatePath(p, '/settings'), payload)
+          .catch((err: unknown) => {
+            if (
+              err instanceof DoorkingApiError &&
+              err.status === 409 &&
+              err.code === 'SETTINGS_CHANGED'
+            ) {
+              throw new Error(
+                'Board settings changed since you read them. Read the settings again with get_board_settings, then repeat your change.',
+              );
+            }
+            throw err;
+          });
         const writesEnabled = gate.capabilities.writesEnabled;
         return {
           phone: p,
           staged: true,
           updatedKeys: Object.keys(changes),
           writesEnabled,
+          ...(typeof res.revision === 'string' ? { revision: res.revision } : {}),
           ...(!writesEnabled ? { writesDisabledNote: WRITES_1812_DISABLED } : {}),
           response: res,
         };
@@ -978,7 +1093,7 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
     {
       title: 'Start async pull from the gate',
       description:
-        'Starts a read-only pull of residents or transactions from the physical gate via its configured server connection (DKS Cloud, IM Server Modem, or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Returns immediately; poll `get_job_status` for completion.',
+        'Starts a read-only pull of residents or transactions from the physical gate via its configured server connection (DKS Cloud, IM Server Modem, or a direct Network (TCP) / RS-232 link); edits may still send through DK Cloud Web when enabled. Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Returns immediately; poll `get_job_status` for completion.',
       inputSchema: z.object({
         phone: phoneField,
         what: z
@@ -1061,7 +1176,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     {
       title: 'Send working copy to physical gate',
       description:
-        "PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes. Returns 409 while `profileBlockers` is non-empty. If the job fails with `errorCode: 'BOARD_CHANGED_OUT_OF_BAND'` (the gate was programmed from another PC since the last pull), recover over MCP by calling `start_gate_pull` with `what: 'residents'` (overwrite is not exposed over MCP and must be done in the app).",
+        "PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud, DK Cloud Web when enabled, or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes. Returns 409 while `sendBlockers` is non-empty. If the job fails with `errorCode: 'BOARD_CHANGED_OUT_OF_BAND'` (the gate was programmed from another PC since the last pull), recover over MCP by calling `start_gate_pull` with `what: 'residents'` (overwrite is not exposed over MCP and must be done in the app).",
       inputSchema: z.object({
         phone: phoneField,
         expectedDiffHash: z
@@ -1085,6 +1200,9 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
           throw new Error(WRITES_1812_DISABLED);
         }
         const preview = await client.request<SendPreview>('GET', client.gatePath(p, '/send'));
+        if (!hasPendingPreview(preview)) {
+          throw new Error('No pending changes to send.');
+        }
         const actualHash =
           typeof preview.diffHash === 'string' && preview.diffHash ? preview.diffHash : null;
         if (!actualHash) {

@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@rouing/doorking-protocol": "^1.4.0",
+    "@rouing/doorking-protocol": "^1.5.0",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
     "@typescript/native": "npm:typescript@^7.0.2",
