@@ -656,6 +656,21 @@ function walkMdast(node, ctx) {
       ctx.links.push({ target: node.url ?? '', line });
       walkMdastChildren(node, ctx);
       return;
+    case 'paragraph': {
+      const start = node.position?.start?.offset;
+      const end = node.position?.end?.offset;
+      if (typeof start === 'number' && typeof end === 'number') {
+        const lines = ctx.source.slice(start, end).split(/\r?\n/);
+        const badIdx = lines.findIndex((rawLine) => /^ {0,3}\|/.test(rawLine));
+        if (badIdx !== -1) {
+          ctx.errors.push(
+            `${ctx.relPath}:${line + badIdx}: malformed GFM pipe table (parsed as paragraph; escape "|" inside inline code as "\\|" and match delimiter column count)`,
+          );
+        }
+      }
+      walkMdastChildren(node, ctx);
+      return;
+    }
     case 'text': {
       const start = node.position?.start?.offset;
       const end = node.position?.end?.offset;
