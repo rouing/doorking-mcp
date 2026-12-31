@@ -5,10 +5,11 @@ LABEL org.opencontainers.image.source="https://github.com/rouing/doorking-mcp" \
       org.opencontainers.image.description="Model Context Protocol (MCP) server for DoorKing telephone-entry gates"
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+# Readable for the runtime user whatever permissions the source folder has (for example a clone made with umask 077).
+COPY --chmod=a+rX package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-COPY src ./src
+COPY --chmod=a+rX src ./src
 
 USER node
 
