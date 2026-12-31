@@ -55,7 +55,8 @@ Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
 
 ### `update_board_setting_draft`
 
-- **Parameters:** `phone?`, `changes` (`Record<string, string>`, e.g. `{ "talkTime": "1:30" }`).
+- **Parameters:** `phone?`, `changes` (`Record<string, string>`, e.g. `{ "talkTime": "1:30" }`), `expectedRevision` (required non-empty opaque revision string from `get_board_settings` or the `gate-settings` resource).
+- Sends `expectedRevision` with `PUT /api/gates/{phone}/settings`. If another admin changed settings first (HTTP 409 `SETTINGS_CHANGED`), it refuses the save without overwriting and instructs you to call `get_board_settings` again before retrying. Returns the new `revision` when supplied by the server.
 - Enforces a strict 27-character cap on `systemMessage`.
 - Supports `relay0EntryCodeRangeFrom`/`To`, `relay1EntryCodeRangeFrom`/`To`, and `relay2EntryCodeRangeFrom`/`To` with cross-field validation (both or neither, `From <= To`, no inclusive overlap across relays).
 - Returns `writesEnabled` and (when `false`) `writesDisabledNote`. Only `upsert_directory_entry` and `update_board_setting_draft` include these fields.
@@ -69,6 +70,7 @@ Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
 ### `start_gate_pull`
 
 - **Parameters:** `phone?`, `what` (`"residents"` \| `"transactions"`).
+- Pulls stay on SOAP, IM Server Modem, or a direct link; edits may still send through DK Cloud Web when enabled.
 - Checks `assertServerInitiated(gate)` before calling `POST /api/gates/{phone}/pull`.
 - Poll `get_job_status` until the pull completes. On `local_serial` gates, returns instructions to sync via Web Serial in a desktop Chromium browser.
 

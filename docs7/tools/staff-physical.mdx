@@ -13,9 +13,10 @@ The 2 physical hardware tools live in `registerPhysicalTools()` inside `src/tool
 Physical actuation safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
 
 - These are the **only** staff tools that actuate or overwrite physical gate hardware.
-- `send_to_gate` requires the exact `expectedDiffHash` from `preview_pending_changes` and re-fetches `GET /send` before issuing `POST /send`. If the hash changed, it aborts without writing.
-- `send_to_gate` NEVER accepts `forceOverwrite`. If a job fails with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, recover over MCP by calling `start_gate_pull` with `what: "residents"` first; admin overwrite is restricted to the web and native apps.
-- `send_to_gate` rejects gates where `capabilities.serverInitiated` is `false` (`local_serial`) or `capabilities.writesEnabled` is `false` (`dks.enable1812Writes`, env override `DKS_ENABLE_1812_WRITES`, off). Upstream `409` refusals (for example while `profileBlockers` is non-empty) return an MCP error envelope (`isError: true`) with text content such as `DoorKing API error (409): ...`.
+- `send_to_gate` requires a pending change (edits, changed blocks, `portalReconcilePending`, or `nonBinaryPending`) and the exact `expectedDiffHash` from `preview_pending_changes`. It re-fetches `GET /send` before issuing `POST /send`; if the hash changed, it aborts without writing.
+- `send_to_gate` NEVER accepts `forceOverwrite` (including portal conflicts). If a job fails with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, recover over MCP by calling `start_gate_pull` with `what: "residents"` first; admin overwrite is restricted to the web and native apps.
+- `send_to_gate` rejects gates where `capabilities.serverInitiated` is `false` (`local_serial`) or `capabilities.writesEnabled` is `false` (`dks.enable1812Writes`, env override `DKS_ENABLE_1812_WRITES`, off). Upstream `409` refusals (for example while `sendBlockers` is non-empty or when the preview changed with `SEND_PREVIEW_CHANGED`) return an MCP error envelope (`isError: true`) with text content such as `DoorKing API error (409): ...`.
+- DK Cloud Web is an opt-in edit-send path for Series 30 SOAP gates. Some portal labels still wait for a live check (`CLOUD_APB_LABELS_UNVERIFIED`), so the server refuses real cloud sends until verified.
 - `pulse_gate_relay` forbids indefinite holds: `state: "open"` enforces a mandatory `1..15` minute auto-release timer (default `1`) and requires an audit `reason` (3–200 chars).
 - When `capabilities.liveRelaysReason === "boardRevision"`, `pulse_gate_relay` still forwards `state: "release"` to the server so an already-open relay can be closed.
 
@@ -23,7 +24,7 @@ Physical actuation safety invariants (`src/tools/staff.ts`, `src/tools/common.ts
 
 ## `send_to_gate`
 
-Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud, Network (TCP), RS-232 Direct, or Serial Bridge).
+Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud, DK Cloud Web when enabled, Network (TCP), RS-232 Direct, or Serial Bridge).
 
 - **Annotations:** `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`, `openWorldHint: true`.
 - **Parameters:**
@@ -36,9 +37,9 @@ Writes staged working-copy changes to the live DoorKing gate over its configured
 - **Pre-flight checks performed in `src/tools/staff.ts`:**
   1. Verifies `capabilities.serverInitiated === true` (refuses `local_serial` gates).
   2. Verifies `capabilities.writesEnabled === true` (when `dks.enable1812Writes`, env override `DKS_ENABLE_1812_WRITES`, is off, returns `isError: true` with text stating that 1812 flash writes are disabled and sending changes is blocked).
-  3. Re-reads `GET /api/gates/{phone}/send` and confirms `preview.diffHash === expectedDiffHash.trim()`.
+  3. Re-reads `GET /api/gates/{phone}/send`, verifies there is a pending change, and confirms `preview.diffHash === expectedDiffHash.trim()`.
   4. Sends `POST /api/gates/{phone}/send` with `{ confirm: true, expectedDiffHash: actualHash }`.
-- **Out-of-band recovery:** Poll `get_job_status` after sending. If the job stops with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, the gate was programmed from another PC since the last pull. Call `start_gate_pull` with `what: "residents"` to resync. MCP intentionally omits `forceOverwrite`.
+- **Out-of-band and cloud recovery:** Poll `get_job_status` after sending. If the job stops with `errorCode: "BOARD_CHANGED_OUT_OF_BAND"`, the gate was programmed from another PC since the last pull; call `start_gate_pull` with `what: "residents"` to resync. For DK Cloud failures (`CLOUD_STATE_CONFLICT`, `CLOUD_PARTIAL_APPLY`, `CLOUD_TRANSMIT_UNKNOWN`), `get_job_status` returns `recovery` (`overwrite`, `retry`, `repair_in_portal`, or `check_pull`), `recoveryGuidance`, and sanitized `conflicts`. MCP intentionally omits `forceOverwrite`.
 
 ## `pulse_gate_relay`
 
