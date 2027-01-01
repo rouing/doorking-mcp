@@ -18,6 +18,7 @@ import type {
   GateSettingOption,
   Job,
   JobErrorCode,
+  JobSendResult,
   LiveRelaysReason,
   SendBlocker,
   SendChange,
@@ -34,6 +35,7 @@ export type {
   GateInfo,
   Job,
   JobErrorCode,
+  JobSendResult,
   LiveRelaysReason,
   SendBlocker,
   SendChange,
@@ -480,6 +482,8 @@ export interface SendPreview {
   portalReconcilePending?: boolean;
   nonBinaryPending?: boolean;
   clockWarning?: true;
+  checkGateFirst?: boolean;
+  accountFenceUntil?: string;
 }
 
 export class DoorkingApiError extends Error {

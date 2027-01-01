@@ -44,6 +44,15 @@ export const phoneField = z
     'Gate phone number (digits). Optional if DOORKING_DEFAULT_GATE is set or only one gate is accessible.',
   );
 
+const ISO_DATETIME_SCHEMA = z.iso.datetime({ offset: true });
+
+/** Trims and validates an ISO-8601 datetime with explicit timezone offset; returns `undefined` if invalid. */
+export function parseIsoDatetime(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return ISO_DATETIME_SCHEMA.safeParse(trimmed).success ? trimmed : undefined;
+}
+
 export const directoryCodeField = z
   .string()
   .trim()
@@ -153,18 +162,23 @@ export interface PendingDiffResult {
   portalReconcilePending?: boolean;
   nonBinaryPending?: boolean;
   clockWarning?: true;
+  checkGateFirst?: boolean;
+  accountFenceUntil?: string;
   changedBlocks: Record<string, number[]>;
   residentCounts?: number[];
   message?: string;
 }
 
-/** Shared predicate: true when a send preview has edits/changed blocks or either DK Cloud pending flag. */
+/** Shared predicate: true when a send preview has edits/changed blocks, DK Cloud pending flags, or read-first check. */
 export function hasPendingPreview(preview: SendPreview): boolean {
   const changeCount =
     (preview.changes?.length ?? 0) ||
     Object.values(preview.changedBlocks || {}).reduce((n, b) => n + b.length, 0);
   return (
-    changeCount > 0 || preview.portalReconcilePending === true || preview.nonBinaryPending === true
+    changeCount > 0 ||
+    preview.portalReconcilePending === true ||
+    preview.nonBinaryPending === true ||
+    preview.checkGateFirst === true
   );
 }
 
@@ -193,6 +207,8 @@ export async function fetchPendingDiff(
     const portalReconcilePending = preview.portalReconcilePending === true;
     const nonBinaryPending = preview.nonBinaryPending === true;
     const clockWarning = preview.clockWarning === true;
+    const checkGateFirst = preview.checkGateFirst === true;
+    const accountFenceUntil = parseIsoDatetime(preview.accountFenceUntil);
     return {
       hasPendingChanges: hasPendingPreview(preview),
       diffHash: typeof preview.diffHash === 'string' && preview.diffHash ? preview.diffHash : null,
@@ -202,6 +218,8 @@ export async function fetchPendingDiff(
       portalReconcilePending,
       nonBinaryPending,
       ...(clockWarning ? { clockWarning: true as const } : {}),
+      ...(checkGateFirst ? { checkGateFirst: true } : {}),
+      ...(accountFenceUntil ? { accountFenceUntil } : {}),
       changedBlocks,
       ...(preview.residentCounts !== undefined ? { residentCounts: preview.residentCounts } : {}),
     };

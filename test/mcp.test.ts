@@ -5029,3 +5029,378 @@ test('Stage 1 fixes: formatSettingRow (H1), areaCodeIndex (M1), directory metada
     await closed.promise;
   }
 });
+
+test('sendResult, checkGateFirst, accountFenceUntil, and CLOUD_OPERATION_FENCED are validated and forwarded', async () => {
+  const futureFenceIso = new Date(Date.now() + 300_000).toISOString();
+  const expiredFenceIso = new Date(Date.now() - 60_000).toISOString();
+  const fencedBlocker = {
+    code: 'CLOUD_OPERATION_FENCED',
+    message: 'Last send may still be running.',
+  };
+  let activePreview: Record<string, unknown> = {
+    changedBlocks: {},
+    residentCounts: [1, 1],
+    changes: [],
+    sendBlockers: [fencedBlocker],
+    diffHash: 'hash12345678',
+    checkGateFirst: true,
+    accountFenceUntil: futureFenceIso,
+  };
+  let activeJob: Record<string, unknown> = {
+    state: 'done',
+    what: 'send',
+    log: ['done'],
+    percent: 100,
+    phase: null,
+  };
+
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/working-copy') {
+      res.end(JSON.stringify({ exists: true, edited: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+      res.end(JSON.stringify(activePreview));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/job') {
+      res.end(JSON.stringify(activeJob));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dks_test',
+    defaultGate: '5550100',
+  });
+  const readOnlyMcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
+  const physicalMcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: true,
+    }),
+  );
+
+  try {
+    // 1. preview_pending_changes & gate-pending-diff forward checkGateFirst, valid accountFenceUntil, and CLOUD_OPERATION_FENCED
+    const previewJson = JSON.parse(
+      getToolText(await readOnlyMcp.callTool({ name: 'preview_pending_changes', arguments: {} })),
+    ) as Record<string, unknown>;
+    assert.strictEqual(previewJson.hasPendingChanges, true);
+    assert.strictEqual(previewJson.checkGateFirst, true);
+    assert.strictEqual(previewJson.accountFenceUntil, futureFenceIso);
+    assert.deepStrictEqual(previewJson.sendBlockers, [fencedBlocker]);
+
+    const resDiff = await readOnlyMcp.readResource({
+      uri: 'doorking://gates/5550100/pending-diff',
+    });
+    const resDiffJson = JSON.parse(resDiff.contents[0]?.text || '{}') as Record<string, unknown>;
+    assert.strictEqual(resDiffJson.hasPendingChanges, true);
+    assert.strictEqual(resDiffJson.checkGateFirst, true);
+    assert.strictEqual(resDiffJson.accountFenceUntil, futureFenceIso);
+    assert.deepStrictEqual(resDiffJson.sendBlockers, [fencedBlocker]);
+
+    // Malformed, date-only, impossible-date, blank, and non-string preview accountFenceUntil are dropped fail-closed while keeping sendBlockers
+    for (const badFence of [
+      undefined,
+      '   ',
+      '  nonblank-fence  ',
+      '2027-01-01',
+      '2027-02-30T00:00:00Z',
+      12345,
+    ] as const) {
+      activePreview = {
+        changedBlocks: { residents: [1] },
+        residentCounts: [1, 1],
+        changes: [],
+        sendBlockers: [fencedBlocker],
+        diffHash: 'hash12345678',
+        checkGateFirst: false,
+        ...(badFence !== undefined ? { accountFenceUntil: badFence } : {}),
+      };
+      const omittedPreview = JSON.parse(
+        getToolText(await readOnlyMcp.callTool({ name: 'preview_pending_changes', arguments: {} })),
+      ) as Record<string, unknown>;
+      assert.strictEqual('checkGateFirst' in omittedPreview, false);
+      assert.strictEqual('accountFenceUntil' in omittedPreview, false);
+      assert.deepStrictEqual(omittedPreview.sendBlockers, [fencedBlocker]);
+
+      const omittedRes = await readOnlyMcp.readResource({
+        uri: 'doorking://gates/5550100/pending-diff',
+      });
+      const omittedResJson = JSON.parse(omittedRes.contents[0]?.text || '{}') as Record<
+        string,
+        unknown
+      >;
+      assert.strictEqual('checkGateFirst' in omittedResJson, false);
+      assert.strictEqual('accountFenceUntil' in omittedResJson, false);
+      assert.deepStrictEqual(omittedResJson.sendBlockers, [fencedBlocker]);
+    }
+
+    // 2. All 4 valid sendResult values pass through; unknown sendResult and invalid accountFenceUntil are stripped
+    for (const sendResult of [
+      'sent',
+      'earlierSendArrived',
+      'earlierSendArrivedChangesLeft',
+      'stoppedBeforeSend',
+    ] as const) {
+      activeJob = {
+        state:
+          sendResult === 'earlierSendArrivedChangesLeft' || sendResult === 'stoppedBeforeSend'
+            ? 'failed'
+            : 'done',
+        what: 'send',
+        sendResult,
+        accountFenceUntil: sendResult === 'stoppedBeforeSend' ? futureFenceIso : 'invalid-iso',
+        log: ['ok'],
+        percent: 100,
+        phase: null,
+      };
+      const readOnlyJob = JSON.parse(
+        getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+      ) as {
+        sendResult?: string;
+        accountFenceUntil?: string;
+        recoveryGuidance?: string;
+      };
+      assert.strictEqual(readOnlyJob.sendResult, sendResult);
+      if (sendResult === 'stoppedBeforeSend') {
+        assert.strictEqual(readOnlyJob.accountFenceUntil, futureFenceIso);
+        assert.strictEqual(
+          readOnlyJob.recoveryGuidance,
+          'Nothing was sent to the gate. Check error for details before trying again.',
+        );
+      } else {
+        assert.strictEqual('accountFenceUntil' in readOnlyJob, false);
+      }
+      if (sendResult === 'earlierSendArrivedChangesLeft') {
+        assert.match(readOnlyJob.recoveryGuidance || '', /earlier send arrived/i);
+        assert.match(readOnlyJob.recoveryGuidance || '', /preview_pending_changes/i);
+        assert.match(readOnlyJob.recoveryGuidance || '', /ask a gate admin to send again/i);
+        assert.doesNotMatch(readOnlyJob.recoveryGuidance || '', /send_to_gate/);
+
+        const physicalJob = JSON.parse(
+          getToolText(await physicalMcp.callTool({ name: 'get_job_status', arguments: {} })),
+        ) as { recoveryGuidance?: string };
+        assert.match(physicalJob.recoveryGuidance || '', /earlier send arrived/i);
+        assert.match(physicalJob.recoveryGuidance || '', /preview_pending_changes/i);
+        assert.match(physicalJob.recoveryGuidance || '', /after human confirmation/i);
+        assert.match(physicalJob.recoveryGuidance || '', /send_to_gate/);
+      }
+    }
+
+    for (const badJobFence of ['   ', '2027-01-01', '2027-02-30T00:00:00Z']) {
+      activeJob = {
+        state: 'failed',
+        what: 'send',
+        sendResult: 'mystery_result',
+        accountFenceUntil: badJobFence,
+        log: [],
+        percent: null,
+        phase: null,
+      };
+      const strippedJob = JSON.parse(
+        getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+      ) as Record<string, unknown>;
+      assert.strictEqual('sendResult' in strippedJob, false);
+      assert.strictEqual('accountFenceUntil' in strippedJob, false);
+      assert.strictEqual('recoveryGuidance' in strippedJob, false);
+    }
+
+    // 3. check_pull guidance: CLOUD_PARTIAL_APPLY vs active fence vs expired fence (allowPhysical true/false) vs unfenced
+    activeJob = {
+      state: 'failed',
+      what: 'send',
+      errorCode: 'CLOUD_PARTIAL_APPLY',
+      recovery: 'check_pull',
+      log: [],
+      percent: null,
+      phase: null,
+    };
+    const partialJob = JSON.parse(
+      getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+    ) as Record<string, unknown>;
+    assert.strictEqual(
+      partialJob.recoveryGuidance,
+      'Pull residents to check what the gate holds before sending.',
+    );
+
+    activeJob = {
+      state: 'failed',
+      what: 'send',
+      errorCode: 'CLOUD_TRANSMIT_UNKNOWN',
+      recovery: 'check_pull',
+      accountFenceUntil: futureFenceIso,
+      log: [],
+      percent: null,
+      phase: null,
+    };
+    const activeFencedJob = JSON.parse(
+      getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+    ) as { accountFenceUntil?: string; recoveryGuidance?: string };
+    assert.strictEqual(activeFencedJob.accountFenceUntil, futureFenceIso);
+    assert.strictEqual(
+      activeFencedJob.recoveryGuidance,
+      `The last send may still be running. Wait until ${futureFenceIso} before pulling residents or sending again.`,
+    );
+
+    activeJob = {
+      state: 'failed',
+      what: 'send',
+      errorCode: 'CLOUD_TRANSMIT_UNKNOWN',
+      recovery: 'check_pull',
+      accountFenceUntil: expiredFenceIso,
+      log: [],
+      percent: null,
+      phase: null,
+    };
+    const expiredReadOnlyJob = JSON.parse(
+      getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+    ) as { accountFenceUntil?: string; recoveryGuidance?: string };
+    assert.strictEqual(expiredReadOnlyJob.accountFenceUntil, expiredFenceIso);
+    assert.strictEqual(
+      expiredReadOnlyJob.recoveryGuidance,
+      'It is not known whether the gate received the change. Ask a gate admin to send again (reads the gate first), or pull residents to check what the gate holds.',
+    );
+    assert.doesNotMatch(expiredReadOnlyJob.recoveryGuidance || '', /send_to_gate/);
+
+    const expiredPhysicalJob = JSON.parse(
+      getToolText(await physicalMcp.callTool({ name: 'get_job_status', arguments: {} })),
+    ) as { accountFenceUntil?: string; recoveryGuidance?: string };
+    assert.strictEqual(expiredPhysicalJob.accountFenceUntil, expiredFenceIso);
+    assert.strictEqual(
+      expiredPhysicalJob.recoveryGuidance,
+      'It is not known whether the gate received the change. Review preview_pending_changes and call send_to_gate (reads the gate first) after human confirmation, or call start_gate_pull (what: "residents") to check what the gate holds.',
+    );
+
+    // 4. stoppedBeforeSend prepends truthful stopped prefix on overwrite/repair_in_portal,
+    //    and preserves check_pull guidance without contradicting an unknown prior send.
+    for (const [recovery, expectedGuidance, fence] of [
+      [
+        'overwrite',
+        'Nothing was sent to the gate. A gate admin must overwrite in the web app because MCP cannot overwrite (this is a full transfer that also sets the board clock).',
+        undefined,
+      ],
+      [
+        'repair_in_portal',
+        'Nothing was sent to the gate. Fix the unreadable or conflicting item in DK Cloud, then send again.',
+        undefined,
+      ],
+      [
+        'check_pull',
+        'Pull residents to check what the gate holds because it is not known whether the change arrived.',
+        undefined,
+      ],
+      [
+        'check_pull',
+        `The last send may still be running. Wait until ${futureFenceIso} before pulling residents or sending again.`,
+        futureFenceIso,
+      ],
+      [
+        'check_pull',
+        'It is not known whether the gate received the change. Ask a gate admin to send again (reads the gate first), or pull residents to check what the gate holds.',
+        expiredFenceIso,
+      ],
+    ] as const) {
+      activeJob = {
+        state: 'failed',
+        what: 'send',
+        sendResult: 'stoppedBeforeSend',
+        errorCode: 'CLOUD_STATE_CONFLICT',
+        recovery,
+        ...(fence ? { accountFenceUntil: fence } : {}),
+        log: [],
+        percent: null,
+        phase: null,
+      };
+      const combinedJob = JSON.parse(
+        getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+      ) as { recoveryGuidance?: string };
+      assert.strictEqual(combinedJob.recoveryGuidance, expectedGuidance);
+    }
+
+    // 4b. Expired-fence guidance respects allowPhysical and allowWorkingCopyWrites independently.
+    const physicalOnlyMcp = createMcpTestClient(() =>
+      createDoorkingMcpServer(api, {
+        allowRead: true,
+        allowWorkingCopyWrites: false,
+        allowPhysical: true,
+      }),
+    );
+    const stagingOnlyMcp = createMcpTestClient(() =>
+      createDoorkingMcpServer(api, {
+        allowRead: true,
+        allowWorkingCopyWrites: true,
+        allowPhysical: false,
+      }),
+    );
+    try {
+      activeJob = {
+        state: 'failed',
+        what: 'send',
+        errorCode: 'CLOUD_TRANSMIT_UNKNOWN',
+        recovery: 'check_pull',
+        accountFenceUntil: expiredFenceIso,
+        log: [],
+        percent: null,
+        phase: null,
+      };
+      const physicalOnlyRes = JSON.parse(
+        getToolText(await physicalOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+      ) as { recoveryGuidance?: string };
+      assert.strictEqual(
+        physicalOnlyRes.recoveryGuidance,
+        'It is not known whether the gate received the change. Review preview_pending_changes and call send_to_gate (reads the gate first) after human confirmation, or ask a gate admin to pull residents to check what the gate holds.',
+      );
+      const stagingOnlyRes = JSON.parse(
+        getToolText(await stagingOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+      ) as { recoveryGuidance?: string };
+      assert.strictEqual(
+        stagingOnlyRes.recoveryGuidance,
+        'It is not known whether the gate received the change. Ask a gate admin to send again (reads the gate first), or call start_gate_pull (what: "residents") to check what the gate holds.',
+      );
+    } finally {
+      await physicalOnlyMcp.close();
+      await stagingOnlyMcp.close();
+    }
+
+    // 5. Unknown / non-cloud errorCode on /job does not synthesize conflicts: []
+    activeJob = {
+      state: 'failed',
+      what: 'send',
+      errorCode: 'UNKNOWN_JOB_ERROR',
+      recovery: 'check_pull',
+      log: [],
+      percent: null,
+      phase: null,
+    };
+    const unknownErrJob = JSON.parse(
+      getToolText(await readOnlyMcp.callTool({ name: 'get_job_status', arguments: {} })),
+    ) as { errorCode?: string; conflicts?: unknown[]; recoveryGuidance?: string };
+    assert.strictEqual(unknownErrJob.errorCode, 'UNKNOWN_JOB_ERROR');
+    assert.strictEqual('conflicts' in unknownErrJob, false);
+    assert.match(unknownErrJob.recoveryGuidance || '', /Pull residents/i);
+  } finally {
+    await readOnlyMcp.close();
+    await physicalMcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
