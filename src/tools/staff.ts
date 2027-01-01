@@ -24,6 +24,7 @@ import {
 import { redactTokens } from '../logger.ts';
 import {
   formatSensitiveResident,
+  isPrivateSetting,
   maskEntryCode,
   maskHistoryEvent,
   maskPhone,
@@ -39,6 +40,7 @@ import {
   boardFirmwareHints,
   directoryCodeField,
   fetchPendingDiff,
+  formatSettingRow,
   hasPendingPreview,
   phoneField,
   rethrowLiveRelayError,
@@ -46,11 +48,24 @@ import {
   type McpPolicy,
 } from './common.ts';
 
+function maskDuplicate(d: Record<string, unknown>): Record<string, unknown> {
+  const isSecret = d.kind === 'entryCode' || (d.kind === 'device' && d.devType === 'access_code');
+  if (!isSecret) return d;
+  const masked = maskEntryCode(typeof d.value === 'string' ? d.value : undefined);
+  const out: Record<string, unknown> = { ...d, value: masked };
+  if (typeof d.text === 'string' && typeof d.value === 'string' && d.value.trim()) {
+    out.text = d.text.replace(d.value, masked);
+  }
+  return out;
+}
+
 function redactConflictsArray(raw: unknown): unknown {
   if (!Array.isArray(raw)) return raw;
   return raw.map((c: unknown) => {
     if (!c || typeof c !== 'object' || Array.isArray(c)) return c;
-    const { gate: _gate, mine: _mine, ...rest } = c as Record<string, unknown>;
+    const obj = c as Record<string, unknown>;
+    if (obj.kind === 'setting' && !isPrivateSetting(obj.key, obj.gate, obj.mine)) return obj;
+    const { gate: _gate, mine: _mine, ...rest } = obj;
     return { ...rest, gate: '[redacted]', mine: '[redacted]' };
   });
 }
@@ -196,7 +211,7 @@ function registerReadOnlyStaffTools(
           .number()
           .int()
           .min(0)
-          .max(31)
+          .max(30)
           .optional()
           .describe('Filter by DoorKing security level.'),
         limit: z
@@ -244,7 +259,11 @@ function registerReadOnlyStaffTools(
           portalReconcilePending: Boolean(data.cache?.portalReconcilePending),
           nonBinaryPending: Boolean(data.cache?.nonBinaryPending),
           conflictCount: data.cache?.conflicts?.length || 0,
+          ...(data.areaCodes !== undefined ? { areaCodes: data.areaCodes } : {}),
+          ...(data.unassignedCards !== undefined ? { unassignedCards: data.unassignedCards } : {}),
+          ...(data.dirDigits !== undefined ? { dirDigits: data.dirDigits } : {}),
           duplicateCount: data.duplicates?.length || 0,
+          duplicates: (data.duplicates || []).map(maskDuplicate),
           entries: filtered.slice(start, start + pageSize).map((r) => maskResident(r)),
         };
       }),
@@ -546,22 +565,8 @@ function registerReadOnlyStaffTools(
         ]);
         return {
           phone: p,
-          hasPendingChanges: diff.hasPendingChanges,
-          ...(diff.blocked ? { blocked: true } : {}),
-          diffHash: diff.diffHash,
-          changeCount: diff.changeCount,
-          changes: diff.changes,
-          sendBlockers: diff.sendBlockers,
-          ...(diff.portalReconcilePending !== undefined
-            ? { portalReconcilePending: diff.portalReconcilePending }
-            : {}),
-          ...(diff.nonBinaryPending !== undefined
-            ? { nonBinaryPending: diff.nonBinaryPending }
-            : {}),
-          ...(diff.clockWarning ? { clockWarning: true } : {}),
-          changedBlocks: diff.changedBlocks,
+          ...diff,
           workingCopy: includeSensitive ? status : redactWorkingCopy(status),
-          ...(diff.message ? { message: diff.message } : {}),
         };
       }),
   );
@@ -616,22 +621,7 @@ function registerReadOnlyStaffTools(
           boardInfo,
           ...(firmwareHints.length ? { firmwareHints } : {}),
           count: fields.length,
-          fields: fields.map((f) => ({
-            key: f.key,
-            group: f.group,
-            name: f.name,
-            value: f.secret ? maskEntryCode(f.value) : f.value,
-            gate: f.secret ? maskEntryCode(f.gate) : f.gate,
-            modified: f.value !== f.gate,
-            editable: f.editable,
-            kind: f.kind,
-            ...(f.min !== undefined ? { min: f.min } : {}),
-            ...(f.max !== undefined ? { max: f.max } : {}),
-            ...(f.options !== undefined ? { options: f.options } : {}),
-            ...(f.minFwRev !== undefined ? { minFwRev: f.minFwRev } : {}),
-            ...(f.maxFwRev !== undefined ? { maxFwRev: f.maxFwRev } : {}),
-            ...(f.help !== undefined ? { help: f.help } : {}),
-          })),
+          fields: fields.map(formatSettingRow),
         };
       }),
   );
@@ -885,9 +875,22 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
           .number()
           .int()
           .min(0)
-          .max(31)
+          .max(30)
           .optional()
-          .describe('Security level (0-31).'),
+          .describe('Security level (0-30).'),
+        elevatorRef: z
+          .number()
+          .int()
+          .min(1)
+          .max(8)
+          .optional()
+          .describe(
+            'Elevator reference (1-8). 1 is the default; use it to clear. Omit to leave unchanged.',
+          ),
+        floor: z
+          .union([z.number().int().min(1).max(64), z.literal('')])
+          .optional()
+          .describe('Floor number (1-64, or empty string to clear).'),
         cards: z
           .array(z.string())
           .max(25)

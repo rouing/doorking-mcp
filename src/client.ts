@@ -346,6 +346,7 @@ export interface GateSettingRow {
   gate?: string;
   editable?: boolean;
   secret?: boolean;
+  requires?: keyof GateCapabilities;
   note?: string | null;
   maxLength?: number | null;
   kind: GateSettingKind;

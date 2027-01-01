@@ -4690,3 +4690,342 @@ test('get_board_settings and gate-settings expose revision; update_board_setting
     await closed.promise;
   }
 });
+
+test('Stage 1 fixes: formatSettingRow (H1), areaCodeIndex (M1), directory metadata & masked duplicates (M2), floor/elevatorRef (M3), preview blockCode/residentCounts (M4), securityLevel max 30 (L1), non-secret setting conflict unredacted (L2)', async () => {
+  const putBodies: Array<Record<string, unknown>> = [];
+  let sendStatus = 200;
+  let sendBody: Record<string, unknown> = {
+    changedBlocks: { 'names.bin': [1] },
+    residentCounts: [12, 34],
+    diffHash: 'e'.repeat(64),
+    changes: [],
+  };
+
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'GET' && req.url === '/api/gates/5550100') {
+        res.end(
+          JSON.stringify(
+            syntheticGate({
+              phoneNumber: '5550100',
+              systemFamily: 'series30',
+              connType: 'network_tcp',
+              capabilities: { writesEnabled: true },
+            }),
+          ),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/settings') {
+        res.end(
+          JSON.stringify({
+            pulled: '2026-12-30T00:00:00Z',
+            saved: '2026-12-30T00:01:00Z',
+            revision: 'rev-1',
+            fields: [
+              {
+                key: 'apbEnabled',
+                group: 'APB',
+                name: 'Anti-passback',
+                value: 'true',
+                gate: 'false',
+                editable: true,
+                requires: 'supportsApb',
+                note: 'Board supports APB',
+                kind: 'bool',
+              },
+              {
+                key: 'talkTime',
+                group: 'Timers',
+                name: 'Talk time',
+                value: '1:00',
+                gate: '1:00',
+                editable: false,
+                note: null,
+                kind: 'text',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/residents') {
+        res.end(
+          JSON.stringify({
+            dirDigits: 3,
+            areaCodes: [{ index: 0, code: '555' }],
+            unassignedCards: ['00123'],
+            duplicates: [
+              {
+                kind: 'entryCode',
+                value: '9876',
+                holders: ['101 (Alice)', '102 (Bob)'],
+                text: 'Entry code 9876 is shared by 101 (Alice) and 102 (Bob).',
+              },
+              {
+                kind: 'device',
+                devType: 'access_code',
+                value: '123456',
+                holders: ['dev-51', 'dev-52'],
+                text: 'access code 123456 is assigned to dev-51 and dev-52.',
+              },
+              {
+                kind: 'card',
+                value: '00456',
+                holders: ['101 (Alice)', '102 (Bob)'],
+                text: 'Card 00456 is assigned to 101 (Alice) and 102 (Bob).',
+              },
+              {
+                kind: 'entryCode',
+                value: '1234',
+                holders: ['1234 (Bob)', '1235 (Carol)'],
+                text: 'Entry code 1234 is used by 1234 (Bob) and 1235 (Carol).',
+              },
+            ],
+            rows: [
+              {
+                directoryCode: '101',
+                name: 'Alice',
+                type: 'Resident',
+                areaCode: '555',
+                areaCodeIndex: 0,
+                phone: '0199',
+                entryCode: '9876',
+                securityLevel: 5,
+                floor: 3,
+                elevatorRef: 2,
+                cards: ['00456'],
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/gates/5550100/residents/101') {
+        if (body) putBodies.push(body);
+        res.end(JSON.stringify({ changed: true }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/residents/101') {
+        res.end(JSON.stringify({ row: { directoryCode: '101', name: 'Alice', areaCodeIndex: 0 } }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/working-copy') {
+        res.end(
+          JSON.stringify({
+            exists: true,
+            edited: true,
+            conflicts: [
+              {
+                kind: 'setting',
+                key: 'talkTime',
+                label: 'Talk time',
+                gate: '"1:00"',
+                mine: '"1:30"',
+              },
+              {
+                kind: 'setting',
+                key: 'flashCode1Device',
+                label: 'Flash code 1 device',
+                gate: '"access_code:12345"',
+                mine: '"access_code:67890"',
+              },
+              {
+                kind: 'setting',
+                key: 'devNotify1',
+                label: 'Device notify 1',
+                gate: '"card:1001"',
+                mine: '"access_code:54321"',
+              },
+              {
+                kind: 'setting',
+                key: 'callForwardNumber',
+                label: 'Call forward number',
+                gate: '"5551234"',
+                mine: '"5555678"',
+              },
+              {
+                kind: 'setting',
+                key: 'emailAddress',
+                label: 'Email address',
+                gate: '"old@example.com"',
+                mine: '"new@example.com"',
+              },
+              {
+                kind: 'setting',
+                key: 'systemPhoneNum',
+                label: 'System phone number',
+                gate: '"5550100"',
+                mine: '"5550199"',
+              },
+              {
+                kind: 'resident',
+                key: '101',
+                label: 'Directory code 101 (Alice)',
+                gate: 'Entry "1234"',
+                mine: 'Entry "5678"',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+        res.statusCode = sendStatus;
+        res.end(JSON.stringify(sendBody));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address() as AddressInfo;
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: false,
+    }),
+  );
+
+  try {
+    // H1: get_board_settings and gate-settings preserve requires, non-null note, and editable
+    const settingsTool = JSON.parse(
+      getToolText(await mcp.callTool({ name: 'get_board_settings', arguments: {} })),
+    ) as { fields: Array<Record<string, unknown>> };
+    const settingsRes = JSON.parse(
+      (await mcp.readResource({ uri: 'doorking://gates/5550100/settings' })).contents[0]?.text ||
+        '{}',
+    ) as { fields: Array<Record<string, unknown>> };
+    assert.deepStrictEqual(settingsRes.fields, settingsTool.fields);
+    assert.strictEqual(settingsTool.fields[0]?.requires, 'supportsApb');
+    assert.strictEqual(settingsTool.fields[0]?.note, 'Board supports APB');
+    assert.strictEqual(settingsTool.fields[0]?.editable, true);
+    assert.strictEqual(settingsTool.fields[1]?.editable, false);
+    assert.strictEqual('note' in (settingsTool.fields[1] || {}), false);
+
+    // M1 & M2: areaCodeIndex on entries; areaCodes, unassignedCards, dirDigits, masked duplicates
+    const dir = JSON.parse(
+      getToolText(await mcp.callTool({ name: 'search_directory', arguments: {} })),
+    ) as {
+      dirDigits?: number;
+      areaCodes?: Array<{ index?: number; code?: string }>;
+      unassignedCards?: string[];
+      duplicateCount: number;
+      duplicates: Array<{ value?: string; text?: string }>;
+      entries: Array<Record<string, unknown>>;
+    };
+    assert.strictEqual('areaCodeIndex' in (dir.entries[0] || {}), false);
+    const sensitiveResident = JSON.parse(
+      getToolText(
+        await mcp.callTool({
+          name: 'get_resident_details',
+          arguments: { directoryCode: '101', includeSensitive: true },
+        }),
+      ),
+    ) as { entry: Record<string, unknown> };
+    assert.strictEqual(sensitiveResident.entry.areaCodeIndex, 0);
+    assert.strictEqual(dir.dirDigits, 3);
+    assert.deepStrictEqual(dir.areaCodes, [{ index: 0, code: '555' }]);
+    assert.deepStrictEqual(dir.unassignedCards, ['00123']);
+    assert.strictEqual(dir.duplicateCount, 4);
+    assert.strictEqual(dir.duplicates[0]?.value, '••••');
+    assert.ok(!(dir.duplicates[0]?.text || '').includes('9876'));
+    assert.strictEqual(dir.duplicates[1]?.value, '••••');
+    assert.ok(!(dir.duplicates[1]?.text || '').includes('123456'));
+    assert.strictEqual(dir.duplicates[2]?.value, '00456');
+    assert.strictEqual(
+      dir.duplicates[3]?.text,
+      'Entry code •••• is used by 1234 (Bob) and 1235 (Carol).',
+    );
+
+    // M3: floor and elevatorRef forwarded (1 clears elevatorRef; 0 rejected)
+    await mcp.callTool({
+      name: 'upsert_directory_entry',
+      arguments: { mode: 'update', directoryCode: '101', floor: 4, elevatorRef: 2 },
+    });
+    assert.strictEqual(putBodies[0]?.floor, 4);
+    assert.strictEqual(putBodies[0]?.elevatorRef, 2);
+    await mcp.callTool({
+      name: 'upsert_directory_entry',
+      arguments: { mode: 'update', directoryCode: '101', floor: '', elevatorRef: 1 },
+    });
+    assert.strictEqual(putBodies[1]?.floor, '');
+    assert.strictEqual(putBodies[1]?.elevatorRef, 1);
+    const badElevator = await mcp.callTool({
+      name: 'upsert_directory_entry',
+      arguments: { mode: 'update', directoryCode: '101', elevatorRef: 0 },
+    });
+    assert.strictEqual(badElevator.isError, true);
+
+    // L1: securityLevel max is 30 (31 rejected)
+    const badSearch = await mcp.callTool({
+      name: 'search_directory',
+      arguments: { securityLevel: 31 },
+    });
+    assert.strictEqual(badSearch.isError, true);
+    const badUpsert = await mcp.callTool({
+      name: 'upsert_directory_entry',
+      arguments: { mode: 'update', directoryCode: '101', securityLevel: 31 },
+    });
+    assert.strictEqual(badUpsert.isError, true);
+
+    // M4 partial & L2: residentCounts, blockCode, and selective conflict redaction
+    const preview = JSON.parse(
+      getToolText(await mcp.callTool({ name: 'preview_pending_changes', arguments: {} })),
+    ) as {
+      residentCounts?: number[];
+      workingCopy: { conflicts: Array<Record<string, unknown>> };
+    };
+    assert.deepStrictEqual(preview.residentCounts, [12, 34]);
+    assert.strictEqual(preview.workingCopy.conflicts[0]?.gate, '"1:00"');
+    assert.strictEqual(preview.workingCopy.conflicts[0]?.mine, '"1:30"');
+    for (let i = 1; i <= 6; i++) {
+      assert.strictEqual(preview.workingCopy.conflicts[i]?.gate, '[redacted]');
+      assert.strictEqual(preview.workingCopy.conflicts[i]?.mine, '[redacted]');
+    }
+
+    const rawPreview = JSON.parse(
+      getToolText(
+        await mcp.callTool({
+          name: 'preview_pending_changes',
+          arguments: { includeSensitive: true },
+        }),
+      ),
+    ) as {
+      workingCopy: { conflicts: Array<Record<string, unknown>> };
+    };
+    assert.strictEqual(rawPreview.workingCopy.conflicts[1]?.gate, '"access_code:12345"');
+    assert.strictEqual(rawPreview.workingCopy.conflicts[2]?.mine, '"access_code:54321"');
+    assert.strictEqual(rawPreview.workingCopy.conflicts[3]?.gate, '"5551234"');
+    assert.strictEqual(rawPreview.workingCopy.conflicts[4]?.mine, '"new@example.com"');
+    assert.strictEqual(rawPreview.workingCopy.conflicts[5]?.gate, '"5550100"');
+
+    sendStatus = 409;
+    sendBody = { code: 'SEND_BLOCKED_MISSING_FILES', error: 'Missing files' };
+    const blockedPreview = JSON.parse(
+      getToolText(await mcp.callTool({ name: 'preview_pending_changes', arguments: {} })),
+    ) as { blocked?: boolean; blockCode?: string };
+    assert.strictEqual(blockedPreview.blocked, true);
+    assert.strictEqual(blockedPreview.blockCode, 'SEND_BLOCKED_MISSING_FILES');
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});

@@ -42,7 +42,7 @@ Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
   - `phone` (digits), `name` (max 15 ASCII chars), `type` (`"Resident"` \| `"Vendor"` \| `"Device"`, used on create), `hidden` (boolean).
   - `areaCode` (max 4 chars), `phoneNumber` (max 20 chars; 7 local digits on Series 30, up to 20 chars on 1812 `DirCode` `24..50`).
   - `entryCode` (max 8 chars — schema cap across families; 4 digits on Series 30, 5 digits on DoorKing 1812 per `capabilities.entryCodeDigits`, or `""` to clear).
-  - `securityLevel` (`0..31`), `cards` (up to 25 strings; `"0000"` / `"00000"` accepted, server validates `00000`–`65405`).
+  - `securityLevel` (`0..30`), `floor` (`1..64`, or `""` to clear), `elevatorRef` (`1..8`; `1` is the default and clears it), `cards` (up to 25 strings; `"0000"` / `"00000"` accepted, server validates `00000`–`65405`).
   - 1812 device fields: `devType` (`"card"` \| `"transmitter"` \| `"access_code"` \| `"other"` \| `""`), `deviceNumber` (max 8 chars; `0`–`65535` for card/transmitter, `0`–`16777214` for access_code/other), `timeZones` (array of up to 7 ints `0..6`), `relayMode` (`"momentary"` \| `"hold"`).
   - `note` (max 500 chars; stored separately via `PUT /residents/{code}/note` and never sent to the gate).
 - **1812 write-status metadata:** Returns `writesEnabled` and (when `false`) `writesDisabledNote`. Only `upsert_directory_entry` and `update_board_setting_draft` include these fields.

@@ -11,10 +11,11 @@ import {
   liveRelaysUnsupportedMessage,
   type BoardInfo,
   type GateInfo,
+  type GateSettingRow,
   type SendBlocker,
   type SendPreview,
 } from '../client.ts';
-import { maskHistoryEvent } from '../masking.ts';
+import { maskEntryCode, maskHistoryEvent } from '../masking.ts';
 
 export interface McpPolicy {
   /** Allow Tier 0 staff read-only tools, resources, and prompts. */
@@ -119,6 +120,28 @@ export function boardFirmwareHints(boardInfo?: BoardInfo | null): string[] {
   return boardInfo.notices.map((notice) => notice.message);
 }
 
+/** Formats a board setting row for MCP tool and resource responses with secrets masked. */
+export function formatSettingRow(f: GateSettingRow): Record<string, unknown> {
+  return {
+    key: f.key,
+    group: f.group,
+    name: f.name,
+    value: f.secret ? maskEntryCode(f.value) : f.value,
+    gate: f.secret ? maskEntryCode(f.gate) : f.gate,
+    modified: f.value !== f.gate,
+    editable: f.editable,
+    kind: f.kind,
+    ...(f.requires !== undefined ? { requires: f.requires } : {}),
+    ...(f.note !== undefined && f.note !== null ? { note: f.note } : {}),
+    ...(f.min !== undefined ? { min: f.min } : {}),
+    ...(f.max !== undefined ? { max: f.max } : {}),
+    ...(f.options !== undefined ? { options: f.options } : {}),
+    ...(f.minFwRev !== undefined ? { minFwRev: f.minFwRev } : {}),
+    ...(f.maxFwRev !== undefined ? { maxFwRev: f.maxFwRev } : {}),
+    ...(f.help !== undefined ? { help: f.help } : {}),
+  };
+}
+
 export interface PendingDiffResult {
   hasPendingChanges: boolean;
   blocked?: boolean;
@@ -180,7 +203,7 @@ export async function fetchPendingDiff(
       nonBinaryPending,
       ...(clockWarning ? { clockWarning: true as const } : {}),
       changedBlocks,
-      residentCounts: preview.residentCounts,
+      ...(preview.residentCounts !== undefined ? { residentCounts: preview.residentCounts } : {}),
     };
   } catch (err) {
     if (err instanceof DoorkingApiError && err.status === 409) {

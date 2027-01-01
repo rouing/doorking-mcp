@@ -13,7 +13,7 @@ import type {
   SettingsReply,
 } from '../client.ts';
 import { maskEntryCode } from '../masking.ts';
-import { fetchPendingDiff, formatErrorMessage } from './common.ts';
+import { fetchPendingDiff, formatErrorMessage, formatSettingRow } from './common.ts';
 
 async function runResource<T>(uri: URL, fn: () => Promise<T>) {
   try {
@@ -126,14 +126,7 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
       runResource(uri, async () => {
         const p = await client.resolveGate(String(vars.phone || ''));
         const data = await client.request<SettingsReply>('GET', client.gatePath(p, '/settings'));
-        const fields = (data.fields || []).map((f) => ({
-          key: f.key,
-          group: f.group,
-          name: f.name,
-          value: f.secret ? maskEntryCode(f.value) : f.value,
-          gate: f.secret ? maskEntryCode(f.gate) : f.gate,
-          modified: f.value !== f.gate,
-        }));
+        const fields = (data.fields || []).map(formatSettingRow);
         const revision =
           typeof data.revision === 'string' && data.revision.trim() ? data.revision : null;
         return {

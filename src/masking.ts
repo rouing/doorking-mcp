@@ -68,9 +68,26 @@ export function formatSensitiveResident(row: ResidentRow): Record<string, unknow
     phone: row.phone,
     entryCode: row.entryCode,
   };
+  if (row.areaCodeIndex !== undefined) out.areaCodeIndex = row.areaCodeIndex;
   if (row.deviceNumber !== undefined) out.deviceNumber = row.deviceNumber;
   if (row.email) out.email = row.email;
   return out;
+}
+
+const PRIVATE_SETTING_KEYS = new Set([
+  'phoneDarh',
+  'systemPhoneNum',
+  'callerIdNumber',
+  'callForwardNumber',
+  'emailAddress',
+]);
+
+/** True when a setting's values must stay hidden: phone/email settings, or any value naming an access code. */
+export function isPrivateSetting(key: unknown, ...values: unknown[]): boolean {
+  return (
+    (typeof key === 'string' && PRIVATE_SETTING_KEYS.has(key)) ||
+    values.some((v) => typeof v === 'string' && v.includes('access_code:'))
+  );
 }
 
 /** Returns a shallow copy of a portal request payload with phone, areaCode, and entryCode masked. */
