@@ -14,6 +14,7 @@ import {
   type HistoryEvent,
   type Job,
   type JobErrorCode,
+  type JobSendResult,
   type Relay,
   type ResidentRow,
   type ResidentsReply,
@@ -42,6 +43,7 @@ import {
   fetchPendingDiff,
   formatSettingRow,
   hasPendingPreview,
+  parseIsoDatetime,
   phoneField,
   rethrowLiveRelayError,
   runTool,
@@ -89,6 +91,17 @@ const CLOUD_ERROR_CODES: Partial<Record<JobErrorCode, true>> = {
   CLOUD_PARTIAL_APPLY: true,
   CLOUD_TRANSMIT_UNKNOWN: true,
 };
+
+const JOB_SEND_RESULTS: Record<JobSendResult, true> = {
+  sent: true,
+  earlierSendArrived: true,
+  earlierSendArrivedChangesLeft: true,
+  stoppedBeforeSend: true,
+};
+
+function isJobSendResult(value: unknown): value is JobSendResult {
+  return typeof value === 'string' && Object.hasOwn(JOB_SEND_RESULTS, value);
+}
 
 const CLOUD_RECOVERY_GUIDANCE: Record<CloudRecoveryAction, string> = {
   overwrite:
@@ -157,7 +170,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'Get gate connection job status',
       description:
-        "Returns the current or latest gate connection job (pull or send over DKS Cloud, DK Cloud Web, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, errorCode (e.g. 'BOARD_CHANGED_OUT_OF_BAND', 'CLOUD_STATE_CONFLICT', 'CLOUD_PARTIAL_APPLY', 'CLOUD_TRANSMIT_UNKNOWN'), recovery and recoveryGuidance/conflicts for cloud errors, and log tail.",
+        "Returns the current or latest gate connection job (pull or send over DKS Cloud, DK Cloud Web, a direct Network (TCP) / RS-232 link, or a Serial Bridge), state, timestamps, sendResult ('sent', 'earlierSendArrived', 'earlierSendArrivedChangesLeft', 'stoppedBeforeSend'), accountFenceUntil (ISO-8601 expiry while an earlier send may still be running), errorCode (e.g. 'BOARD_CHANGED_OUT_OF_BAND', 'CLOUD_STATE_CONFLICT', 'CLOUD_PARTIAL_APPLY', 'CLOUD_TRANSMIT_UNKNOWN'), optional recovery and recoveryGuidance/conflicts for cloud errors, and log tail.",
       inputSchema: z.object({ phone: phoneField }),
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
@@ -170,20 +183,62 @@ function registerReadOnlyStaffTools(
           log: rawLog,
           recovery: rawRecovery,
           conflicts: rawConflicts,
+          sendResult: rawSendResult,
+          accountFenceUntil: rawAccountFenceUntil,
           ...rest
         } = job;
         const error = typeof rawError === 'string' ? redactTokens(rawError) : rawError;
         const log = (rawLog || []).slice(-40).map((line) => redactTokens(String(line)));
         const recovery = isCloudRecoveryAction(rawRecovery) ? rawRecovery : undefined;
+        const sendResult = isJobSendResult(rawSendResult) ? rawSendResult : undefined;
+        const accountFenceUntil = parseIsoDatetime(rawAccountFenceUntil);
         const isCloudError =
           typeof job.errorCode === 'string' && Object.hasOwn(CLOUD_ERROR_CODES, job.errorCode);
         const hasSanitizedConflicts = isCloudError || rawConflicts !== undefined;
+        let recoveryGuidance: string | undefined;
+        if (sendResult === 'earlierSendArrivedChangesLeft') {
+          recoveryGuidance = policy.allowPhysical
+            ? 'The earlier send arrived and newer changes remain waiting. Review preview_pending_changes and, after human confirmation, call send_to_gate.'
+            : 'The earlier send arrived and newer changes remain waiting. Review preview_pending_changes and ask a gate admin to send again.';
+        } else {
+          if (recovery === 'check_pull') {
+            if (job.errorCode === 'CLOUD_PARTIAL_APPLY') {
+              recoveryGuidance = 'Pull residents to check what the gate holds before sending.';
+            } else if (accountFenceUntil) {
+              if (Date.parse(accountFenceUntil) > Date.now()) {
+                recoveryGuidance = `The last send may still be running. Wait until ${accountFenceUntil} before pulling residents or sending again.`;
+              } else {
+                const sendAction = policy.allowPhysical
+                  ? 'Review preview_pending_changes and call send_to_gate (reads the gate first) after human confirmation'
+                  : 'Ask a gate admin to send again (reads the gate first)';
+                const pullAction = policy.allowWorkingCopyWrites
+                  ? 'call start_gate_pull (what: "residents") to check what the gate holds'
+                  : policy.allowPhysical
+                    ? 'ask a gate admin to pull residents to check what the gate holds'
+                    : 'pull residents to check what the gate holds';
+                recoveryGuidance = `It is not known whether the gate received the change. ${sendAction}, or ${pullAction}.`;
+              }
+            } else {
+              recoveryGuidance = CLOUD_RECOVERY_GUIDANCE.check_pull;
+            }
+          } else if (recovery) {
+            recoveryGuidance = CLOUD_RECOVERY_GUIDANCE[recovery];
+          }
+          if (sendResult === 'stoppedBeforeSend' && recovery !== 'check_pull') {
+            recoveryGuidance = recoveryGuidance
+              ? `Nothing was sent to the gate. ${recoveryGuidance}`
+              : 'Nothing was sent to the gate. Check error for details before trying again.';
+          }
+        }
         return {
           phone: p,
           ...rest,
           ...(error !== undefined ? { error } : {}),
           log,
-          ...(recovery ? { recovery, recoveryGuidance: CLOUD_RECOVERY_GUIDANCE[recovery] } : {}),
+          ...(sendResult ? { sendResult } : {}),
+          ...(accountFenceUntil ? { accountFenceUntil } : {}),
+          ...(recovery ? { recovery } : {}),
+          ...(recoveryGuidance ? { recoveryGuidance } : {}),
           ...(hasSanitizedConflicts ? { conflicts: sanitizeCloudConflicts(rawConflicts) } : {}),
         };
       }),
@@ -537,7 +592,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'Preview unsent working-copy changes',
       description:
-        'Returns the exact human-readable diff between the local working copy and the last gate pull, any `sendBlockers` preventing send, `portalReconcilePending`, `nonBinaryPending`, `clockWarning` (when the next cloud send sets the board clock), plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
+        'Returns the exact human-readable diff between the local working copy and the last gate pull, any `sendBlockers` preventing send (including `CLOUD_OPERATION_FENCED`), `portalReconcilePending`, `nonBinaryPending`, `clockWarning` (when the next cloud send sets the board clock), `checkGateFirst` (when an unfinished DK Cloud send means the gate is read fresh first), `accountFenceUntil` (ISO-8601 expiry while an earlier send may still be running), plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
       inputSchema: z.object({
         phone: phoneField,
         includeSensitive: z
@@ -1179,7 +1234,7 @@ function registerPhysicalTools(server: McpServer, client: DoorkingApiClient): vo
     {
       title: 'Send working copy to physical gate',
       description:
-        "PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud, DK Cloud Web when enabled, or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes. Returns 409 while `sendBlockers` is non-empty. If the job fails with `errorCode: 'BOARD_CHANGED_OUT_OF_BAND'` (the gate was programmed from another PC since the last pull), recover over MCP by calling `start_gate_pull` with `what: 'residents'` (overwrite is not exposed over MCP and must be done in the app).",
+        "PHYSICAL ACTION: Writes staged working-copy changes to the live DoorKing gate over its configured server connection (DKS Cloud, DK Cloud Web when enabled, or a direct Network (TCP) / RS-232 link). Not available for Local RS-232 (Web Serial) gates (capabilities.serverInitiated=false). Requires `expectedDiffHash` from `preview_pending_changes` to prevent stale pushes. Returns 409 while `sendBlockers` is non-empty (including `CLOUD_OPERATION_FENCED` until `accountFenceUntil`). When `checkGateFirst` is true, the gate is read fresh first and changes are sent only if still missing. Poll `get_job_status` for `sendResult`, `accountFenceUntil`, and `recoveryGuidance`. If the job fails with `errorCode: 'BOARD_CHANGED_OUT_OF_BAND'` (the gate was programmed from another PC since the last pull), recover over MCP by calling `start_gate_pull` with `what: 'residents'` (overwrite is not exposed over MCP and must be done in the app).",
       inputSchema: z.object({
         phone: phoneField,
         expectedDiffHash: z
