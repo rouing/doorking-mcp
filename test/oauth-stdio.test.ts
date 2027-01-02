@@ -119,6 +119,15 @@ function waitForExit(
   return promise;
 }
 
+function trackChild<T extends ChildProcess>(t: { after: (fn: () => void) => void }, child: T): T {
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+  });
+  return child;
+}
+
 test('defaultCredentialsPath enforces exact precedence across override, Windows APPDATA, and POSIX XDG', () => {
   const cwd = process.cwd();
   assert.strictEqual(
@@ -409,7 +418,7 @@ test('OAuthTokenProvider coalesces 10 concurrent refreshes, obeys disk adoption 
   }
 });
 
-test('Real multi-process SQLite lock: SIGKILL recovery, delayed holder (no theft), concurrent origins, logout race, interrupted rotation, and SIGTERM refresh save', async () => {
+test('Real multi-process SQLite lock: SIGKILL recovery, delayed holder (no theft), concurrent origins, logout race, interrupted rotation, and SIGTERM refresh save', async (t) => {
   const dir = makeTempDir();
   const helperScript = path.join(dir, 'worker.mjs');
   const authStoreUrl = new URL('../src/auth-store.ts', import.meta.url).href;
@@ -427,9 +436,12 @@ const origin = process.argv[4];
 
 if (mode === 'hold-until-kill') {
   await updateStore(credsPath, async () => {
-    setInterval(() => {}, 1000);
+    const { promise, resolve } = Promise.withResolvers();
+    setInterval(() => {
+      void resolve;
+    }, 1000);
     process.stdout.write('LOCK_HELD\\n');
-    await new Promise(() => {});
+    await promise;
   });
 } else if (mode === 'hold-and-write') {
   const ms = Number(process.argv[5] || '350');
@@ -473,9 +485,12 @@ if (mode === 'hold-until-kill') {
     });
 
     // 1. SIGKILL of live lock holder releases SQLite lock immediately via OS kernel.
-    const holder = spawn(process.execPath, [helperScript, 'hold-until-kill', credsPath, originA], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const holder = trackChild(
+      t,
+      spawn(process.execPath, [helperScript, 'hold-until-kill', credsPath, originA], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    );
     await waitForLine(holder, /^LOCK_HELD$/);
 
     let acquiredAt = 0;
@@ -500,10 +515,13 @@ if (mode === 'hold-until-kill') {
     assert.strictEqual(getOriginCredential(originA, credsPath)?.scope, 'after-kill');
 
     // 2. Delayed lock holder (350ms) is never stolen; second writer strictly sees first writer's value.
-    const slow = spawn(
-      process.execPath,
-      [helperScript, 'hold-and-write', credsPath, originA, '350', 'from-slow'],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+    const slow = trackChild(
+      t,
+      spawn(
+        process.execPath,
+        [helperScript, 'hold-and-write', credsPath, originA, '350', 'from-slow'],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      ),
     );
     await waitForLine(slow, /^LOCK_HELD$/);
     let observedScope = '';
@@ -742,10 +760,11 @@ if (mode === 'hold-until-kill') {
             const revokeCountBefore = revokeRequests.length;
             const overlapArrived = Promise.withResolvers<void>();
             tokenGate.onArrived = overlapArrived.resolve;
-            const refreshChild = spawn(
-              process.execPath,
-              [helperScript, 'refresh-once', liveStorePath, localOrigin],
-              { stdio: ['ignore', 'pipe', 'pipe'] },
+            const refreshChild = trackChild(
+              t,
+              spawn(process.execPath, [helperScript, 'refresh-once', liveStorePath, localOrigin], {
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }),
             );
             await Promise.race([
               overlapArrived.promise,
@@ -807,10 +826,11 @@ if (mode === 'hold-until-kill') {
         });
         const arrived = Promise.withResolvers<void>();
         tokenGate.onArrived = arrived.resolve;
-        const doomed = spawn(
-          process.execPath,
-          [helperScript, 'refresh-once', liveStorePath, localOrigin],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
+        const doomed = trackChild(
+          t,
+          spawn(process.execPath, [helperScript, 'refresh-once', liveStorePath, localOrigin], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }),
         );
         await Promise.race([
           arrived.promise,
@@ -891,10 +911,11 @@ if (mode === 'hold-until-kill') {
         });
         const sigtermArrived = Promise.withResolvers<void>();
         tokenGate.onArrived = sigtermArrived.resolve;
-        const termChild = spawn(
-          process.execPath,
-          [helperScript, 'refresh-sigterm', liveStorePath, localOrigin],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
+        const termChild = trackChild(
+          t,
+          spawn(process.execPath, [helperScript, 'refresh-sigterm', liveStorePath, localOrigin], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }),
         );
         await Promise.race([
           sigtermArrived.promise,
@@ -935,10 +956,11 @@ if (mode === 'hold-until-kill') {
         const revokeBeforeLogout = revokeRequests.length;
         const raceLogoutArrived = Promise.withResolvers<void>();
         tokenGate.onArrived = raceLogoutArrived.resolve;
-        const racingRefresh = spawn(
-          process.execPath,
-          [helperScript, 'refresh-once', liveStorePath, localOrigin],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
+        const racingRefresh = trackChild(
+          t,
+          spawn(process.execPath, [helperScript, 'refresh-once', liveStorePath, localOrigin], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }),
         );
         await Promise.race([
           raceLogoutArrived.promise,
@@ -2143,7 +2165,7 @@ test('CLI login (loopback PKCE + fresh DCR + replaced-grant revocation + RFC 862
   }
 });
 
-test('Real stdio child process: zero non-JSON-RPC stdout bytes, resident-only vs staff policy, DOORKING_API_KEY precedence, and fail-closed on revoked session', async () => {
+test('Real stdio child process: zero non-JSON-RPC stdout bytes, resident-only vs staff policy, DOORKING_API_KEY precedence, and fail-closed on revoked session', async (t) => {
   const dir = makeTempDir();
   const entryPath = path.resolve(import.meta.dirname, '../src/index.ts');
   let sessionMode: 'resident' | 'staff' | 'revoked' = 'resident';
@@ -2200,19 +2222,22 @@ test('Real stdio child process: zero non-JSON-RPC stdout bytes, resident-only vs
         const runStdioListTools = async (
           extraEnv: Record<string, string>,
         ): Promise<{ toolNames: string[]; rawStdout: string }> => {
-          const child = spawn(process.execPath, [entryPath], {
-            env: {
-              ...process.env,
-              DOORKING_API_URL: url,
-              DOORKING_MCP_CREDENTIALS_FILE: credsPath,
-              DOORKING_ALLOW_WRITES: 'true',
-              DOORKING_ALLOW_PHYSICAL: 'false',
-              DOORKING_API_KEY: '',
-              DOORKING_MCP_ORIGIN: '',
-              ...extraEnv,
-            },
-            stdio: ['pipe', 'pipe', 'pipe'],
-          });
+          const child = trackChild(
+            t,
+            spawn(process.execPath, [entryPath], {
+              env: {
+                ...process.env,
+                DOORKING_API_URL: url,
+                DOORKING_MCP_CREDENTIALS_FILE: credsPath,
+                DOORKING_ALLOW_WRITES: 'true',
+                DOORKING_ALLOW_PHYSICAL: 'false',
+                DOORKING_API_KEY: '',
+                DOORKING_MCP_ORIGIN: '',
+                ...extraEnv,
+              },
+              stdio: ['pipe', 'pipe', 'pipe'],
+            }),
+          );
           let rawStdout = '';
           child.stdout.on('data', (c: Buffer) => {
             rawStdout += c.toString('utf8');
@@ -2272,16 +2297,19 @@ test('Real stdio child process: zero non-JSON-RPC stdout bytes, resident-only vs
         assert.ok(!keyTools.toolNames.includes('open_my_gate'));
 
         // 4. Revoked OAuth session fails closed with exit 1 and zero stdout bytes.
-        const revokedChild = spawn(process.execPath, [entryPath], {
-          env: {
-            ...process.env,
-            DOORKING_API_URL: url,
-            DOORKING_MCP_CREDENTIALS_FILE: credsPath,
-            DOORKING_API_KEY: '',
-            DOORKING_MCP_ORIGIN: '',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const revokedChild = trackChild(
+          t,
+          spawn(process.execPath, [entryPath], {
+            env: {
+              ...process.env,
+              DOORKING_API_URL: url,
+              DOORKING_MCP_CREDENTIALS_FILE: credsPath,
+              DOORKING_API_KEY: '',
+              DOORKING_MCP_ORIGIN: '',
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }),
+        );
         let revokedStdout = '';
         revokedChild.stdout.on('data', (c: Buffer) => {
           revokedStdout += c.toString('utf8');
@@ -2296,7 +2324,7 @@ test('Real stdio child process: zero non-JSON-RPC stdout bytes, resident-only vs
   }
 });
 
-test('Real src/index.ts: SIGTERM mid-body saves rotated token (A-2/A-16), relay 0 exposes entrance tools (A-1), static dkg_/dkm_ origin headers (A-12), and >100KB piped status --json drains cleanly (A-15)', async () => {
+test('Real src/index.ts: SIGTERM mid-body saves rotated token (A-2/A-16), relay 0 exposes entrance tools (A-1), static dkg_/dkm_ origin headers (A-12), and >100KB piped status --json drains cleanly (A-15)', async (t) => {
   const dir = makeTempDir();
   const entryPath = path.resolve(import.meta.dirname, '../src/index.ts');
   let mode: 'midbody-refresh' | 'relay0' | 'static-headers' = 'midbody-refresh';
@@ -2391,16 +2419,19 @@ test('Real src/index.ts: SIGTERM mid-body saves rotated token (A-2/A-16), relay 
         mode = 'midbody-refresh';
         const headersArrived = Promise.withResolvers<void>();
         bodyGate.onHeadersSent = headersArrived.resolve;
-        const termProc = spawn(process.execPath, [entryPath], {
-          env: {
-            ...process.env,
-            DOORKING_API_URL: url,
-            DOORKING_MCP_CREDENTIALS_FILE: credsPath,
-            DOORKING_API_KEY: '',
-            DOORKING_MCP_ORIGIN: '',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const termProc = trackChild(
+          t,
+          spawn(process.execPath, [entryPath], {
+            env: {
+              ...process.env,
+              DOORKING_API_URL: url,
+              DOORKING_MCP_CREDENTIALS_FILE: credsPath,
+              DOORKING_API_KEY: '',
+              DOORKING_MCP_ORIGIN: '',
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }),
+        );
         let termStderr = '';
         termProc.stderr.on('data', (c: Buffer) => {
           termStderr += c.toString('utf8');
@@ -2426,16 +2457,19 @@ test('Real src/index.ts: SIGTERM mid-body saves rotated token (A-2/A-16), relay 
 
         // 2. Real src/index.ts with Relay 0 grant exposes open_my_gate and list_my_gate_entrances (A-1).
         mode = 'relay0';
-        const r0Proc = spawn(process.execPath, [entryPath], {
-          env: {
-            ...process.env,
-            DOORKING_API_URL: url,
-            DOORKING_MCP_CREDENTIALS_FILE: credsPath,
-            DOORKING_API_KEY: '',
-            DOORKING_MCP_ORIGIN: '',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const r0Proc = trackChild(
+          t,
+          spawn(process.execPath, [entryPath], {
+            env: {
+              ...process.env,
+              DOORKING_API_URL: url,
+              DOORKING_MCP_CREDENTIALS_FILE: credsPath,
+              DOORKING_API_KEY: '',
+              DOORKING_MCP_ORIGIN: '',
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }),
+        );
         await waitForLine(r0Proc, /Running on stdio/);
         r0Proc.stdin.write(
           `${JSON.stringify({
@@ -2468,16 +2502,19 @@ test('Real src/index.ts: SIGTERM mid-body saves rotated token (A-2/A-16), relay 
           ['dkm_static_oauth_tok', 'https://gate.example.com'],
         ] as const) {
           seenGatesHeaders.length = 0;
-          const p = spawn(process.execPath, [entryPath], {
-            env: {
-              ...process.env,
-              DOORKING_API_URL: url,
-              DOORKING_API_KEY: key,
-              DOORKING_MCP_ORIGIN: 'https://gate.example.com',
-              DOORKING_MCP_CREDENTIALS_FILE: credsPath,
-            },
-            stdio: ['pipe', 'pipe', 'pipe'],
-          });
+          const p = trackChild(
+            t,
+            spawn(process.execPath, [entryPath], {
+              env: {
+                ...process.env,
+                DOORKING_API_URL: url,
+                DOORKING_API_KEY: key,
+                DOORKING_MCP_ORIGIN: 'https://gate.example.com',
+                DOORKING_MCP_CREDENTIALS_FILE: credsPath,
+              },
+              stdio: ['pipe', 'pipe', 'pipe'],
+            }),
+          );
           await waitForLine(p, /Running on stdio/);
           p.stdin.write(
             `${JSON.stringify({
@@ -2516,10 +2553,13 @@ test('Real src/index.ts: SIGTERM mid-body saves rotated token (A-2/A-16), relay 
         await updateStore(bigPath, ({ save }) => {
           save({ version: 1, origins: manyOrigins });
         });
-        const pipeProc = spawn(process.execPath, [entryPath, 'status', '--json'], {
-          env: { ...process.env, DOORKING_MCP_CREDENTIALS_FILE: bigPath },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
+        const pipeProc = trackChild(
+          t,
+          spawn(process.execPath, [entryPath, 'status', '--json'], {
+            env: { ...process.env, DOORKING_MCP_CREDENTIALS_FILE: bigPath },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }),
+        );
         const outChunks: Buffer[] = [];
         pipeProc.stdout.on('data', (c: Buffer) => outChunks.push(c));
         const pipeClosed = Promise.withResolvers<number | null>();
@@ -2766,7 +2806,7 @@ test('Pre-login store check + rollback revoke on save failure (A-5), dropped ref
   }
 });
 
-test('Round 2 regressions: B-2 invalid destination on verify vs offline status, B-3 shutdown skips stalled revoke, B-4 refresh-then-503 metadata, B-5 login missing-endpoint warnings, B-6 large 502 exit, A-16 SIGTERM startup failure, A-19 two-origin routing', async () => {
+test('Round 2 regressions: B-2 invalid destination on verify vs offline status, B-3 shutdown skips stalled revoke, B-4 refresh-then-503 metadata, B-5 login missing-endpoint warnings, B-6 large 502 exit, A-16 SIGTERM startup failure, A-19 two-origin routing', async (t) => {
   const dir = makeTempDir();
   const entryPath = path.resolve(import.meta.dirname, '../src/index.ts');
 
@@ -2784,10 +2824,13 @@ test('Round 2 regressions: B-2 invalid destination on verify vs offline status, 
       async ({ url }) => {
         const credsPath = path.join(dir, 'b6.json');
         const started = Date.now();
-        const proc = spawn(process.execPath, [entryPath, 'login', '--url', url, '--device'], {
-          env: { ...process.env, DOORKING_MCP_CREDENTIALS_FILE: credsPath },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
+        const proc = trackChild(
+          t,
+          spawn(process.execPath, [entryPath, 'login', '--url', url, '--device'], {
+            env: { ...process.env, DOORKING_MCP_CREDENTIALS_FILE: credsPath },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }),
+        );
         const closed = Promise.withResolvers<number | null>();
         proc.once('close', (code) => closed.resolve(code));
         assert.strictEqual(await closed.promise, 1);
@@ -2913,16 +2956,19 @@ test('Round 2 regressions: B-2 invalid destination on verify vs offline status, 
         });
         const arrived = Promise.withResolvers<void>();
         failGate.onArrived = arrived.resolve;
-        const p = spawn(process.execPath, [entryPath], {
-          env: {
-            ...process.env,
-            DOORKING_API_URL: url,
-            DOORKING_MCP_CREDENTIALS_FILE: a16Path,
-            DOORKING_API_KEY: '',
-            DOORKING_MCP_ORIGIN: '',
-          },
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const p = trackChild(
+          t,
+          spawn(process.execPath, [entryPath], {
+            env: {
+              ...process.env,
+              DOORKING_API_URL: url,
+              DOORKING_MCP_CREDENTIALS_FILE: a16Path,
+              DOORKING_API_KEY: '',
+              DOORKING_MCP_ORIGIN: '',
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          }),
+        );
         await Promise.race([
           arrived.promise,
           waitForExit(p).then((exitRes) => {
