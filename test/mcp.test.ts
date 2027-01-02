@@ -4458,7 +4458,7 @@ test('DK Cloud: strips dkCloudEntrySystemId, exposes dkCloudEnabled & pending fl
     const cases: Array<{ errorCode: string; recovery: string; match: RegExp }> = [
       { errorCode: 'CLOUD_STATE_CONFLICT', recovery: 'overwrite', match: /web app/i },
       { errorCode: 'CLOUD_PARTIAL_APPLY', recovery: 'retry', match: /send_to_gate/i },
-      { errorCode: 'CLOUD_STATE_CONFLICT', recovery: 'repair_in_portal', match: /DK Cloud/i },
+      { errorCode: 'CLOUD_STATE_CONFLICT', recovery: 'repair_in_portal', match: /no overwrite/i },
       { errorCode: 'CLOUD_TRANSMIT_UNKNOWN', recovery: 'check_pull', match: /Pull residents/i },
     ];
     for (const c of cases) {
@@ -5300,7 +5300,7 @@ test('sendResult, checkGateFirst, accountFenceUntil, and CLOUD_OPERATION_FENCED 
       ],
       [
         'repair_in_portal',
-        'Nothing was sent to the gate. Fix the unreadable or conflicting item in DK Cloud, then send again.',
+        "Nothing was sent to the gate. Fix the problem described in this job's error or conflicts, then send again. There is no overwrite option.",
         undefined,
       ],
       [

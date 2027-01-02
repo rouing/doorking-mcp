@@ -109,7 +109,8 @@ const CLOUD_RECOVERY_GUIDANCE: Record<CloudRecoveryAction, string> = {
   overwrite:
     'A gate admin must overwrite in the web app because MCP cannot overwrite (this is a full transfer that also sets the board clock).',
   retry: 'Send again the normal way by previewing pending changes and calling send_to_gate.',
-  repair_in_portal: 'Fix the unreadable or conflicting item in DK Cloud, then send again.',
+  repair_in_portal:
+    "Fix the problem described in this job's error or conflicts, then send again. There is no overwrite option.",
   check_pull:
     'Pull residents to check what the gate holds because it is not known whether the change arrived.',
 };
