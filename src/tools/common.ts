@@ -34,6 +34,40 @@ export interface McpPolicy {
 
 export type HttpOperatorPolicy = Pick<McpPolicy, 'allowWorkingCopyWrites' | 'allowPhysical'>;
 
+export interface McpSessionPolicyInput {
+  readonly isResidentOnly: boolean;
+  readonly authClass: 'full' | 'social_resident';
+  readonly scopes: readonly string[];
+  readonly relays?: Record<string, number[]>;
+  readonly allowActivity?: boolean;
+}
+
+/**
+ * Computes the effective MCP tool/resource policy by intersecting a live session's
+ * `mcpGrant` scopes and account class with the local operator's capability ceilings.
+ * Shared by both Streamable HTTP `/mcp` and `stdio` OAuth startup.
+ */
+export function deriveMcpPolicy(
+  session: McpSessionPolicyInput,
+  operatorPolicy: HttpOperatorPolicy,
+): McpPolicy {
+  const isResidentOnly = session.isResidentOnly === true || session.authClass === 'social_resident';
+  const hasPortalScope = session.scopes.includes('doorking:portal');
+  return {
+    allowRead: !isResidentOnly && session.scopes.includes('doorking:read'),
+    allowWorkingCopyWrites:
+      !isResidentOnly &&
+      operatorPolicy.allowWorkingCopyWrites &&
+      session.scopes.includes('doorking:stage'),
+    allowPhysical:
+      !isResidentOnly &&
+      operatorPolicy.allowPhysical &&
+      session.scopes.includes('doorking:physical'),
+    grantedRelays: hasPortalScope ? session.relays : undefined,
+    allowResidentActivity: hasPortalScope && session.allowActivity === true,
+  };
+}
+
 export const DEFAULT_LIMIT = 25;
 export const MAX_LIMIT = 100;
 

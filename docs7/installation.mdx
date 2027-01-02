@@ -12,7 +12,7 @@ description: 'Install @rouing/doorking-mcp from GitHub Packages, pull the multi-
 
 - **Node.js:** `>= 26` (runs TypeScript natively with Node 26 type stripping when started from source).
 - **Backend:** A running `doorking-api` instance reachable over HTTP or HTTPS.
-- **Credentials:** A scoped gate API key (`dkg_...`) or MCP access token (`dkm_...`) for `stdio`, or OAuth 2.1 + PKCE sign-in for Streamable HTTP.
+- **Credentials:** `doorking-mcp login` (OAuth 2.1 loopback PKCE S256 or RFC 8628 Device Flow) for `stdio` with no static secrets, an optional scoped `dkg_` API key fallback, or OAuth 2.1 sign-in for Streamable HTTP.
 
 ## Choose an Install Method
 
@@ -88,5 +88,5 @@ description: 'Install @rouing/doorking-mcp from GitHub Packages, pull the multi-
 
 ## Next Steps
 
-- Review [Configuration](/configuration) for all 11 environment variables.
+- Review [Configuration](/configuration) for all 13 environment variables.
 - Configure [Local stdio](/transports/stdio) or [Streamable HTTP](/transports/streamable-http).

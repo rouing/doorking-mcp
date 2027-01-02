@@ -5,6 +5,8 @@
  */
 import fs from 'node:fs';
 import * as z from 'zod';
+import { normalizeOrigin } from './auth-store.ts';
+import { isLoopbackHostname } from './hosts.ts';
 import type { HttpOperatorPolicy, McpPolicy } from './tools/common.ts';
 
 const pkgJson = JSON.parse(
@@ -14,8 +16,12 @@ const pkgJson = JSON.parse(
 
 export const PACKAGE_VERSION: string = pkgJson.version;
 
-export function boolEnv(name: string, fallback = false): boolean {
-  const raw = (process.env[name] || '').trim().toLowerCase();
+export function boolEnv(
+  name: string,
+  fallback = false,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = (env[name] || '').trim().toLowerCase();
   if (!raw) return fallback;
   return raw === '1' || raw === 'true' || raw === 'yes';
 }
@@ -46,6 +52,8 @@ const stdioConfigSchema = z.object({
   baseUrl: httpUrlSchema,
   token: z.string(),
   defaultGate: z.string().regex(/^\d*$/, 'DOORKING_DEFAULT_GATE must contain digits only'),
+  mcpOrigin: z.string(),
+  credentialsFile: z.string(),
   policy: z.object({
     allowRead: z.boolean(),
     allowWorkingCopyWrites: z.boolean(),
@@ -72,7 +80,53 @@ export interface StdioConfig {
   readonly baseUrl: string;
   readonly token: string;
   readonly defaultGate: string;
+  readonly mcpOrigin: string;
+  readonly credentialsFile: string;
   readonly policy: Readonly<McpPolicy>;
+}
+
+export interface ValidatedStdioDestination {
+  readonly apiBaseUrl: string;
+  readonly credentialOrigin: string;
+}
+
+/**
+ * Validates the `stdio` OAuth destination rule:
+ * - `DOORKING_API_URL` must be HTTPS or loopback HTTP (no credentials or fragment).
+ * - If `DOORKING_MCP_ORIGIN` is set, it must be a valid HTTPS or loopback HTTP origin and
+ *   selects the credential-store origin key + `X-Doorking-Mcp-Origin` header even when
+ *   `DOORKING_API_URL` points to an internal loopback address.
+ * - Otherwise `credentialOrigin` defaults to `new URL(baseUrl).origin`.
+ */
+export function validateStdioDestination(
+  baseUrl: string,
+  explicitMcpOrigin = '',
+): ValidatedStdioDestination {
+  const trimmedBase = baseUrl.trim();
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(trimmedBase);
+  } catch {
+    throw new Error('Invalid DOORKING_API_URL.');
+  }
+  if (parsedBase.username || parsedBase.password || parsedBase.hash) {
+    throw new Error('DOORKING_API_URL must not contain credentials or a URL fragment.');
+  }
+  const baseIsHttps = parsedBase.protocol === 'https:';
+  const baseIsLoopbackHttp =
+    parsedBase.protocol === 'http:' && isLoopbackHostname(parsedBase.hostname.toLowerCase());
+  if (!baseIsHttps && !baseIsLoopbackHttp) {
+    throw new Error(
+      `Refusing to send OAuth credentials over insecure DOORKING_API_URL "${trimmedBase}": use https:// or loopback http://.`,
+    );
+  }
+  const normalizedBaseOrigin = normalizeOrigin(parsedBase.origin);
+  const trimmedOrigin = explicitMcpOrigin.trim();
+  const credentialOrigin = trimmedOrigin ? normalizeOrigin(trimmedOrigin) : normalizedBaseOrigin;
+  return {
+    apiBaseUrl: trimmedBase.replace(/\/+$/, ''),
+    credentialOrigin,
+  };
 }
 
 export function loadStdioConfig(): Readonly<StdioConfig> {
@@ -80,6 +134,8 @@ export function loadStdioConfig(): Readonly<StdioConfig> {
     baseUrl: (process.env.DOORKING_API_URL || 'http://127.0.0.1:8080').trim(),
     token: process.env.DOORKING_API_KEY || '',
     defaultGate: (process.env.DOORKING_DEFAULT_GATE || '').trim(),
+    mcpOrigin: (process.env.DOORKING_MCP_ORIGIN || '').trim(),
+    credentialsFile: (process.env.DOORKING_MCP_CREDENTIALS_FILE || '').trim(),
     policy: {
       allowRead: true,
       allowWorkingCopyWrites: boolEnv('DOORKING_ALLOW_WRITES', false),

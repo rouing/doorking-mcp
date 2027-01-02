@@ -37,19 +37,21 @@ The full tool catalog, resource URIs, prompt definitions, OAuth 2.1 flow, enviro
 
 ## Features
 
-- **v2.0.0 on MCP SDK v2:** Ships `doorking-mcp` (stdio) and `doorking-mcp-http` (Streamable HTTP).
+- **v2.0.0 on MCP SDK v2:** Ships `doorking-mcp` (stdio + OAuth CLI) and `doorking-mcp-http` (Streamable HTTP).
+- **Zero-secret stdio sign-in:** `doorking-mcp login` runs loopback PKCE S256 with automatic RFC 8628 Device Flow fallback and stores tokens in a `0600` per-origin store.
+- **Cross-process safe rotation:** Auto-rotates `dkm_`/`dkr_` tokens under an OS-released SQLite lock (`<store>.lock.sqlite`) and resolves live policy fail-closed via `GET /api/session`.
 - **Stateless Resource Server:** OAuth 2.1 and two-step consent run in `doorking-api` (`/oauth/consent/:id`).
 - **Scoped permissions:** Per-relay `mcpGrant`, optional activity access, and working-copy staging per gate.
 - **1812 & Series 30/4E parity:** Supports `dev-51`–`dev-100`, 5–8 digit codes, and directory/transaction tools.
 - **Revision & send guards:** `expectedRevision` (409 `SETTINGS_CHANGED`) and `sendBlockers` on send previews.
-- **Dynamic `HostRegistry`:** Polls verified custom domains from `doorking-api` alongside `MCP_ALLOWED_HOSTS`.
+- **Dynamic `HostRegistry` & MCP CORS:** Polls verified custom domains alongside `MCP_ALLOWED_HOSTS` and enforces MCP 2026-07-28 `Origin` validation on `/mcp`.
 - **Resources & prompts:** `doorking://gates/{phone}/settings`, `doorking://gates/{phone}/prefs`, and 4 guided operational prompts.
 
 ## Requirements
 
 - **Node.js:** `>= 26`
 - **Backend:** Running [`doorking-api`](https://github.com/rouing/doorking-api) instance
-- **Auth:** Scoped per-gate API key (`dkg_...`) for `stdio`, or OAuth 2.1 sign-in for Streamable HTTP
+- **Auth:** `doorking-mcp login` (OAuth 2.1 PKCE or `--device`, recommended for `stdio` and Streamable HTTP), or optional static `DOORKING_API_KEY` (`dkg_...`)
 - **GitHub Packages token:** PAT with `read:packages` scope to install `@rouing/doorking-mcp`
 
 ## Quick Start
@@ -67,20 +69,22 @@ Install globally or run with `npx`:
 npm install -g @rouing/doorking-mcp
 ```
 
-**Local stdio** (Claude Desktop, Cursor, Auggie):
+**Local stdio** (Claude Desktop, Cursor, VS Code, Auggie — no static secrets required):
 
 ```sh
-DOORKING_API_URL=http://127.0.0.1:8080 \
-DOORKING_API_KEY=dkg_example_token \
-doorking-mcp
+doorking-mcp login --url https://gate.example.com   # add --device on headless/SSH hosts
+doorking-mcp status --verify
+DOORKING_API_URL=https://gate.example.com doorking-mcp
 ```
+
+Credentials are stored in `${XDG_CONFIG_HOME:-~/.config}/doorking-mcp/credentials.json` (`%APPDATA%\doorking-mcp\credentials.json` on Windows, or `DOORKING_MCP_CREDENTIALS_FILE`). Setting `DOORKING_API_KEY` (`dkg_...`) remains an optional fallback that takes precedence when present.
 
 **Streamable HTTP** (OAuth 2.1 remote server):
 
 ```sh
 DOORKING_API_URL=http://127.0.0.1:8080 \
-MCP_PUBLIC_URL=https://mcp.example.com \
-MCP_ALLOWED_HOSTS=mcp.example.com,127.0.0.1,localhost \
+MCP_PUBLIC_URL=https://gate.example.com \
+MCP_ALLOWED_HOSTS=gate.example.com,127.0.0.1,localhost \
 doorking-mcp-http
 ```
 
@@ -126,4 +130,4 @@ This is an independent open-source project and is not affiliated with, endorsed 
 
 Licensed under the [MIT License](LICENSE).
 
-_Last reviewed: 2027-01-01_
+_Last reviewed: 2027-01-02_

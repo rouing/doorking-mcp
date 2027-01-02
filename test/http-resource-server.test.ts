@@ -756,3 +756,133 @@ test('loadHttpConfig and loadStdioConfig validate environment variables with zod
     else process.env.MCP_PUBLIC_URL = prevPublic;
   }
 });
+
+test('Streamable HTTP /mcp enforces Origin validation, CORS headers, OPTIONS 204 preflight, and PRM Vary reflection', async () => {
+  await withHttpTestHarness(
+    {
+      publicIssuerUrl: 'https://hub.example.com',
+      allowedHosts: ['127.0.0.1', 'localhost', '[::1]', 'hub.example.com'],
+      policy: { allowWorkingCopyWrites: false, allowPhysical: false },
+    },
+    async ({ mcpUrl }) => {
+      // 1. OPTIONS /mcp preflight succeeds without bearer auth and reflects Access-Control-Request-Headers
+      const preflight = await fetch(`${mcpUrl}/mcp`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://client.example.com',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Authorization, Content-Type, Mcp-Param-Gate',
+        },
+      });
+      assert.strictEqual(preflight.status, 204);
+      assert.strictEqual(preflight.headers.get('access-control-allow-origin'), '*');
+      assert.strictEqual(
+        preflight.headers.get('access-control-allow-methods'),
+        'GET, POST, DELETE, OPTIONS',
+      );
+      assert.strictEqual(
+        preflight.headers.get('access-control-allow-headers'),
+        'Authorization, Content-Type, Mcp-Param-Gate',
+      );
+      assert.match(preflight.headers.get('vary') || '', /Access-Control-Request-Headers/i);
+      assert.strictEqual(preflight.headers.get('access-control-max-age'), '600');
+      assert.strictEqual(
+        preflight.headers.get('access-control-expose-headers'),
+        'WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version',
+      );
+
+      // 1b. OPTIONS /mcp without Access-Control-Request-Headers uses default allowlist
+      const preflightDefault = await fetch(`${mcpUrl}/mcp`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'http://127.0.0.1:5173' },
+      });
+      assert.strictEqual(preflightDefault.status, 204);
+      assert.match(
+        preflightDefault.headers.get('access-control-allow-headers') || '',
+        /MCP-Protocol-Version/,
+      );
+
+      // 2. OPTIONS /.well-known/oauth-protected-resource reflects requested headers + Vary
+      for (const prmPath of [
+        '/.well-known/oauth-protected-resource',
+        '/.well-known/oauth-protected-resource/mcp',
+      ]) {
+        const prmOpt = await fetch(`${mcpUrl}${prmPath}`, {
+          method: 'OPTIONS',
+          headers: {
+            'Access-Control-Request-Headers': 'Authorization, MCP-Protocol-Version, X-Custom',
+          },
+        });
+        assert.strictEqual(prmOpt.status, 204);
+        assert.strictEqual(
+          prmOpt.headers.get('access-control-allow-headers'),
+          'Authorization, MCP-Protocol-Version, X-Custom',
+        );
+        assert.match(prmOpt.headers.get('vary') || '', /Access-Control-Request-Headers/i);
+      }
+
+      // 3. Unauthenticated POST /mcp returns 401 with WWW-Authenticate AND CORS headers
+      const unauth = await fetch(`${mcpUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      assert.strictEqual(unauth.status, 401);
+      assert.match(unauth.headers.get('www-authenticate') || '', /Bearer/i);
+      assert.strictEqual(unauth.headers.get('access-control-allow-origin'), '*');
+      assert.strictEqual(
+        unauth.headers.get('access-control-expose-headers'),
+        'WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version',
+      );
+
+      // 4. Invalid Origin values are rejected 403 BEFORE CORS or JSON parsing
+      for (const badOrigin of [
+        'null',
+        'not-a-url',
+        'http://evil.example.com',
+        'https://evil.example.com/path',
+        'ftp://example.com',
+      ]) {
+        const badRes = await fetch(`${mcpUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            Origin: badOrigin,
+            'Content-Type': 'application/json',
+          },
+          body: '{malformed-json',
+        });
+        assert.strictEqual(badRes.status, 403, `Expected 403 for Origin=${badOrigin}`);
+        assert.strictEqual(badRes.headers.get('access-control-allow-origin'), null);
+
+        const badOpt = await fetch(`${mcpUrl}/mcp`, {
+          method: 'OPTIONS',
+          headers: { Origin: badOrigin },
+        });
+        assert.strictEqual(badOpt.status, 403, `Expected 403 on OPTIONS for Origin=${badOrigin}`);
+      }
+
+      // 5. Invalid Host header still returns 403
+      const badHost = await httpGet(`${mcpUrl}/mcp`, { Host: 'evil.example.com' });
+      assert.strictEqual(badHost.status, 403);
+
+      // 6. Malformed JSON with valid Origin returns 400 WITH CORS headers
+      const malformed = await fetch(`${mcpUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          'Content-Type': 'application/json',
+        },
+        body: '{not valid json',
+      });
+      assert.strictEqual(malformed.status, 400);
+      assert.strictEqual(malformed.headers.get('access-control-allow-origin'), '*');
+      assert.strictEqual(
+        malformed.headers.get('access-control-expose-headers'),
+        'WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version',
+      );
+    },
+  );
+});

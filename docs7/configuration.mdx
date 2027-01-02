@@ -1,6 +1,6 @@
 ---
 title: 'Configuration'
-description: 'Complete reference for all 11 environment variables in src/config.ts for stdio and Streamable HTTP modes.'
+description: 'Complete reference for all 13 environment variables in src/config.ts for stdio and Streamable HTTP modes.'
 ---
 
 Environment parsing and validation live in `src/config.ts` using `zod`. Both entrypoints return a frozen config object (`loadStdioConfig()` and `loadHttpConfig()`) and fail fast at startup if a URL, port, or default gate value is invalid.
@@ -14,6 +14,7 @@ Configuration parsing invariants from `src/config.ts` and `src/http.ts`:
 - `DOORKING_DEFAULT_GATE` must match `/^\d*$/` (digits only or empty string).
 - `MCP_PORT` must be an integer in `1..65535` (default `8081`).
 - `DOORKING_API_URL`, `MCP_PUBLIC_URL`, and `MCP_ICON_URL` must be valid `http://` or `https://` URLs.
+- In OAuth-backed `stdio` mode, `validateStdioDestination()` requires `DOORKING_API_URL` to use `https://` or loopback `http://` with no embedded credentials or URL fragment. When `DOORKING_MCP_ORIGIN` is set, it selects both the credential-store origin key and the `X-Doorking-Mcp-Origin` header.
 - When `MCP_ALLOWED_HOSTS` is empty, `src/http.ts` defaults to `[issuerUrl.hostname, '127.0.0.1', 'localhost', '[::1]']`.
 - Runtime container image `Dockerfile` overrides `MCP_HOST` to `0.0.0.0` (source default is `127.0.0.1`).
 
@@ -31,25 +32,30 @@ These 4 variables apply to both `doorking-mcp` (stdio) and `doorking-mcp-http` (
 | `DOORKING_ALLOW_PHYSICAL` | Boolean       | `false`                 | Gates **staff** physical tools (`send_to_gate`, `pulse_gate_relay`; `doorking:physical`). Does **not** gate `open_my_gate`.                  |
 
 <Warning>
-  `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` gate **staff** tools only. In Streamable
-  HTTP mode, they act as server-wide **ceilings** paired with the matching OAuth scope
-  (`doorking:stage` or `doorking:physical`); in stdio mode, staff tools are controlled by these
-  flags plus the configured API key's permissions (no HTTP OAuth scope check). Resident
-  `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent
+  `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` gate **staff** tools only. Both Streamable
+  HTTP and OAuth-backed `stdio` treat them as local **ceilings** intersected with the live
+  `mcpGrant` scopes (`doorking:stage` or `doorking:physical`) via `deriveMcpPolicy()`. Static
+  `DOORKING_API_KEY` (`dkg_`) `stdio` mode uses these flags plus the key's server-side permissions.
+  Resident `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent
   (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false`.
 </Warning>
 
 ## Stdio-Only Variables
 
-Used exclusively by `loadStdioConfig()` in `src/index.ts`:
+Used exclusively by `loadStdioConfig()` in `src/index.ts` (and CLI subcommands in `src/cli.ts`):
 
-| Variable           | Type   | Default                 | Description                                                                                                       |
-| ------------------ | ------ | ----------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `DOORKING_API_KEY` | String | `""` (required at boot) | Bearer credential (`dkg_...` scoped gate API key or `dkm_...` MCP token). Process exits with status `1` if empty. |
+| Variable                        | Type   | Default                                           | Description                                                                                                                                                                  |
+| ------------------------------- | ------ | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DOORKING_API_KEY`              | String | `""` (optional)                                   | Optional static bearer credential (`dkg_...` scoped gate API key or `dkm_...` token). Takes precedence over stored OAuth credentials when set.                               |
+| `DOORKING_MCP_ORIGIN`           | Origin | Origin of `DOORKING_API_URL`                      | Explicit HTTPS or loopback HTTP origin key for the OAuth credential store and `X-Doorking-Mcp-Origin` header when `DOORKING_API_URL` points to an internal loopback address. |
+| `DOORKING_MCP_CREDENTIALS_FILE` | Path   | Platform default (see [Stdio](/transports/stdio)) | Overrides the `0600` OAuth credential store path (resolved against cwd; `~` is taken literally).                                                                             |
 
 <Note>
-  Stdio mode always sets `allowRead: true` in its `McpPolicy`. Actual access on each REST call is
-  still enforced by `doorking-api` against the key's role and scopes.
+  In OAuth-backed `stdio` mode, `src/index.ts` resolves live policy fail-closed via `GET
+  /api/session` and `deriveMcpPolicy()`. Static `DOORKING_API_KEY` mode sets `allowRead: true` and
+  leaves access enforcement to `doorking-api`. Note that `api/` only honors `X-Doorking-Mcp-Origin`
+  on internal requests (loopback or private Docker network), so pairing `DOORKING_MCP_ORIGIN` with a
+  different external HTTPS `DOORKING_API_URL` fails closed unless routed over an internal hop.
 </Note>
 
 ## Streamable HTTP-Only Variables
@@ -68,7 +74,14 @@ Used exclusively by `loadHttpConfig()` in `src/http.ts`:
 ## Example Profiles
 
 <CodeGroup>
-```bash Stdio (read-only)
+```bash Stdio (OAuth 2.1, recommended)
+doorking-mcp login --url https://gate.example.com
+DOORKING_API_URL=https://gate.example.com \
+DOORKING_DEFAULT_GATE=5550100100 \
+doorking-mcp
+```
+
+```bash Stdio (static API key fallback)
 DOORKING_API_URL=https://gate.example.com \
 DOORKING_API_KEY=dkg_your_scoped_api_key \
 DOORKING_DEFAULT_GATE=5550100100 \

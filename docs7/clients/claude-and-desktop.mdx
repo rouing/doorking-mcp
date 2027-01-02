@@ -3,17 +3,56 @@ title: 'Claude & Claude Desktop'
 description: 'Connect Claude Desktop (local stdio) and remote Claude clients (Streamable HTTP + OAuth 2.1) to DoorKing MCP.'
 ---
 
-You can connect Claude clients to DoorKing Gate Manager either locally over `stdio` with a scoped API key or remotely over Streamable HTTP with OAuth 2.1 + PKCE.
+You can connect Claude clients to DoorKing Gate Manager locally over `stdio` with `doorking-mcp login` (no static secrets required) or remotely over Streamable HTTP with OAuth 2.1 + PKCE.
 
 ## Claude Desktop (Local `stdio`)
 
-Add `doorking` to your Claude Desktop MCP config file:
+First sign in once from a terminal:
+
+```bash
+doorking-mcp login --url https://gate.example.com
+```
+
+Then add `doorking` to your Claude Desktop MCP config file:
 
 - **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
 - **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
 
 <CodeGroup>
-```json Global install (doorking-mcp)
+```json Global install (OAuth, recommended)
+{
+  "mcpServers": {
+    "doorking": {
+      "command": "doorking-mcp",
+      "env": {
+        "DOORKING_API_URL": "https://gate.example.com",
+        "DOORKING_DEFAULT_GATE": "5550100100",
+        "DOORKING_ALLOW_WRITES": "false",
+        "DOORKING_ALLOW_PHYSICAL": "false"
+      }
+    }
+  }
+}
+```
+
+```json From source (Node 26, OAuth)
+{
+  "mcpServers": {
+    "doorking": {
+      "command": "node",
+      "args": ["/path/to/doorking-mcp/src/index.ts"],
+      "env": {
+        "DOORKING_API_URL": "https://gate.example.com",
+        "DOORKING_DEFAULT_GATE": "5550100100",
+        "DOORKING_ALLOW_WRITES": "false",
+        "DOORKING_ALLOW_PHYSICAL": "false"
+      }
+    }
+  }
+}
+```
+
+```json Static API key fallback (dkg_)
 {
   "mcpServers": {
     "doorking": {
@@ -30,29 +69,12 @@ Add `doorking` to your Claude Desktop MCP config file:
 }
 ```
 
-```json From source (Node 26)
-{
-  "mcpServers": {
-    "doorking": {
-      "command": "node",
-      "args": ["/path/to/doorking-mcp/src/index.ts"],
-      "env": {
-        "DOORKING_API_URL": "https://gate.example.com",
-        "DOORKING_API_KEY": "dkg_your_scoped_api_key",
-        "DOORKING_DEFAULT_GATE": "5550100100",
-        "DOORKING_ALLOW_WRITES": "false",
-        "DOORKING_ALLOW_PHYSICAL": "false"
-      }
-    }
-  }
-}
-```
-
 </CodeGroup>
 
 <Tip>
   Start with `DOORKING_ALLOW_WRITES: "false"` and `DOORKING_ALLOW_PHYSICAL: "false"` while verifying
-  connectivity. Use a scoped per-gate API key (`dkg_...`) rather than an admin session token.
+  connectivity. If you use the optional `DOORKING_API_KEY` fallback, it takes precedence over stored
+  OAuth credentials; prefer a scoped per-gate `dkg_...` key.
 </Tip>
 
 ## Remote Streamable HTTP (OAuth 2.1 + PKCE)

@@ -31,7 +31,8 @@ import { DoorkingApiClient } from './client.ts';
 import { PACKAGE_VERSION, loadHttpConfig } from './config.ts';
 import { HostRegistry, isLoopbackHostname, normalizeHostHeader } from './hosts.ts';
 import { createRequestLogger, logError, logInfo } from './logger.ts';
-import { createDoorkingMcpServer, type HttpOperatorPolicy, type McpPolicy } from './server.ts';
+import { createDoorkingMcpServer, type HttpOperatorPolicy } from './server.ts';
+import { deriveMcpPolicy } from './tools/common.ts';
 
 export interface HttpMcpServerOptions {
   apiBaseUrl: string;
@@ -52,9 +53,26 @@ interface AuthenticatedRequest extends Request {
   auth?: AuthInfo;
 }
 
+const MCP_CORS_EXPOSE_HEADERS = 'WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version';
+const MCP_CORS_DEFAULT_ALLOW_HEADERS =
+  'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, Last-Event-ID';
+const PRM_CORS_DEFAULT_ALLOW_HEADERS = 'Authorization, Content-Type, MCP-Protocol-Version';
+
 function isLoopbackHttpOrigin(origin: string): boolean {
   try {
     const parsed = new URL(origin);
+    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedMcpOrigin(rawOrigin: string): boolean {
+  if (!rawOrigin || rawOrigin === 'null') return false;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.origin !== rawOrigin) return false;
+    if (parsed.protocol === 'https:') return true;
     return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname.toLowerCase());
   } catch {
     return false;
@@ -133,13 +151,18 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     next();
   });
 
-  app.use(express.json({ inflate: false }));
   app.use(createRequestLogger());
 
   const handleProtectedResourceMetadata = (req: Request, res: Response): void => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    const reqHeaders = req.headers['access-control-request-headers'];
+    if (typeof reqHeaders === 'string' && reqHeaders.trim()) {
+      res.setHeader('Access-Control-Allow-Headers', reqHeaders);
+      res.vary('Access-Control-Request-Headers');
+    } else {
+      res.setHeader('Access-Control-Allow-Headers', PRM_CORS_DEFAULT_ALLOW_HEADERS);
+    }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -194,21 +217,18 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
       if (!auth) {
         throw new OAuthError(OAuthErrorCode.InvalidToken, 'Unauthorized');
       }
-      const isResidentOnly =
-        auth.extra?.isResidentOnly === true || auth.extra?.authClass === 'social_resident';
-      const hasPortalScope = auth.scopes.includes('doorking:portal');
+      const authClass = auth.extra?.authClass === 'social_resident' ? 'social_resident' : 'full';
       const mcpGrant = (auth.extra?.mcpGrant as McpGrantData | undefined) || undefined;
-      const effectivePolicy: McpPolicy = {
-        allowRead: !isResidentOnly && auth.scopes.includes('doorking:read'),
-        allowWorkingCopyWrites:
-          !isResidentOnly &&
-          opts.policy.allowWorkingCopyWrites &&
-          auth.scopes.includes('doorking:stage'),
-        allowPhysical:
-          !isResidentOnly && opts.policy.allowPhysical && auth.scopes.includes('doorking:physical'),
-        grantedRelays: hasPortalScope ? mcpGrant?.relays : undefined,
-        allowResidentActivity: hasPortalScope && mcpGrant?.allowActivity === true,
-      };
+      const effectivePolicy = deriveMcpPolicy(
+        {
+          isResidentOnly: auth.extra?.isResidentOnly === true,
+          authClass,
+          scopes: auth.scopes,
+          relays: mcpGrant?.relays,
+          allowActivity: mcpGrant?.allowActivity,
+        },
+        opts.policy,
+      );
       const rawApiKey = auth.extra?.apiKey;
       const defaultGate =
         rawApiKey &&
@@ -266,13 +286,59 @@ export function createDoorkingHttpApp(opts: HttpMcpServerOptions) {
     }
   };
 
-  app.post('/mcp', bearerAuth, (req: AuthenticatedRequest, res: Response) => {
-    void nodeHandler(req, res, req.body);
-  });
-  app.get('/mcp', bearerAuth, (_req, res) => {
+  const validateMcpOrigin = (req: Request, res: Response, next: NextFunction): void => {
+    const rawOrigin = req.headers.origin;
+    if (rawOrigin === undefined) {
+      next();
+      return;
+    }
+    if (typeof rawOrigin !== 'string' || !isAllowedMcpOrigin(rawOrigin)) {
+      res.status(403).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Invalid Origin header' },
+        id: null,
+      });
+      return;
+    }
+    next();
+  };
+
+  const applyMcpCors = (req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', MCP_CORS_EXPOSE_HEADERS);
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      const reqHeaders = req.headers['access-control-request-headers'];
+      if (typeof reqHeaders === 'string' && reqHeaders.trim()) {
+        res.setHeader('Access-Control-Allow-Headers', reqHeaders);
+        res.vary('Access-Control-Request-Headers');
+      } else {
+        res.setHeader('Access-Control-Allow-Headers', MCP_CORS_DEFAULT_ALLOW_HEADERS);
+      }
+      res.setHeader('Access-Control-Max-Age', '600');
+      res.status(204).end();
+      return;
+    }
+    next();
+  };
+
+  const mcpJsonParser = express.json({ inflate: false });
+
+  app.options('/mcp', validateMcpOrigin, applyMcpCors);
+  app.post(
+    '/mcp',
+    validateMcpOrigin,
+    applyMcpCors,
+    mcpJsonParser,
+    bearerAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      void nodeHandler(req, res, req.body);
+    },
+  );
+  app.get('/mcp', validateMcpOrigin, applyMcpCors, bearerAuth, (_req, res) => {
     res.status(405).json({ error: 'Use POST /mcp for stateless Streamable HTTP MCP requests.' });
   });
-  app.delete('/mcp', bearerAuth, (_req, res) => {
+  app.delete('/mcp', validateMcpOrigin, applyMcpCors, bearerAuth, (_req, res) => {
     res.status(200).json({ ok: true });
   });
 

@@ -4,6 +4,7 @@
  * Thin REST API client for DoorKing Gate Manager (`api/`).
  * Never touches PostgreSQL, config files, DKS Cloud, or direct gate links — every operation is an authenticated HTTP call.
  */
+import { StaticTokenProvider, type TokenProvider } from './token-provider.ts';
 import type {
   ApiKeyScope,
   BoardInfo,
@@ -582,11 +583,13 @@ export class DoorkingApiError extends Error {
 
 export interface DoorkingClientOptions {
   baseUrl: string;
-  token: string;
+  token: string | TokenProvider;
   defaultGate?: string;
   timeoutMs?: number;
   /** Verified public origin carried on internal-host requests for `dkm_` origin binding. */
   mcpOrigin?: string;
+  /** Optional Fetch implementation override (primarily for tests). */
+  fetchImpl?: typeof fetch;
 }
 
 /** Deletes `dkCloudEntrySystemId` recursively in place from freshly parsed JSON payloads. */
@@ -620,42 +623,48 @@ export function cleanPhone(phone: string): string {
 
 export class DoorkingApiClient {
   readonly baseUrl: string;
-  private readonly token: string;
+  private readonly tokenProvider: TokenProvider;
   readonly defaultGate: string;
   readonly timeoutMs: number;
   private readonly mcpOrigin: string;
+  private readonly fetchFn: typeof fetch;
 
   constructor(opts: DoorkingClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
-    this.token = opts.token.trim();
     this.defaultGate = cleanPhone(opts.defaultGate || '');
     this.timeoutMs = opts.timeoutMs ?? 20_000;
-    this.mcpOrigin = typeof opts.mcpOrigin === 'string' ? opts.mcpOrigin.trim() : '';
+    this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
     if (!this.baseUrl) throw new Error('DOORKING_API_URL is required');
-    if (!this.token) throw new Error('DOORKING_API_KEY is required');
+    const explicitOrigin = typeof opts.mcpOrigin === 'string' ? opts.mcpOrigin.trim() : '';
+    this.tokenProvider =
+      typeof opts.token === 'string'
+        ? new StaticTokenProvider(opts.token, explicitOrigin)
+        : opts.token;
+    this.mcpOrigin = explicitOrigin || this.tokenProvider.mcpOrigin;
   }
 
   get isGateApiKey(): boolean {
-    return this.token.startsWith('dkg_');
+    return this.tokenProvider.isGateApiKey;
   }
 
-  async request<T = Record<string, unknown>>(
+  private async attemptRequest<T>(
     method: HttpMethod,
     urlPath: string,
-    body?: unknown,
+    body: unknown,
+    bearerToken: string,
   ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref();
     try {
       const headers: Record<string, string> = {
-        Authorization: `Bearer ${this.token}`,
+        Authorization: `Bearer ${bearerToken}`,
         Accept: 'application/json',
       };
       if (this.mcpOrigin) headers['X-Doorking-Mcp-Origin'] = this.mcpOrigin;
       const sendBody = method !== 'GET' && !(method === 'DELETE' && body === undefined);
       if (sendBody) headers['Content-Type'] = 'application/json';
-      const res = await fetch(`${this.baseUrl}${urlPath}`, {
+      const res = await this.fetchFn(`${this.baseUrl}${urlPath}`, {
         method,
         headers,
         body: sendBody ? JSON.stringify(body ?? {}) : undefined,
@@ -672,6 +681,27 @@ export class DoorkingApiClient {
       return data as T;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async request<T = Record<string, unknown>>(
+    method: HttpMethod,
+    urlPath: string,
+    body?: unknown,
+  ): Promise<T> {
+    // Resolve token before starting the request timer so lock/refresh time does not eat the HTTP budget.
+    const token = await this.tokenProvider.getToken();
+    try {
+      return await this.attemptRequest<T>(method, urlPath, body, token);
+    } catch (err) {
+      if (err instanceof DoorkingApiError && err.status === 401 && this.tokenProvider.canRefresh) {
+        const refreshedToken = await this.tokenProvider.getToken({
+          forceRefresh: true,
+          failedToken: token,
+        });
+        return this.attemptRequest<T>(method, urlPath, body, refreshedToken);
+      }
+      throw err;
     }
   }
 

@@ -11,8 +11,8 @@ Security and verification invariants (`src/auth-verifier.ts`, `src/http.ts`, `sr
 
 - Zero verify cache: every `POST /mcp`, `GET /mcp`, and `DELETE /mcp` call invokes `POST <DOORKING_API_URL>/internal/mcp/verify-token` with `redirect: 'error'` and a `10_000` ms timeout (`DEFAULT_VERIFY_TIMEOUT_MS`).
 - Fail-closed checks: `src/auth-verifier.ts` verifies HTTP `200`, `active === true`, non-empty `clientId`, finite numeric `expiresAt`, and parses `data.resource` as a valid URL. Exact `<requestOrigin>/mcp` matching (`expectedResource`) is enforced by `verifyBearerToken()` in `src/http.ts`.
-- Origin binding: `DoorkingApiClient` forwards the verified public origin in the `X-Doorking-Mcp-Origin` header on API calls so `dkm_` tokens cannot be replayed across different custom domains or origins.
-- Resident isolation: if `auth.extra.isResidentOnly === true` or `auth.extra.authClass === 'social_resident'`, staff read, staging, and physical policies are forced to `false` regardless of scopes or server flags.
+- Origin binding: `DoorkingApiClient` forwards the verified origin in `X-Doorking-Mcp-Origin` so `dkm_` tokens cannot be replayed across different custom domains or origins. `api/` only honors `X-Doorking-Mcp-Origin` on internal requests (loopback or private Docker network), so pairing `DOORKING_MCP_ORIGIN` with a different external HTTPS `DOORKING_API_URL` fails closed unless routed over an internal hop.
+- Shared policy derivation: both Streamable HTTP (`/mcp`) and OAuth-backed `stdio` (`doorking-mcp login` + `GET /api/session`) compute permissions with `deriveMcpPolicy()`. If `isResidentOnly === true` or `authClass === 'social_resident'`, staff read, staging, and physical policies are forced to `false` regardless of scopes or server flags.
 
 </Visibility>
 
@@ -79,10 +79,25 @@ Multi-tenant custom domains share one stateless `doorking-mcp-http` process:
 3. `createDoorkingHttpApp()` passes `mcpOrigin: reqOrigin` to `DoorkingApiClient`, which attaches `X-Doorking-Mcp-Origin: <reqOrigin>` to every downstream REST call.
 4. `doorking-api` fails closed whenever a token's bound origin is missing or does not match the active request origin.
 
+<Warning>
+  `doorking-api` only honors `X-Doorking-Mcp-Origin` on internal requests (loopback or private
+  Docker network). In `stdio` mode, pairing `DOORKING_MCP_ORIGIN` with a different external HTTPS
+  `DOORKING_API_URL` fails closed unless routed over an internal hop.
+</Warning>
+
 <Note>
   In `createApiTokenVerifier()`, if `doorking-api` is unreachable or returns a non-200 status, the
   verifier throws `OAuthError(ServerError)` and never falls back to cached auth state.
 </Note>
+
+## Local `stdio` OAuth Sign-In
+
+Desktop and CLI users can authenticate `stdio` without static API keys via `doorking-mcp login`:
+
+- Uses loopback Authorization Code + PKCE S256 by default, automatically falling back to RFC 8628 Device Flow on headless/SSH hosts or when browser launch fails (or force with `--device`).
+- Stores tokens in a `0600` per-origin credential file protected by an OS-released SQLite lock (`<store>.lock.sqlite`).
+- Automatically rotates `dkm_`/`dkr_` tokens and resolves live policy fail-closed via `GET /api/session` on startup and `doorking-mcp status --verify`.
+- Revokes tokens server-side with `doorking-mcp logout` (RFC 7009). See [Stdio Transport](/transports/stdio) for full CLI flags and store paths.
 
 ## Instant Revocation
 

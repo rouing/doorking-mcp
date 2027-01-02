@@ -88,6 +88,14 @@ export default defineConfig(
       ],
     },
   },
+  // CLI subcommands (`login`, `logout`, `status`, `--help`, `--version`) own human/JSON stdout output;
+  // `no-console` remains enforced so stray console.log calls are still rejected.
+  {
+    files: ['src/cli.ts'],
+    rules: {
+      'no-restricted-syntax': 'off',
+    },
+  },
 
   // 3. Test overrides (tsconfig.json already includes "test", so projectService covers both)
   {

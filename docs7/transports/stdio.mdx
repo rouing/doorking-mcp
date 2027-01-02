@@ -1,62 +1,96 @@
 ---
 title: 'Stdio Transport'
-description: 'Run doorking-mcp over standard input/output for local MCP clients while preserving strict stderr-only logging.'
+description: 'Run doorking-mcp over stdio with OAuth 2.1 login, automatic device-flow fallback, and optional API key fallback.'
 ---
 
-The `stdio` transport (`src/index.ts`, binary `doorking-mcp`) connects a local MCP client such as Claude Desktop, Cursor, or VS Code directly to `doorking-api` using a bearer token from `DOORKING_API_KEY`.
+The `stdio` transport (`src/index.ts`, binary `doorking-mcp`) connects local MCP clients such as Claude Desktop, Cursor, VS Code, and Auggie to `doorking-api`. Sign in once with `doorking-mcp login` so no static API key lives in client config files; `DOORKING_API_KEY` (`dkg_...`) remains an optional fallback that takes precedence when set.
 
 <Visibility for="agents">
 
-Stdio transport invariants (`src/index.ts`, `src/logger.ts`, `eslint.config.mjs`):
+Stdio transport and CLI invariants (`src/index.ts`, `src/cli.ts`, `src/auth-store.ts`, `src/oauth-client.ts`, `src/token-provider.ts`, `src/logger.ts`):
 
-- `stdout` is strictly reserved for MCP JSON-RPC frames over `StdioServerTransport`.
-- ESLint blocks `console.log` (and all `console.*` except `warn`/`error`) and any `process.stdout` member access across `src/**/*.ts`.
-- `src/logger.ts` writes all log lines exclusively via `process.stderr.write` with token redaction (`dk[msrg]_...` -> `dk[redacted]`).
-- If `DOORKING_API_KEY` is missing or blank, `src/index.ts` logs to stderr and exits with code `1`.
-- Graceful shutdown handles `SIGINT` and `SIGTERM`, closing both `transport` and `server` before exiting `0`.
+- `stdout` is strictly reserved for MCP JSON-RPC frames over `StdioServerTransport`. Only `src/cli.ts` (`login`, `logout`, `status`, `--help`, `--version`) writes to `process.stdout`; all server logs go to `stderr` via `src/logger.ts` with token redaction (`dk[msrg]_...` -> `dk[redacted]`).
+- Credential precedence: non-empty `DOORKING_API_KEY` (`StaticTokenProvider`) overrides the OAuth credential store; otherwise `src/index.ts` loads the origin record via `validateStdioDestination()` and `getOriginCredential()`.
+- Store path precedence: `DOORKING_MCP_CREDENTIALS_FILE` (resolved against cwd; `~` taken literally) > Windows `%APPDATA%\doorking-mcp\credentials.json` (fallback `~/AppData/Roaming/doorking-mcp/credentials.json`) > POSIX `${XDG_CONFIG_HOME:-~/.config}/doorking-mcp/credentials.json` (`XDG_CONFIG_HOME` used only if absolute).
+- Security & locking: `0600` regular file inside a `0700` directory; fails closed on symlinks, insecure POSIX mode (`mode & 0o077 !== 0`), corrupt JSON, or origin mismatch. Updates serialize across processes via an OS-released `node:sqlite` `BEGIN IMMEDIATE` lock at `<store>.lock.sqlite` (no age-based lock stealing; 50–200 ms jittered retry, 25 s default timeout).
+- OAuth policy resolution: startup and `status --verify` call `GET /api/session` with `X-Doorking-Mcp-Origin` (`resolveLiveOAuthSession()`); an invalid first probe triggers one forced refresh (capturing `failedToken`) and one re-probe before failing closed. Live `mcpGrant`, `authClass`, and `isResidentOnly` feed `deriveMcpPolicy()`.
+- Internal-only origin header: `api/` only honors `X-Doorking-Mcp-Origin` on internal requests (loopback or private Docker network). Pairing `DOORKING_MCP_ORIGIN` with a different external HTTPS `DOORKING_API_URL` fails closed unless routed over an internal hop.
+- Graceful shutdown handles `SIGINT` and `SIGTERM`, aborting queued SQLite lock waits while allowing an already-sent refresh-and-save to finish before exiting `0`.
 
 </Visibility>
 
-## How Stdio Mode Works
+## CLI Subcommands
 
-1. `loadStdioConfig()` validates `DOORKING_API_URL`, `DOORKING_API_KEY`, `DOORKING_DEFAULT_GATE`, `DOORKING_ALLOW_WRITES`, and `DOORKING_ALLOW_PHYSICAL`.
-2. A `DoorkingApiClient` is constructed with the bearer token and optional default gate (`20_000` ms request timeout).
-3. `createDoorkingMcpServer()` registers tools, resources, and prompts using `allowRead: true` plus your configured write and physical flags.
-4. `StdioServerTransport` attaches to stdin/stdout. All diagnostic logs go to stderr:
+`doorking-mcp` handles OAuth lifecycle commands when invoked with a subcommand; with no arguments, it starts the MCP server over `stdio`.
 
-```text
-[doorking-mcp:stdio] INFO Running on stdio -> https://gate.example.com (writes=false, physical=false)
-```
+| Command                  | Flags                                                                                            | Purpose                                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `doorking-mcp`           | _(none)_                                                                                         | Start the MCP server over `stdio`.                                                                               |
+| `doorking-mcp login`     | `--url <url>`, `--scopes <scopes>`, `--writes`, `--physical`, `--device`, `--client-name <name>` | Run OAuth 2.1 loopback PKCE S256 (or automatic/forced RFC 8628 Device Flow) and save tokens in the `0600` store. |
+| `doorking-mcp logout`    | `--url <url>` or `--all`                                                                         | Revoke via RFC 7009 and remove stored credentials. Keeps the local record and exits `1` if revocation fails.     |
+| `doorking-mcp status`    | `--url <url>`, `--verify`, `--json`                                                              | Inspect stored origin records without printing raw tokens. `--verify` probes live policy via `GET /api/session`. |
+| `doorking-mcp --help`    | `-h`                                                                                             | Print CLI usage.                                                                                                 |
+| `doorking-mcp --version` | `-v`                                                                                             | Print the package version.                                                                                       |
 
-## Credential Behavior in Stdio Mode
+By default, `login` requests `doorking:read doorking:portal`. Passing `--writes` (or setting `DOORKING_ALLOW_WRITES=true`) adds `doorking:stage`, and `--physical` (or `DOORKING_ALLOW_PHYSICAL=true`) adds `doorking:physical`. Passing `--scopes` overrides `--writes` and `--physical` with an explicit space-separated subset of `doorking:read`, `doorking:portal`, `doorking:stage`, and `doorking:physical`. `--client-name` defaults to `"DoorKing MCP CLI"`.
 
-Stdio mode accepts either a per-gate API key (`dkg_...`) or an MCP access token (`dkm_...`):
+<Tip>
+  On headless Linux hosts (no `DISPLAY` or `WAYLAND_DISPLAY`), SSH sessions (`SSH_CONNECTION`,
+  `SSH_CLIENT`, or `SSH_TTY`), or when opening a local browser fails, `doorking-mcp login`
+  automatically falls back to RFC 8628 Device Flow if the server advertises
+  `device_authorization_endpoint`. Pass `--device` to force Device Flow directly.
+</Tip>
 
-- **Per-gate API key (`dkg_...`):** `client.isGateApiKey` is `true`. `list_gates` resolves the single gate from `DOORKING_DEFAULT_GATE` or `GET /api/key-info`. User-session-only tools (`list_portal_requests`, `review_portal_request`) are **not registered**.
-- **User/MCP token (`dkm_...`):** `client.isGateApiKey` is `false`. `list_gates` calls `GET /api/gates`, and `list_portal_requests` / `review_portal_request` are registered when their tier flag is enabled.
-
-<Note>
-  Stdio mode does not pass `grantedRelays` or `allowResidentActivity` into `McpPolicy`, so the 3
-  resident entrance tools (`list_my_gate_entrances`, `open_my_gate`, `get_my_recent_activity`) are
-  only registered in OAuth Streamable HTTP sessions that grant `doorking:portal`.
-</Note>
-
-## Smoke Testing Locally
-
-Run the server directly with a scoped read-only key and inspect stderr (never pipe diagnostic expectations to stdout):
+## Sign In and Verify
 
 ```bash
-DOORKING_API_URL=https://gate.example.com \
-DOORKING_API_KEY=dkg_your_scoped_api_key \
-DOORKING_ALLOW_WRITES=false \
-DOORKING_ALLOW_PHYSICAL=false \
-doorking-mcp
+# Desktop login (loopback PKCE S256; falls back to Device Flow when headless)
+doorking-mcp login --url https://gate.example.com
+
+# Request staging scope as well
+doorking-mcp login --url https://gate.example.com --writes
+
+# Force headless RFC 8628 Device Flow
+doorking-mcp login --url https://gate.example.com --device
+
+# Confirm stored credentials and live session policy
+doorking-mcp status --verify
 ```
 
-Press `Ctrl+C` (`SIGINT`) to confirm clean shutdown on stderr.
+`login` performs strict RFC 8414 discovery (`/.well-known/oauth-authorization-server` with exact `issuer === origin` and `redirect: 'error'`), registers a fresh RFC 7591 public client (`token_endpoint_auth_method: 'none'`), and saves the token record atomically. If replacing an existing origin record (or if saving the new record fails), it best-effort revokes the superseded grant.
+
+## Credential Store & Cross-Process Locking
+
+Credentials are stored per canonical lowercase origin in a `0600` JSON file (schema `version: 1`) inside a `0700` directory:
+
+1. `DOORKING_MCP_CREDENTIALS_FILE` (resolved against cwd; `~` is taken literally)
+2. Windows: `%APPDATA%\doorking-mcp\credentials.json` (fallback `~/AppData/Roaming/doorking-mcp/credentials.json`)
+3. POSIX: `${XDG_CONFIG_HOME:-~/.config}/doorking-mcp/credentials.json` (uses `XDG_CONFIG_HOME` only when absolute)
+
+Concurrent `stdio` processes and CLI commands coordinate through a sibling SQLite lock file (`<store>.lock.sqlite`) using `node:sqlite` `BEGIN IMMEDIATE`. Because the operating system releases the SQLite lock automatically when a holder exits (including `SIGKILL`), there is no age-based lock stealing. Waiters retry with 50–200 ms jitter up to 25 s.
+
+When an access token is within 60 s of expiry (or after an HTTP `401` or invalid `/api/session` probe), `OAuthTokenProvider` acquires the lock, double-checks disk to adopt a token already refreshed by another process, or rotates `dkm_`/`dkr_` tokens once. On HTTP `400 invalid_grant`, it compare-and-clears the stored record (removing it only if disk still holds the exact refresh token sent), best-effort revokes it after unlocking, and throws `OAuthReauthRequiredError`. If a different `login` replaced `clientId` or removed the record while `stdio` was running, it raises `OAuthCredentialsChangedError` so you can restart the MCP client.
+
+## `DOORKING_MCP_ORIGIN` & Internal Routing
+
+When `DOORKING_API_URL` points to an internal loopback address (for example `http://127.0.0.1:8080`) while your OAuth credentials belong to `https://gate.example.com`, set `DOORKING_MCP_ORIGIN=https://gate.example.com`. It selects both the credential-store key and the `X-Doorking-Mcp-Origin` header sent to `doorking-api`.
+
+<Warning>
+  `doorking-api` only honors `X-Doorking-Mcp-Origin` on internal requests (loopback or private
+  Docker network). Pairing `DOORKING_MCP_ORIGIN` with a different external HTTPS `DOORKING_API_URL`
+  fails closed unless routed over an internal hop.
+</Warning>
+
+## Static `DOORKING_API_KEY` Fallback
+
+If `DOORKING_API_KEY` is non-empty, `stdio` skips the OAuth credential store and uses `StaticTokenProvider`:
+
+- **Per-gate API key (`dkg_...`):** `isGateApiKey` is `true`. `list_gates` resolves the single gate from `DOORKING_DEFAULT_GATE` or `GET /api/key-info`. User-session-only tools (`list_portal_requests`, `review_portal_request`) and resident entrance tools are **not registered**.
+- **Manually supplied `dkm_...` token:** `isGateApiKey` is `false`. `list_gates` calls `GET /api/gates`, and `list_portal_requests` / `review_portal_request` register when their tier flag is enabled. No automatic token refresh runs in this mode.
 
 ## Troubleshooting
 
-- **`Set DOORKING_API_KEY (dkg_... or dkm_...)` and exit code `1`:** Ensure the client passes `DOORKING_API_KEY` inside its `env` block.
-- **`Multiple gates available ... pass the "phone" parameter`:** Set `DOORKING_DEFAULT_GATE` to digits only (for example `5550100100`) or pass `phone` explicitly in tool calls.
-- **Malformed JSON-RPC errors in the client:** Check whether a shell profile or wrapper script prints a banner to stdout before launching `doorking-mcp`.
+- **`No credentials for <origin>. Run "doorking-mcp login --url <origin>" or set DOORKING_API_KEY.`:** Sign in with `doorking-mcp login --url <origin>`, or set `DOORKING_API_KEY` for static fallback mode.
+- **`insecure permissions` error on the credential or lock file:** Restrict permissions with `chmod 600 <path>`. Symlinks and non-regular files are refused.
+- **`OAuth credentials ... changed on disk`:** Re-running `login` or `logout` replaced or removed the grant while `stdio` was running. Restart your MCP client to reload tools for the new grant.
+- **Malformed JSON-RPC errors in the client:** Ensure no shell profile or wrapper script writes banners to `stdout` before launching `doorking-mcp`.

@@ -12,12 +12,12 @@ The server never connects directly to PostgreSQL, DKS Cloud SOAP, direct TCP/RS-
 Core invariants for AI agents working with DoorKing MCP:
 
 - Stateless REST proxy only: every tool call, resource read, and bearer verification delegates to `DOORKING_API_URL`.
-- Staff flags only: `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` default to `false` and gate **staff** tools only. In Streamable HTTP mode, staff tools also require the matching OAuth scope (`doorking:stage` / `doorking:physical`); in stdio mode, they are governed by those flags plus the configured API key's permissions (no HTTP OAuth scope check).
-- Resident `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false`.
+- Staff flags only: `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` default to `false` and gate **staff** tools only. Both Streamable HTTP and OAuth-backed `stdio` intersect live `mcpGrant` scopes (`doorking:stage` / `doorking:physical`) via `deriveMcpPolicy()` with those flags; static `DOORKING_API_KEY` (`dkg_`) `stdio` mode uses those flags plus the API key's server-side permissions.
+- Resident `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false` (in Streamable HTTP and OAuth `stdio` modes).
 - Working-copy edits (`upsert_directory_entry`, `delete_directory_entry`, `update_board_setting_draft`, `discard_working_copy_changes`) modify staged server state only and never contact physical gate hardware.
 - Gate preference edits (`update_gate_preferences`) save immediately on the server, never contact physical gate hardware, and are not undone by `discard_working_copy_changes` (changing `gateConfig.areaCodes` also converts the local working copy; `tracker` switches immediately change openable relays and send the active command relay's strike time as `0` on the next send).
 - Physical staff tools (`send_to_gate`, `pulse_gate_relay`) require explicit opt-in. `send_to_gate` requires `expectedDiffHash` from `preview_pending_changes` and never accepts `forceOverwrite`.
-- Stdio framing invariant: `src/index.ts` reserves stdout strictly for MCP JSON-RPC frames and logs only to stderr via `src/logger.ts`.
+- Stdio framing invariant: `src/index.ts` reserves stdout strictly for MCP JSON-RPC frames and logs only to stderr via `src/logger.ts`; only `src/cli.ts` (`login`, `logout`, `status`, `--help`, `--version`) writes to stdout.
 - Never log, echo, or commit `dkg_`, `dkm_`, `dkr_`, or `dks_` token values.
 
 </Visibility>
@@ -27,7 +27,7 @@ Core invariants for AI agents working with DoorKing MCP:
 DoorKing MCP separates discovery, staged edits, and physical hardware actions across credential types, OAuth scopes, and operator flags:
 
 - **Role-isolated toolsets:** Resident-only accounts and `social_resident` sessions receive only authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`, and optional `get_my_recent_activity`) — never staff tools or keypad entry codes.
-- **Staff tools read-only by default:** `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` gate **staff** tools only. In Streamable HTTP mode, staff staging and physical tools also require the matching OAuth scope (`doorking:stage` / `doorking:physical`). In stdio mode, they are controlled by those flags plus the configured API key's permissions (no HTTP OAuth scope check). Resident `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false`.
+- **Staff tools read-only by default:** `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` gate **staff** tools only. Both Streamable HTTP and OAuth-backed `stdio` intersect live `mcpGrant` scopes (`doorking:stage` / `doorking:physical`) with those flags. Static `DOORKING_API_KEY` (`dkg_`) `stdio` mode relies on those flags plus the API key's server-side permissions. Resident `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false`.
 - **Masked PII by default:** Directory searches, change history, pending diffs, and portal request payloads mask phone numbers, keypad entry codes, and DoorKing 1812 `access_code` device numbers unless explicitly requested on supported single-item or preview calls.
 - **API-first capabilities:** `list_gates` strips admin-only link fields (`netHost`, `netPort`, `serialDevice`, `serialBaud`, `dksPhone`, `bridgeDevice`) and normalizes server-published `GateCapabilities` fail-closed.
 - **Board-family awareness:** The same tools work across Series 30 (`1833`, `1834`, `1835`, `1837`, `1838`), Series 4E (`1803PC`, `1815`, `1817`, `1818`), and Series 1812 gates. Live relay control and server-initiated sync honor `capabilities.liveRelays` and `capabilities.serverInitiated`.
@@ -36,8 +36,8 @@ DoorKing MCP separates discovery, staged edits, and physical hardware actions ac
 
 <Columns cols={2}>
   <Card title="Local stdio" icon="terminal" href="/transports/stdio">
-    Run `doorking-mcp` directly from Claude Desktop, Cursor, VS Code, or other desktop MCP clients
-    using a scoped `dkg_` or `dkm_` bearer key.
+    Run `doorking-mcp login` (loopback PKCE S256 or RFC 8628 Device Flow) for zero-secret desktop
+    access, or fall back to a scoped `dkg_` API key.
   </Card>
   <Card title="Streamable HTTP" icon="globe" href="/transports/streamable-http">
     Run `doorking-mcp-http` behind your reverse proxy with OAuth 2.1 + PKCE, RFC 9728 metadata, and
@@ -52,7 +52,7 @@ DoorKing MCP separates discovery, staged edits, and physical hardware actions ac
     Install from GitHub Packages, GHCR Docker images, or source.
   </Card>
   <Card title="Configuration" icon="sliders-horizontal" href="/configuration">
-    All 11 environment variables split by stdio and Streamable HTTP.
+    All 13 environment variables split by stdio and Streamable HTTP.
   </Card>
   <Card title="Tools (29)" icon="wrench" href="/tools/resident">
     Resident (3), staff read (17), staff staging (7), and physical (2) tools.

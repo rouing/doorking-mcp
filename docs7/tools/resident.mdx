@@ -3,7 +3,7 @@ title: 'Resident Entrance Tools'
 description: 'Reference for the 3 resident and authorized-entrance MCP tools gated by doorking:portal and per-relay mcpGrant.'
 ---
 
-The 3 resident tools live in `src/tools/resident.ts` and are registered strictly for OAuth Streamable HTTP sessions that carry the `doorking:portal` scope and matching `mcpGrant` permissions. They never expose keypad entry codes, staff tools, or admin link fields.
+The 3 resident tools live in `src/tools/resident.ts` and are registered strictly for OAuth sessions (Streamable HTTP or OAuth-backed `stdio`) that carry the `doorking:portal` scope and matching `mcpGrant` permissions. They never expose keypad entry codes, staff tools, or admin link fields.
 
 ## Runtime Registration Rules
 
@@ -14,9 +14,10 @@ The 3 resident tools live in `src/tools/resident.ts` and are registered strictly
 | `get_my_recent_activity` | `doorking:portal` scope is active **and** `mcpGrant.allowActivity === true`.                                    |
 
 <Info>
-  In `stdio` mode, `grantedRelays` and `allowResidentActivity` are not set, so none of these 3 tools
-  are registered. Resident-only accounts and `social_resident` sessions in Streamable HTTP receive
-  **only** these tools (staff tools are never registered).
+  Static `DOORKING_API_KEY` `stdio` mode does not set `grantedRelays` or `allowResidentActivity`, so
+  none of these 3 tools are registered there. OAuth-backed `stdio` (`doorking-mcp login`) and
+  Streamable HTTP both resolve live `mcpGrant` via `deriveMcpPolicy()`; resident-only accounts and
+  `social_resident` sessions receive **only** these tools (staff tools are never registered).
 </Info>
 
 <Warning>

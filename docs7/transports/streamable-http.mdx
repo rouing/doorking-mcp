@@ -10,6 +10,8 @@ The Streamable HTTP transport (`src/http.ts`, binary `doorking-mcp-http`) runs a
 Streamable HTTP transport invariants (`src/http.ts`, `src/hosts.ts`):
 
 - Bearer auth runs on `POST /mcp`, `GET /mcp`, and `DELETE /mcp` with zero verify cache; `verifyBearerToken()` enforces exact `expectedResource` (`<requestOrigin>/mcp`) and returns RFC 6750/9728 `WWW-Authenticate` challenges on failure.
+- MCP 2026-07-28 `Origin` validation runs on `OPTIONS`, `POST`, `GET`, and `DELETE /mcp`: missing `Origin` is allowed (non-browser clients), while present `Origin` must be an exact `https://` or loopback `http://` origin (rejecting `null`, malformed URLs, or path/trailing-slash mismatches with `403` JSON-RPC `-32000`).
+- CORS on `/mcp` exposes `WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version`. `OPTIONS /mcp` returns `204` reflecting `Access-Control-Request-Headers` with `Vary: Access-Control-Request-Headers` and `Access-Control-Max-Age: 600`.
 - `HostRegistry` validates `req.headers.host` directly (never `req.hostname` or `X-Forwarded-Host`) against `MCP_ALLOWED_HOSTS` plus verified custom domains from `GET /internal/allowed-hosts`.
 - When `MCP_TRUST_PROXY` is unset, Express enables `trust proxy = 1` only on loopback binds (`127.0.0.1`, `::1`, `[::1]`); set `MCP_TRUST_PROXY=true` explicitly behind a reverse proxy on `0.0.0.0`.
 - Stateless routing only: `POST /mcp` handles MCP requests, `GET /mcp` returns `405`, and `DELETE /mcp` returns `200` `{ "ok": true }`. Keep `/internal/*` returning `404` publicly and disable proxy response buffering for `/mcp`.
@@ -20,14 +22,15 @@ Streamable HTTP transport invariants (`src/http.ts`, `src/hosts.ts`):
 
 Every route passes through `HostRegistry` validation (`req.headers.host` directly — never `req.hostname` or `X-Forwarded-Host`) and `createRequestLogger()` (stderr only, stripping query strings, collapsing `/oauth/consent/:id`, and redacting `dk[msrg]_` tokens).
 
-| Method                   | Path                                        | Auth            | Behavior                                                                                                               |
-| ------------------------ | ------------------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `GET`                    | `/mcp/health`                               | None            | Returns `{ "ok": true, "version": "<package version>" }`. Used by Docker `HEALTHCHECK`.                                |
-| `GET`, `HEAD`, `OPTIONS` | `/.well-known/oauth-protected-resource`     | None (CORS `*`) | RFC 9728 Protected Resource Metadata derived from the validated request origin. Other methods return `405`.            |
-| `GET`, `HEAD`, `OPTIONS` | `/.well-known/oauth-protected-resource/mcp` | None (CORS `*`) | Path-qualified RFC 9728 Protected Resource Metadata for `/mcp`.                                                        |
-| `POST`                   | `/mcp`                                      | Bearer token    | Stateless Streamable HTTP MCP handler. Invalid or missing tokens return an RFC 6750/9728 `WWW-Authenticate` challenge. |
-| `GET`                    | `/mcp`                                      | Bearer token    | Returns `405` instructing callers to use `POST /mcp` for stateless requests.                                           |
-| `DELETE`                 | `/mcp`                                      | Bearer token    | Stateless acknowledgment returning `200` `{ "ok": true }`.                                                             |
+| Method                   | Path                                        | Auth                  | Behavior                                                                                                                           |
+| ------------------------ | ------------------------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`                    | `/mcp/health`                               | None                  | Returns `{ "ok": true, "version": "<package version>" }`. Used by Docker `HEALTHCHECK`.                                            |
+| `GET`, `HEAD`, `OPTIONS` | `/.well-known/oauth-protected-resource`     | None (CORS `*`)       | RFC 9728 Protected Resource Metadata derived from the validated request origin. Other methods return `405`.                        |
+| `GET`, `HEAD`, `OPTIONS` | `/.well-known/oauth-protected-resource/mcp` | None (CORS `*`)       | Path-qualified RFC 9728 Protected Resource Metadata for `/mcp`.                                                                    |
+| `OPTIONS`                | `/mcp`                                      | None (Origin-checked) | CORS preflight returning `204`, reflecting `Access-Control-Request-Headers` (+ `Vary`), and setting `Access-Control-Max-Age: 600`. |
+| `POST`                   | `/mcp`                                      | Bearer token          | Stateless Streamable HTTP MCP handler. Invalid or missing tokens return an RFC 6750/9728 `WWW-Authenticate` challenge.             |
+| `GET`                    | `/mcp`                                      | Bearer token          | Returns `405` instructing callers to use `POST /mcp` for stateless requests.                                                       |
+| `DELETE`                 | `/mcp`                                      | Bearer token          | Stateless acknowledgment returning `200` `{ "ok": true }`.                                                                         |
 
 ## Reverse-Proxy Routing Split
 
@@ -42,7 +45,8 @@ Expose `doorking-api` and `doorking-mcp-http` on the **same public origin** so O
 ## Request & Error Handling
 
 - **JSON body parsing:** `express.json({ inflate: false })` rejects compressed request bodies.
-- **Host failures:** Missing or disallowed `Host` headers return `403` with JSON-RPC error code `-32000`.
+- **Host & Origin failures:** Missing or disallowed `Host` headers, or non-HTTPS / non-loopback / `null` `Origin` headers on `/mcp`, return `403` with JSON-RPC error code `-32000`.
+- **CORS preflight & exposed headers:** `/mcp` sets `Access-Control-Allow-Origin: *` and `Access-Control-Expose-Headers: WWW-Authenticate, Mcp-Session-Id, MCP-Protocol-Version`. `OPTIONS /mcp` returns `204` with `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`, reflects `Access-Control-Request-Headers` with `Vary: Access-Control-Request-Headers` (or defaults to `Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, Last-Event-ID`), and sets `Access-Control-Max-Age: 600`. Both `/.well-known/oauth-protected-resource` routes likewise reflect `Access-Control-Request-Headers` with `Vary` on `OPTIONS` `204`.
 - **Proxy trust:** When `MCP_TRUST_PROXY` is unset, `src/http.ts` enables `app.set('trust proxy', 1)` only when `MCP_HOST` is loopback (`127.0.0.1`, `::1`, `[::1]`). Set `MCP_TRUST_PROXY=true` explicitly when binding `0.0.0.0` behind a proxy.
 - **Error middleware:** Express 5 error middleware preserves `4xx` body-parser errors and hides internal details behind `500` `{ "error": "Internal server error" }`.
 - **Metadata icons:** For each request, `createDoorkingMcpServer()` receives `websiteUrl: reqOrigin` and optional `iconUrl: opts.iconUrl`.

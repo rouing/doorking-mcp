@@ -3,14 +3,37 @@ title: 'Cursor & VS Code'
 description: 'Configure Cursor and VS Code MCP integrations for DoorKing Gate Manager over stdio or Streamable HTTP.'
 ---
 
-Both Cursor and VS Code support DoorKing MCP over local `stdio` (`doorking-mcp`) and remote Streamable HTTP (`https://gate.example.com/mcp`).
+Both Cursor and VS Code support DoorKing MCP over local `stdio` (`doorking-mcp` with `doorking-mcp login` or optional `DOORKING_API_KEY`) and remote Streamable HTTP (`https://gate.example.com/mcp`).
+
+For local `stdio` without static secrets, sign in once first:
+
+```bash
+doorking-mcp login --url https://gate.example.com   # add --device on headless/SSH hosts
+```
 
 ## Cursor
 
 Add the server to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (workspace):
 
 <Tabs>
-  <Tab title="Local stdio">
+  <Tab title="Local stdio (OAuth)">
+    ```json
+    {
+      "mcpServers": {
+        "doorking": {
+          "command": "doorking-mcp",
+          "env": {
+            "DOORKING_API_URL": "https://gate.example.com",
+            "DOORKING_DEFAULT_GATE": "5550100100",
+            "DOORKING_ALLOW_WRITES": "false",
+            "DOORKING_ALLOW_PHYSICAL": "false"
+          }
+        }
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Local stdio (API key fallback)">
     ```json
     {
       "mcpServers": {
@@ -43,10 +66,28 @@ Add the server to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (workspace
 
 ## VS Code
 
-Add the server to `.vscode/mcp.json` (or your user MCP settings). For `stdio`, use an input prompt so you never commit a `DOORKING_API_KEY` into a repository:
+Add the server to `.vscode/mcp.json` (or your user MCP settings). Omit `DOORKING_API_KEY` when using `doorking-mcp login`, or use an input prompt if you fall back to a static key:
 
 <Tabs>
-  <Tab title="Local stdio (with input secret)">
+  <Tab title="Local stdio (OAuth)">
+    ```json
+    {
+      "servers": {
+        "doorking": {
+          "type": "stdio",
+          "command": "doorking-mcp",
+          "env": {
+            "DOORKING_API_URL": "https://gate.example.com",
+            "DOORKING_DEFAULT_GATE": "5550100100",
+            "DOORKING_ALLOW_WRITES": "false",
+            "DOORKING_ALLOW_PHYSICAL": "false"
+          }
+        }
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Local stdio (API key fallback)">
     ```json
     {
       "inputs": [
