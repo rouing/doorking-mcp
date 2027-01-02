@@ -15,6 +15,7 @@ Core invariants for AI agents working with DoorKing MCP:
 - Staff flags only: `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` default to `false` and gate **staff** tools only. In Streamable HTTP mode, staff tools also require the matching OAuth scope (`doorking:stage` / `doorking:physical`); in stdio mode, they are governed by those flags plus the configured API key's permissions (no HTTP OAuth scope check).
 - Resident `open_my_gate` is governed only by `doorking:portal` plus per-relay user OAuth consent (`grantedRelays`) and remains available even when `DOORKING_ALLOW_PHYSICAL=false`.
 - Working-copy edits (`upsert_directory_entry`, `delete_directory_entry`, `update_board_setting_draft`, `discard_working_copy_changes`) modify staged server state only and never contact physical gate hardware.
+- Gate preference edits (`update_gate_preferences`) save immediately on the server, never contact physical gate hardware, and are not undone by `discard_working_copy_changes` (changing `gateConfig.areaCodes` also converts the local working copy; `tracker` switches immediately change openable relays and send the active command relay's strike time as `0` on the next send).
 - Physical staff tools (`send_to_gate`, `pulse_gate_relay`) require explicit opt-in. `send_to_gate` requires `expectedDiffHash` from `preview_pending_changes` and never accepts `forceOverwrite`.
 - Stdio framing invariant: `src/index.ts` reserves stdout strictly for MCP JSON-RPC frames and logs only to stderr via `src/logger.ts`.
 - Never log, echo, or commit `dkg_`, `dkm_`, `dkr_`, or `dks_` token values.
@@ -53,11 +54,11 @@ DoorKing MCP separates discovery, staged edits, and physical hardware actions ac
   <Card title="Configuration" icon="sliders-horizontal" href="/configuration">
     All 11 environment variables split by stdio and Streamable HTTP.
   </Card>
-  <Card title="Tools (27)" icon="wrench" href="/tools/resident">
-    Resident (3), staff read (16), staff staging (6), and physical (2) tools.
+  <Card title="Tools (29)" icon="wrench" href="/tools/resident">
+    Resident (3), staff read (17), staff staging (7), and physical (2) tools.
   </Card>
   <Card title="Resources & Prompts" icon="database" href="/resources">
-    1 static `doorking://gates` resource, 4 URI templates, and 4 prompts.
+    1 static `doorking://gates` resource, 5 URI templates, and 4 prompts.
   </Card>
   <Card title="OAuth & Scopes" icon="shield-check" href="/security/oauth-and-scopes">
     2-step consent, per-relay grants, origin binding, and revocation.

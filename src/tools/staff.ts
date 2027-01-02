@@ -1,7 +1,7 @@
 /**
  * @module tools/staff
  *
- * Staff MCP tools: Tier 0 (read-only), Tier 1 (reversible working-copy staging), and Tier 2 (guarded physical actions).
+ * Staff MCP tools: Tier 0 (read-only), Tier 1 (working-copy staging, immediate preference saves, and pulls), and Tier 2 (guarded physical actions).
  */
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
@@ -11,6 +11,7 @@ import {
   WRITES_1812_DISABLED,
   type CloudConflictItem,
   type CloudRecoveryAction,
+  type GatePrefsPatch,
   type HistoryEvent,
   type Job,
   type JobErrorCode,
@@ -41,6 +42,7 @@ import {
   boardFirmwareHints,
   directoryCodeField,
   fetchPendingDiff,
+  formatGatePrefs,
   formatSettingRow,
   hasPendingPreview,
   parseIsoDatetime,
@@ -592,7 +594,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'Preview unsent working-copy changes',
       description:
-        'Returns the exact human-readable diff between the local working copy and the last gate pull, any `sendBlockers` preventing send (including `CLOUD_OPERATION_FENCED`), `portalReconcilePending`, `nonBinaryPending`, `clockWarning` (when the next cloud send sets the board clock), `checkGateFirst` (when an unfinished DK Cloud send means the gate is read fresh first), `accountFenceUntil` (ISO-8601 expiry while an earlier send may still be running), plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
+        'Returns the exact human-readable diff between the local working copy and the last gate pull, any `sendBlockers` preventing send (including `CLOUD_OPERATION_FENCED`), `portalReconcilePending`, `nonBinaryPending`, `clockWarning` (when the next cloud send sets the board clock), `checkGateFirst` (when an unfinished DK Cloud send means the gate is read fresh first), `accountFenceUntil` (ISO-8601 expiry while an earlier send may still be running), optional dormancy `notes`, plus a `diffHash` required by `send_to_gate`. Entry codes, phones, and access_code device numbers are masked unless includeSensitive=true. Returns `hasPendingChanges: false` when clean.',
       inputSchema: z.object({
         phone: phoneField,
         includeSensitive: z
@@ -631,7 +633,7 @@ function registerReadOnlyStaffTools(
     {
       title: 'Get board settings',
       description:
-        'Reads DoorKing board settings (working copy vs last pulled gate value), optionally filtered by group.',
+        'Reads DoorKing board settings (working copy vs last pulled gate value), optionally filtered by group. Includes per-field `dormant` annotations and top-level dormancy `notes` when inactive stored values exist.',
       inputSchema: z.object({
         phone: phoneField,
         group: z
@@ -675,9 +677,26 @@ function registerReadOnlyStaffTools(
               }),
           boardInfo,
           ...(firmwareHints.length ? { firmwareHints } : {}),
+          ...(Array.isArray(data.notes) ? { notes: data.notes } : {}),
           count: fields.length,
           fields: fields.map(formatSettingRow),
         };
+      }),
+  );
+
+  server.registerTool(
+    'get_gate_preferences',
+    {
+      title: 'Get gate preferences',
+      description:
+        'Reads gate-scoped preferences (`tracker`, `features`, `gateConfig`, `relayLabels`, `deviceAssociation`, `residentPortal`, redacted `alerts` with `extraRecipientCount`, `revision`, and dormancy `notes`). Omits `adminPhone` and `alerts.extraRecipients` email addresses.',
+      inputSchema: z.object({ phone: phoneField }),
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    ({ phone }) =>
+      runTool(async () => {
+        const p = await client.resolveGate(phone);
+        return formatGatePrefs(p, await client.getPrefs(p));
       }),
   );
 
@@ -775,9 +794,7 @@ function registerReadOnlyStaffTools(
               client.gatePath(p, '/relays'),
             )
             .catch(rethrowLiveRelayError),
-          client
-            .request<{ relayLabels?: Record<string, string> }>('GET', client.gatePath(p, '/prefs'))
-            .catch(() => ({ relayLabels: {} })),
+          client.getPrefs(p).catch(() => ({ relayLabels: {} })),
         ]);
         const labels: Record<string, string> = prefs.relayLabels || {};
         return {
@@ -1117,6 +1134,114 @@ function registerStagingTools(server: McpServer, client: DoorkingApiClient): voi
           ...(typeof res.revision === 'string' ? { revision: res.revision } : {}),
           ...(!writesEnabled ? { writesDisabledNote: WRITES_1812_DISABLED } : {}),
           response: res,
+        };
+      }),
+  );
+
+  const nonEmptyGroup = (obj: Record<string, unknown>): boolean => Object.keys(obj).length > 0;
+  const nonEmptyGroupMsg = 'Provide at least one field inside this preference group.';
+
+  server.registerTool(
+    'update_gate_preferences',
+    {
+      title: 'Update gate preferences',
+      description:
+        'Saves gate-scoped preferences immediately on the server via PUT /api/gates/{phone}/prefs using the delegated 4-field allowlist (`tracker`, `features`, `gateConfig`, `relayLabels`). Never contacts physical gate hardware, and saved preferences are NOT undone by `discard_working_copy_changes`. Non-delegated fields (`adminPhone`, `alerts`, `residentPortal`, `requireStrongAdmin`, `deviceAssociation`) are rejected. Requires `expectedRevision` from `get_gate_preferences` or the `gate-prefs` resource (stale saves fail with 409 SETTINGS_CHANGED). Changing `tracker` immediately changes which relays can be opened and sends the active command relay (relay 1 or 2) with strike time `0` on the next send. Changing `gateConfig.areaCodes` ("10 Area Codes" <-> "255 Area Codes") saves the preference and converts the local working copy. On Series 1812 gates, `relayLabels` lives on the board image and sending `relayLabels` returns 409 Conflict (update `relay0Name`–`relay7Name` via `get_board_settings` and `update_board_setting_draft` instead).',
+      inputSchema: z.strictObject({
+        phone: phoneField,
+        expectedRevision: z
+          .string()
+          .trim()
+          .regex(
+            /^[0-9a-f]{64}$/,
+            'expectedRevision must be the 64-character hex revision from get_gate_preferences or the gate-prefs resource.',
+          )
+          .describe(
+            'Required 64-character hex revision returned by get_gate_preferences or the gate-prefs resource; pass the one you read so stale saves are refused with 409 SETTINGS_CHANGED.',
+          ),
+        tracker: z
+          .strictObject({
+            enabled: z.boolean().optional(),
+            tracker1: z.boolean().optional(),
+            tracker2: z.boolean().optional(),
+          })
+          .refine(nonEmptyGroup, nonEmptyGroupMsg)
+          .optional()
+          .describe(
+            'Tracker expansion switches (`enabled`, `tracker1` for relays 11–18, `tracker2` for relays 3–10). Partial updates merge onto saved switches, immediately change which relays can be opened, and send the active command relay (1 or 2) with strike time `0` on the next send.',
+          ),
+        features: z
+          .strictObject({
+            floors: z.boolean().optional(),
+            elevators: z.boolean().optional(),
+          })
+          .refine(nonEmptyGroup, nonEmptyGroupMsg)
+          .optional()
+          .describe('Gate UI feature flags (`floors`, `elevators`).'),
+        gateConfig: z
+          .strictObject({
+            siteName: z.string().trim().max(40).optional(),
+            memorySize: z.enum(['1000', '2000', '3000']).optional(),
+            areaCodes: z.enum(['10 Area Codes', '255 Area Codes']).optional(),
+            antiPassBack: z.enum(['Y', 'N']).optional(),
+            interface1816: z.enum(['Y', 'N']).optional(),
+          })
+          .refine(nonEmptyGroup, nonEmptyGroupMsg)
+          .optional()
+          .describe(
+            'Gate configuration (`siteName` max 40 chars, `memorySize`, `areaCodes`, `antiPassBack`, `interface1816`). Changing `areaCodes` saves the preference and converts the local working copy.',
+          ),
+        relayLabels: z
+          .record(
+            z.string().regex(/^(?:[0-9]|1[0-8])$/, 'Relay number must be an integer 0–18.'),
+            z.string().max(24),
+          )
+          .refine(nonEmptyGroup, nonEmptyGroupMsg)
+          .optional()
+          .describe(
+            'Relay number ("0"–"18") to label (max 24 chars, "" clears). Rejected with 409 Conflict on Series 1812 gates (use `get_board_settings` / `update_board_setting_draft` for 1812 relay names).',
+          ),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    ({ phone, expectedRevision, tracker, features, gateConfig, relayLabels }) =>
+      runTool(async () => {
+        const patch: GatePrefsPatch = {
+          expectedRevision,
+          ...(tracker !== undefined ? { tracker } : {}),
+          ...(features !== undefined ? { features } : {}),
+          ...(gateConfig !== undefined ? { gateConfig } : {}),
+          ...(relayLabels !== undefined ? { relayLabels } : {}),
+        };
+        const updatedFields = (
+          ['tracker', 'features', 'gateConfig', 'relayLabels'] as const
+        ).filter((key) => patch[key] !== undefined);
+        if (updatedFields.length === 0) {
+          throw new Error(
+            'Provide at least one preference field to update (tracker, features, gateConfig, or relayLabels).',
+          );
+        }
+        const p = await client.resolveGate(phone);
+        const res = await client.updatePrefs(p, patch).catch((err: unknown) => {
+          if (
+            err instanceof DoorkingApiError &&
+            err.status === 409 &&
+            err.code === 'SETTINGS_CHANGED'
+          ) {
+            throw new Error(
+              'Gate preferences changed since you read them. Read the preferences again with get_gate_preferences, then repeat your change.',
+            );
+          }
+          throw err;
+        });
+        return {
+          updatedFields,
+          ...formatGatePrefs(p, res),
         };
       }),
   );

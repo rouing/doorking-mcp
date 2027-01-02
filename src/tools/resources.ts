@@ -13,7 +13,12 @@ import type {
   SettingsReply,
 } from '../client.ts';
 import { maskEntryCode } from '../masking.ts';
-import { fetchPendingDiff, formatErrorMessage, formatSettingRow } from './common.ts';
+import {
+  fetchPendingDiff,
+  formatErrorMessage,
+  formatGatePrefs,
+  formatSettingRow,
+} from './common.ts';
 
 async function runResource<T>(uri: URL, fn: () => Promise<T>) {
   try {
@@ -137,8 +142,25 @@ export function registerResourcesAndPrompts(server: McpServer, client: DoorkingA
                 revisionNote:
                   'Server did not return a settings revision. Update the DoorKing API server before staging board setting changes.',
               }),
+          ...(Array.isArray(data.notes) ? { notes: data.notes } : {}),
           fields,
         };
+      }),
+  );
+
+  server.registerResource(
+    'gate-prefs',
+    new ResourceTemplate('doorking://gates/{phone}/prefs', { list: undefined }),
+    {
+      title: 'Gate Preferences',
+      description:
+        'Gate-scoped preferences (Tracker, features, gateConfig, relayLabels, deviceAssociation, residentPortal, redacted alerts, and dormancy notes). Omits adminPhone and extra alert email addresses.',
+      mimeType: 'application/json',
+    },
+    (uri, vars) =>
+      runResource(uri, async () => {
+        const p = await client.resolveGate(String(vars.phone || ''));
+        return formatGatePrefs(p, await client.getPrefs(p));
       }),
   );
 

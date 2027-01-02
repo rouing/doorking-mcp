@@ -10,7 +10,9 @@ import {
   LOCAL_SERIAL_SYNC_UNSUPPORTED,
   liveRelaysUnsupportedMessage,
   type BoardInfo,
+  type DormantNote,
   type GateInfo,
+  type GatePrefsResponse,
   type GateSettingRow,
   type SendBlocker,
   type SendPreview,
@@ -20,7 +22,7 @@ import { maskEntryCode, maskHistoryEvent } from '../masking.ts';
 export interface McpPolicy {
   /** Allow Tier 0 staff read-only tools, resources, and prompts. */
   allowRead: boolean;
-  /** Allow Tier 1 reversible working-copy edits, pulls, and portal request reviews (never touches physical board). */
+  /** Allow Tier 1 reversible working-copy edits, immediate server-side gate preference saves, pulls, and portal request reviews (never writes to the physical board). */
   allowWorkingCopyWrites: boolean;
   /** Allow Tier 2 physical actions (`send_to_gate` with diffHash + momentary `pulse_gate_relay`). Default: false. */
   allowPhysical: boolean;
@@ -148,6 +150,46 @@ export function formatSettingRow(f: GateSettingRow): Record<string, unknown> {
     ...(f.minFwRev !== undefined ? { minFwRev: f.minFwRev } : {}),
     ...(f.maxFwRev !== undefined ? { maxFwRev: f.maxFwRev } : {}),
     ...(f.help !== undefined ? { help: f.help } : {}),
+    ...(f.dormant !== undefined ? { dormant: f.dormant } : {}),
+  };
+}
+
+/**
+ * Projects gate preferences onto an explicit redacted field list shared by
+ * `get_gate_preferences`, `update_gate_preferences`, and `doorking://gates/{phone}/prefs`.
+ * Always omits `adminPhone` and `alerts.extraRecipients` email addresses (reporting `extraRecipientCount` instead).
+ */
+export function formatGatePrefs(phone: string, prefs: GatePrefsResponse): Record<string, unknown> {
+  const revision = prefs.revision?.trim() || null;
+  const tracker = prefs.tracker
+    ? {
+        enabled: prefs.tracker.enabled,
+        tracker1: prefs.tracker.tracker1,
+        tracker2: prefs.tracker.tracker2,
+      }
+    : undefined;
+  const alerts = prefs.alerts
+    ? {
+        repeatedDenied: prefs.alerts.repeatedDenied,
+        extraRecipientCount: prefs.alerts.extraRecipients?.length ?? 0,
+      }
+    : undefined;
+
+  return {
+    phone,
+    revision,
+    ...(!revision && {
+      revisionNote:
+        'Server did not return a preferences revision. Update the DoorKing API server before updating gate preferences.',
+    }),
+    tracker,
+    features: prefs.features,
+    gateConfig: prefs.gateConfig,
+    relayLabels: prefs.relayLabels,
+    deviceAssociation: prefs.deviceAssociation,
+    residentPortal: prefs.residentPortal,
+    alerts,
+    notes: prefs.notes ?? [],
   };
 }
 
@@ -166,6 +208,7 @@ export interface PendingDiffResult {
   accountFenceUntil?: string;
   changedBlocks: Record<string, number[]>;
   residentCounts?: number[];
+  notes?: DormantNote[];
   message?: string;
 }
 
@@ -222,6 +265,7 @@ export async function fetchPendingDiff(
       ...(accountFenceUntil ? { accountFenceUntil } : {}),
       changedBlocks,
       ...(preview.residentCounts !== undefined ? { residentCounts: preview.residentCounts } : {}),
+      ...(Array.isArray(preview.notes) ? { notes: preview.notes } : {}),
     };
   } catch (err) {
     if (err instanceof DoorkingApiError && err.status === 409) {

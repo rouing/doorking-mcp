@@ -51,6 +51,9 @@ export interface McpTestClient {
     arguments?: Record<string, unknown>;
   }) => Promise<RpcToolResult>;
   listResources: () => Promise<{ resources: Array<{ uri: string; name: string }> }>;
+  listResourceTemplates: () => Promise<{
+    resourceTemplates: Array<{ uriTemplate: string; name: string }>;
+  }>;
   readResource: (params: { uri: string }) => Promise<RpcResourceResult>;
   listPrompts: () => Promise<{ prompts: Array<{ name: string }> }>;
   getPrompt: (params: {
@@ -88,6 +91,10 @@ export function createMcpTestClient(factory: () => McpServer): McpTestClient {
     listTools: () => rpc<{ tools: RpcToolInfo[] }>('tools/list'),
     callTool: (params) => rpc<RpcToolResult>('tools/call', params),
     listResources: () => rpc<{ resources: Array<{ uri: string; name: string }> }>('resources/list'),
+    listResourceTemplates: () =>
+      rpc<{ resourceTemplates: Array<{ uriTemplate: string; name: string }> }>(
+        'resources/templates/list',
+      ),
     readResource: (params) => rpc<RpcResourceResult>('resources/read', params),
     listPrompts: () => rpc<{ prompts: Array<{ name: string }> }>('prompts/list'),
     getPrompt: (params) => rpc<RpcPromptResult>('prompts/get', params),

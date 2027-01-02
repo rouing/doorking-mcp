@@ -49,8 +49,8 @@ sequenceDiagram
 | Scope               | Policy Gate                                   | Granted Capabilities                                                                                                                                                                    |
 | ------------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `doorking:portal`   | Always advertised                             | Enables authorized entrance tools (`list_my_gate_entrances`, `open_my_gate`) when `mcpGrant.relays` is non-empty, plus `get_my_recent_activity` when `mcpGrant.allowActivity === true`. |
-| `doorking:read`     | Non-resident session                          | Enables 16 staff read-only tools (15 for `dkg_` API keys), 1 static resource, 4 resource templates, and 4 prompts.                                                                      |
-| `doorking:stage`    | Non-resident + `DOORKING_ALLOW_WRITES=true`   | Enables 6 working-copy staging and pull tools (5 for `dkg_` API keys). Working-copy edits stay on the server; `start_gate_pull` opens a read-only connection to the board.              |
+| `doorking:read`     | Non-resident session                          | Enables 17 staff read-only tools (16 for `dkg_` API keys), 1 static resource, 5 resource templates, and 4 prompts.                                                                      |
+| `doorking:stage`    | Non-resident + `DOORKING_ALLOW_WRITES=true`   | Enables 7 working-copy staging, preference, and pull tools (6 for `dkg_` API keys). Working-copy edits stay on the server; `start_gate_pull` opens a read-only connection to the board. |
 | `doorking:physical` | Non-resident + `DOORKING_ALLOW_PHYSICAL=true` | Enables `send_to_gate` (requires `expectedDiffHash`) and `pulse_gate_relay` (1–15 min auto-release or immediate release).                                                               |
 
 ## Per-Relay `mcpGrant` Structure

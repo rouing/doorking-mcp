@@ -23,12 +23,12 @@ Configuration parsing invariants from `src/config.ts` and `src/http.ts`:
 
 These 4 variables apply to both `doorking-mcp` (stdio) and `doorking-mcp-http` (Streamable HTTP):
 
-| Variable                  | Type          | Default                 | Description                                                                                                                 |
-| ------------------------- | ------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `DOORKING_API_URL`        | `http(s)` URL | `http://127.0.0.1:8080` | Base URL of the `doorking-api` REST server. Trailing slashes are trimmed.                                                   |
-| `DOORKING_DEFAULT_GATE`   | Digits only   | `""` (empty)            | Default gate phone number used when tool callers omit `phone`. Must match `/^\d*$/`.                                        |
-| `DOORKING_ALLOW_WRITES`   | Boolean       | `false`                 | Gates **staff** working-copy staging tools and pulls (`doorking:stage`). Accepts `1`, `true`, `yes`.                        |
-| `DOORKING_ALLOW_PHYSICAL` | Boolean       | `false`                 | Gates **staff** physical tools (`send_to_gate`, `pulse_gate_relay`; `doorking:physical`). Does **not** gate `open_my_gate`. |
+| Variable                  | Type          | Default                 | Description                                                                                                                                  |
+| ------------------------- | ------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DOORKING_API_URL`        | `http(s)` URL | `http://127.0.0.1:8080` | Base URL of the `doorking-api` REST server. Trailing slashes are trimmed.                                                                    |
+| `DOORKING_DEFAULT_GATE`   | Digits only   | `""` (empty)            | Default gate phone number used when tool callers omit `phone`. Must match `/^\d*$/`.                                                         |
+| `DOORKING_ALLOW_WRITES`   | Boolean       | `false`                 | Gates **staff** working-copy staging, immediate server-side gate preference saves, and pulls (`doorking:stage`). Accepts `1`, `true`, `yes`. |
+| `DOORKING_ALLOW_PHYSICAL` | Boolean       | `false`                 | Gates **staff** physical tools (`send_to_gate`, `pulse_gate_relay`; `doorking:physical`). Does **not** gate `open_my_gate`.                  |
 
 <Warning>
   `DOORKING_ALLOW_WRITES` and `DOORKING_ALLOW_PHYSICAL` gate **staff** tools only. In Streamable

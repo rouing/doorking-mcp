@@ -1,7 +1,7 @@
 /**
  * @module server
  *
- * DoorKing MCP Server: registers resident portal tools, Tier 0 (read-only), optional Tier 1 (working-copy staging),
+ * DoorKing MCP Server: registers resident portal tools, Tier 0 (read-only), optional Tier 1 (working-copy staging and preference saves),
  * optional Tier 2 (guarded physical gate) tools, read-only resources, and guided prompts — all backed by the REST API.
  */
 import { McpServer } from '@modelcontextprotocol/server';

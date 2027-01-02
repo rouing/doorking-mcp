@@ -1,20 +1,21 @@
 ---
 title: 'Staff Staging Tools'
-description: 'Reference for the 6 working-copy write and pull MCP tools gated by DOORKING_ALLOW_WRITES and doorking:stage.'
+description: 'Reference for the 7 working-copy write, preference, and pull MCP tools gated by DOORKING_ALLOW_WRITES and doorking:stage.'
 ---
 
-The 6 staging tools live in `registerStagingTools()` inside `src/tools/staff.ts`. They are registered only when `policy.allowWorkingCopyWrites` is `true`:
+The 7 staging tools live in `registerStagingTools()` inside `src/tools/staff.ts`. They are registered only when `policy.allowWorkingCopyWrites` is `true`:
 
 - **Stdio mode:** `DOORKING_ALLOW_WRITES=true`.
 - **Streamable HTTP mode:** Non-resident session **and** `DOORKING_ALLOW_WRITES=true` **and** OAuth scope `doorking:stage`.
 
-Additionally, `review_portal_request` is registered **only** when `client.isGateApiKey` is `false` (user OAuth or `dkm_` bearer tokens). Per-gate API keys (`dkg_...`) receive the other 5 staging tools.
+Additionally, `review_portal_request` is registered **only** when `client.isGateApiKey` is `false` (user OAuth or `dkm_` bearer tokens). Per-gate API keys (`dkg_...`) receive the other 6 staging tools.
 
 <Visibility for="agents">
 
 Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
 
 - Directory and board-setting edits (`upsert_directory_entry`, `delete_directory_entry`, `update_board_setting_draft`, `discard_working_copy_changes`) touch the **local working copy only** and NEVER transmit to physical gate hardware.
+- Gate preference edits (`update_gate_preferences`) save immediately on the server, NEVER transmit to physical gate hardware, and are **not** undone by `discard_working_copy_changes` (changing `gateConfig.areaCodes` also converts the local working copy).
 - On DoorKing 1812 gates where `dks.enable1812Writes` (env override `DKS_ENABLE_1812_WRITES`) is off on the API server, staging tools still succeed, and **only** `upsert_directory_entry` and `update_board_setting_draft` return `writesEnabled: false` alongside `writesDisabledNote`. Calling `send_to_gate` returns an MCP error (`isError: true`).
 - Upstream API failures return `isError: true` with text `DoorKing API error (<status>): <message>`. The status appears only in that text, not as a structured field.
 - `start_gate_pull` opens a read-only connection to the board requiring `capabilities.serverInitiated: true` (rejected on `local_serial` gates with Web Serial guidance). It returns immediately; poll `get_job_status` for completion.
@@ -22,16 +23,17 @@ Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
 
 </Visibility>
 
-## Tool Summary (6 Tools)
+## Tool Summary (7 Tools)
 
-| Tool                           | Destructive Hint                | Scope / Credential Notes                                                                                   |
-| ------------------------------ | ------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `upsert_directory_entry`       | `false`                         | Creates or updates a resident, vendor, or 1812 device-only slot in the working copy.                       |
-| `delete_directory_entry`       | `true`                          | Clears a directory code in the working copy (reversible until Send).                                       |
-| `update_board_setting_draft`   | `false`                         | Stages board setting key/value pairs in the working copy.                                                  |
-| `discard_working_copy_changes` | `true`                          | Resets unsent working-copy edits back to the last pulled gate snapshot.                                    |
-| `start_gate_pull`              | `false` (`openWorldHint: true`) | Starts an async pull (`residents` or `transactions`) over the gate's server connection.                    |
-| `review_portal_request`        | `false`                         | Approves (into working copy) or rejects a resident request. **User tokens only** (`!client.isGateApiKey`). |
+| Tool                           | Destructive Hint                | Scope / Credential Notes                                                                                                                         |
+| ------------------------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `upsert_directory_entry`       | `false`                         | Creates or updates a resident, vendor, or 1812 device-only slot in the working copy.                                                             |
+| `delete_directory_entry`       | `true`                          | Clears a directory code in the working copy (reversible until Send).                                                                             |
+| `update_board_setting_draft`   | `false`                         | Stages board setting key/value pairs in the working copy.                                                                                        |
+| `update_gate_preferences`      | `true`                          | Immediately overwrites delegated gate preferences (`tracker`, `features`, `gateConfig`, `relayLabels`) with revision CAS; not undone by discard. |
+| `discard_working_copy_changes` | `true`                          | Resets unsent working-copy edits back to the last pulled gate snapshot.                                                                          |
+| `start_gate_pull`              | `false` (`openWorldHint: true`) | Starts an async pull (`residents` or `transactions`) over the gate's server connection.                                                          |
+| `review_portal_request`        | `false`                         | Approves (into working copy) or rejects a resident request. **User tokens only** (`!client.isGateApiKey`).                                       |
 
 ## Detailed Parameters
 
@@ -61,6 +63,15 @@ Working-copy safety invariants (`src/tools/staff.ts`, `src/tools/common.ts`):
 - Supports `relay0EntryCodeRangeFrom`/`To`, `relay1EntryCodeRangeFrom`/`To`, and `relay2EntryCodeRangeFrom`/`To` with cross-field validation (both or neither, `From <= To`, no inclusive overlap across relays).
 - Returns `writesEnabled` and (when `false`) `writesDisabledNote`. Only `upsert_directory_entry` and `update_board_setting_draft` include these fields.
 - Returns an MCP error envelope (`isError: true`) with text content such as `DoorKing API error (409): ...` on board-profile refusals (clearing is allowed).
+
+### `update_gate_preferences`
+
+- **Parameters:** `phone?`, `expectedRevision` (required 64-character hex revision from `get_gate_preferences` or the `gate-prefs` resource), and one or more non-empty groups from the 4-field allowlist: `tracker`, `features`, `gateConfig` (`siteName` max 40 chars), `relayLabels` (`0`–`18`, max 24 chars, `""` clears).
+- Calls `PUT /api/gates/{phone}/prefs` and saves preferences **immediately on the server** (not undone by `discard_working_copy_changes`, and never contacts physical gate hardware). Stale saves fail with HTTP `409 SETTINGS_CHANGED` without overwriting; re-read `get_gate_preferences` before retrying.
+- Non-delegated fields (`adminPhone`, `alerts`, `residentPortal`, `requireStrongAdmin`, `deviceAssociation`) and empty preference groups (`{}`) are rejected.
+- Changing `tracker` switches immediately changes which relays can be opened and sends the active command relay (relay 1 or 2) with strike time `0` on the next send.
+- Changing `gateConfig.areaCodes` saves the preference **and** converts/rewrites the local working copy without sending to gate hardware.
+- On DoorKing 1812 gates, modifying `relayLabels` returns HTTP `409 Conflict` (use `get_board_settings` and `update_board_setting_draft` to edit `relay0Name`–`relay7Name`).
 
 ### `discard_working_copy_changes`
 

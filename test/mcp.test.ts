@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import ts from 'typescript';
 import { normalizeGateCapabilities as protocolNormalizeGateCapabilities } from '@rouing/doorking-protocol';
 import {
   BOARD_REVISION_LIVE_RELAYS_UNAVAILABLE_RESIDENT,
@@ -3164,6 +3165,7 @@ test('MCP tool HTTP routes match API MCP_SCOPE_ROUTES contract', (t) => {
         'DELETE /api/gates/:phone/residents/:code',
         'PUT /api/gates/:phone/residents/:code/note',
         'PUT /api/gates/:phone/settings',
+        'PUT /api/gates/:phone/prefs',
         'DELETE /api/gates/:phone/working-copy',
         'POST /api/gates/:phone/resident-requests/:id/review',
       ],
@@ -5403,4 +5405,580 @@ test('sendResult, checkGateFirst, accountFenceUntil, and CLOUD_OPERATION_FENCED 
     srv.close(() => closed.resolve());
     await closed.promise;
   }
+});
+
+test('Stage 3 M4: dormant setting annotations and notes[] pass through settings and send preview tools/resources', async () => {
+  const settingsRevision = 'a'.repeat(64);
+  const relay1Dormant = {
+    code: 'TRACKER_LOCKED',
+    extent: 'whole',
+    controlledBy: 'tracker1',
+    reason: 'Relay 1 strike time is held at 0 while Tracker 1 is on.',
+    storedValue: '05',
+  };
+  const apbPartialDormant = {
+    code: 'TRACKER_OFF',
+    extent: 'partial',
+    controlledBy: 'tracker1',
+    reason: 'Selected expansion relay 11 is inactive while Tracker 1 is off.',
+    dormantRelays: [11],
+  };
+  const settingsNotes = [
+    {
+      scope: 'setting',
+      code: 'TRACKER_LOCKED',
+      key: 'relay1Time',
+      label: 'Relay 1 strike time',
+      message: 'Stored strike time (5s) is inactive while Tracker 1 is on.',
+    },
+  ];
+  const sendNotes = [
+    {
+      scope: 'setting',
+      code: 'PARENT_DISABLED',
+      key: 'facilityCodes',
+      label: 'Facility Codes',
+      message: 'Stored facility codes are inactive while Facility Codes is off.',
+      keys: ['facilityCode1'],
+    },
+  ];
+
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/settings') {
+      res.end(
+        JSON.stringify({
+          pulled: '2027-01-01T12:00:00Z',
+          saved: '2027-01-01T12:05:00Z',
+          revision: settingsRevision,
+          notes: settingsNotes,
+          fields: [
+            {
+              key: 'relay1Time',
+              group: 'Relays',
+              name: 'Relay 1 strike time',
+              value: '0',
+              gate: '0',
+              editable: false,
+              kind: 'number',
+              dormant: relay1Dormant,
+            },
+            {
+              key: 'apbRelaysIn',
+              group: 'APB',
+              name: 'APB Relays In',
+              value: '1,11',
+              gate: '1,11',
+              editable: true,
+              kind: 'text',
+              dormant: apbPartialDormant,
+            },
+            {
+              key: 'masterCode',
+              group: 'System',
+              name: 'Master Code',
+              value: '9999',
+              gate: '9999',
+              editable: true,
+              secret: true,
+              kind: 'text',
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/working-copy') {
+      res.end(JSON.stringify({ exists: true, edited: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/send') {
+      res.end(
+        JSON.stringify({
+          diffHash: 'b'.repeat(64),
+          changedBlocks: { 'names.bin': [0] },
+          residentCounts: [1],
+          changes: [
+            {
+              key: 'setting:facilityCode1',
+              label: 'Facility Code 1',
+              change: 'changed',
+              fields: [{ field: 'Value', from: '', to: '123' }],
+            },
+          ],
+          sendBlockers: [],
+          notes: sendNotes,
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  const api = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  const mcp = createMcpTestClient(() =>
+    createDoorkingMcpServer(api, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
+
+  try {
+    const settingsTool = JSON.parse(
+      getToolText(await mcp.callTool({ name: 'get_board_settings', arguments: {} })),
+    ) as {
+      notes?: unknown;
+      fields: Array<{ key: string; value?: string; dormant?: unknown }>;
+    };
+    assert.deepStrictEqual(settingsTool.notes, settingsNotes);
+    assert.deepStrictEqual(
+      settingsTool.fields.find((f) => f.key === 'relay1Time')?.dormant,
+      relay1Dormant,
+    );
+    assert.deepStrictEqual(
+      settingsTool.fields.find((f) => f.key === 'apbRelaysIn')?.dormant,
+      apbPartialDormant,
+    );
+    assert.strictEqual(settingsTool.fields.find((f) => f.key === 'masterCode')?.value, '••••');
+
+    const settingsRes = JSON.parse(
+      (await mcp.readResource({ uri: 'doorking://gates/5550100/settings' })).contents[0]?.text ||
+        '{}',
+    ) as {
+      notes?: unknown;
+      fields: Array<{ key: string; value?: string; dormant?: unknown }>;
+    };
+    assert.deepStrictEqual(settingsRes.notes, settingsNotes);
+    assert.deepStrictEqual(
+      settingsRes.fields.find((f) => f.key === 'relay1Time')?.dormant,
+      relay1Dormant,
+    );
+    assert.deepStrictEqual(
+      settingsRes.fields.find((f) => f.key === 'apbRelaysIn')?.dormant,
+      apbPartialDormant,
+    );
+
+    const previewTool = JSON.parse(
+      getToolText(await mcp.callTool({ name: 'preview_pending_changes', arguments: {} })),
+    ) as { notes?: unknown };
+    assert.deepStrictEqual(previewTool.notes, sendNotes);
+
+    const pendingRes = JSON.parse(
+      (await mcp.readResource({ uri: 'doorking://gates/5550100/pending-diff' })).contents[0]
+        ?.text || '{}',
+    ) as { notes?: unknown };
+    assert.deepStrictEqual(pendingRes.notes, sendNotes);
+  } finally {
+    await mcp.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test('Stage 3 H2: get_gate_preferences, update_gate_preferences, gate-prefs resource, redaction, allowlist, and tool/resource counts', async () => {
+  const rev1 = '1'.repeat(64);
+  const rev2 = '2'.repeat(64);
+  const prefNotes = [
+    {
+      scope: 'tracker',
+      code: 'PARENT_DISABLED',
+      key: 'tracker',
+      label: 'Tracker',
+      message: 'Tracker 1 is stored but inactive while Tracker master switch is off.',
+    },
+  ];
+  let currentRevision: string | undefined = rev1;
+  let putStatus = 200;
+  let putErrorBody: Record<string, unknown> | null = null;
+  const receivedPuts: Array<Record<string, unknown>> = [];
+
+  const buildRawPrefs = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    ...(currentRevision ? { revision: currentRevision } : {}),
+    tracker: {
+      enabled: false,
+      tracker1: true,
+      tracker2: false,
+      prevTime1: '05',
+      zeroSent1: 'base',
+    },
+    features: { floors: true, elevators: false },
+    gateConfig: {
+      siteName: 'Synthetic Gate',
+      memorySize: '3000',
+      areaCodes: '10 Area Codes',
+      antiPassBack: 'Y',
+      interface1816: 'N',
+    },
+    relayLabels: { '0': 'Main Entry', '1': 'Side Gate' },
+    deviceAssociation: [{ name: 'North', from: '1000', to: '1999' }],
+    residentPortal: { enabled: true, buzzEnabled: true, buzzRelays: [0] },
+    alerts: {
+      repeatedDenied: { enabled: true, threshold: 3, windowMinutes: 10 },
+      extraRecipients: [
+        { email: 'ops@example.com', label: 'Ops', categories: ['gateFailures'] },
+        { email: 'board@example.com', categories: ['adminAudit'] },
+      ],
+    },
+    adminPhone: '5550199999',
+    requireStrongAdmin: true,
+    notes: prefNotes,
+    ...overrides,
+  });
+
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === '/api/gates/5550100/prefs') {
+      res.end(JSON.stringify(buildRawPrefs()));
+      return;
+    }
+    if (req.method === 'PUT' && req.url === '/api/gates/5550100/prefs') {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        receivedPuts.push(parsed);
+        if (putErrorBody) {
+          res.statusCode = putStatus;
+          res.end(JSON.stringify(putErrorBody));
+          return;
+        }
+        currentRevision = rev2;
+        res.end(
+          JSON.stringify(
+            buildRawPrefs({
+              ...(parsed.tracker ? { tracker: parsed.tracker } : {}),
+              ...(parsed.features ? { features: parsed.features } : {}),
+              ...(parsed.gateConfig ? { gateConfig: parsed.gateConfig } : {}),
+              ...(parsed.relayLabels ? { relayLabels: parsed.relayLabels } : {}),
+            }),
+          ),
+        );
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'Not found' }));
+  });
+  const listenDone = Promise.withResolvers<void>();
+  srv.listen(0, '127.0.0.1', () => listenDone.resolve());
+  await listenDone.promise;
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const oauthApi = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkm_test',
+    defaultGate: '5550100',
+  });
+  const dkgApi = new DoorkingApiClient({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'dkg_test',
+    defaultGate: '5550100',
+  });
+
+  const oauthReadOnly = createMcpTestClient(() =>
+    createDoorkingMcpServer(oauthApi, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
+  const oauthStaging = createMcpTestClient(() =>
+    createDoorkingMcpServer(oauthApi, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: false,
+    }),
+  );
+  const dkgReadOnly = createMcpTestClient(() =>
+    createDoorkingMcpServer(dkgApi, {
+      allowRead: true,
+      allowWorkingCopyWrites: false,
+      allowPhysical: false,
+    }),
+  );
+  const dkgStaging = createMcpTestClient(() =>
+    createDoorkingMcpServer(dkgApi, {
+      allowRead: true,
+      allowWorkingCopyWrites: true,
+      allowPhysical: false,
+    }),
+  );
+
+  try {
+    // 1. Exact tool and resource counts: OAuth 17 read + 7 staging; dkg_ 16 read + 6 staging; 6 resources
+    const oauthReadTools = (await oauthReadOnly.listTools()).tools.map((t) => t.name);
+    const oauthStagingTools = (await oauthStaging.listTools()).tools.map((t) => t.name);
+    const dkgReadTools = (await dkgReadOnly.listTools()).tools.map((t) => t.name);
+    const dkgStagingTools = (await dkgStaging.listTools()).tools.map((t) => t.name);
+    assert.strictEqual(oauthReadTools.length, 17);
+    assert.strictEqual(oauthStagingTools.length - oauthReadTools.length, 7);
+    assert.strictEqual(dkgReadTools.length, 16);
+    assert.strictEqual(dkgStagingTools.length - dkgReadTools.length, 6);
+    assert.ok(oauthReadTools.includes('get_gate_preferences'));
+    assert.ok(!oauthReadTools.includes('update_gate_preferences'));
+    assert.ok(oauthStagingTools.includes('update_gate_preferences'));
+    assert.ok(dkgReadTools.includes('get_gate_preferences'));
+    assert.ok(dkgStagingTools.includes('update_gate_preferences'));
+
+    const staticResources = (await oauthReadOnly.listResources()).resources;
+    const templateResources = (await oauthReadOnly.listResourceTemplates()).resourceTemplates;
+    assert.strictEqual(staticResources.length, 1);
+    assert.strictEqual(templateResources.length, 5);
+    assert.ok(
+      templateResources.some((r) => r.uriTemplate === 'doorking://gates/{phone}/prefs'),
+      'expected doorking://gates/{phone}/prefs resource template',
+    );
+
+    // 2. get_gate_preferences & doorking://gates/{phone}/prefs redact adminPhone, alerts.extraRecipients, requireStrongAdmin, and server-only tracker keys
+    const prefsToolText = getToolText(
+      await oauthReadOnly.callTool({ name: 'get_gate_preferences', arguments: {} }),
+    );
+    const prefsResText =
+      (await oauthReadOnly.readResource({ uri: 'doorking://gates/5550100/prefs' })).contents[0]
+        ?.text || '{}';
+    for (const rawText of [prefsToolText, prefsResText]) {
+      assert.ok(!rawText.includes('5550199999'), 'adminPhone must never appear');
+      assert.ok(!rawText.includes('ops@example.com'), 'extraRecipients emails must never appear');
+      assert.ok(!rawText.includes('board@example.com'), 'extraRecipients emails must never appear');
+      assert.ok(!rawText.includes('prevTime1'), 'server-only tracker keys must never appear');
+      assert.ok(!rawText.includes('zeroSent1'), 'server-only tracker keys must never appear');
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      assert.strictEqual(parsed.phone, '5550100');
+      assert.strictEqual(parsed.revision, rev1);
+      assert.strictEqual('adminPhone' in parsed, false);
+      assert.strictEqual('requireStrongAdmin' in parsed, false);
+      assert.deepStrictEqual(parsed.tracker, { enabled: false, tracker1: true, tracker2: false });
+      assert.deepStrictEqual(parsed.features, { floors: true, elevators: false });
+      assert.deepStrictEqual(parsed.relayLabels, { '0': 'Main Entry', '1': 'Side Gate' });
+      assert.deepStrictEqual(parsed.alerts, {
+        repeatedDenied: { enabled: true, threshold: 3, windowMinutes: 10 },
+        extraRecipientCount: 2,
+      });
+      assert.deepStrictEqual(parsed.notes, prefNotes);
+    }
+
+    // 2b. Missing revision surfaces revision: null + revisionNote
+    currentRevision = undefined;
+    const noRevJson = JSON.parse(
+      getToolText(await oauthReadOnly.callTool({ name: 'get_gate_preferences', arguments: {} })),
+    ) as { revision: unknown; revisionNote?: string };
+    assert.strictEqual(noRevJson.revision, null);
+    assert.match(noRevJson.revisionNote || '', /revision/i);
+    currentRevision = rev1;
+
+    // 3. update_gate_preferences rejects non-delegated fields (paired with a valid group so stripping cannot pass),
+    // missing/bad expectedRevision, empty nested groups (alone or alongside a valid group), overlong siteName, and bad relayLabels BEFORE hitting API
+    for (const badArgs of [
+      { expectedRevision: rev1, features: { floors: true }, adminPhone: '5550100000' },
+      { expectedRevision: rev1, features: { floors: true }, alerts: { extraRecipients: [] } },
+      { expectedRevision: rev1, features: { floors: true }, residentPortal: { enabled: false } },
+      { expectedRevision: rev1, features: { floors: true }, requireStrongAdmin: false },
+      { expectedRevision: rev1, features: { floors: true }, deviceAssociation: [] },
+      { expectedRevision: rev1, tracker: { enabled: true, prevTime1: '05' } },
+      { features: { floors: true } },
+      { expectedRevision: '', tracker: { enabled: true } },
+      { expectedRevision: 'not-a-64-char-hex-revision', tracker: { enabled: true } },
+      { expectedRevision: rev1, tracker: {} },
+      { expectedRevision: rev1, features: {} },
+      { expectedRevision: rev1, gateConfig: {} },
+      { expectedRevision: rev1, relayLabels: {} },
+      { expectedRevision: rev1, tracker: {}, features: { floors: true } },
+      { expectedRevision: rev1, gateConfig: { siteName: 'A'.repeat(41) } },
+      { expectedRevision: rev1, relayLabels: { '19': 'Out of range' } },
+      { expectedRevision: rev1, relayLabels: { '0': 'X'.repeat(25) } },
+    ]) {
+      const rejected = await oauthStaging.callTool({
+        name: 'update_gate_preferences',
+        arguments: badArgs,
+      });
+      assert.strictEqual(
+        rejected.isError,
+        true,
+        `expected rejection for ${JSON.stringify(badArgs)}`,
+      );
+    }
+    const emptyPatch = await oauthStaging.callTool({
+      name: 'update_gate_preferences',
+      arguments: { expectedRevision: rev1 },
+    });
+    assert.strictEqual(emptyPatch.isError, true);
+    assert.match(getToolText(emptyPatch), /at least one preference field/i);
+    assert.strictEqual(receivedPuts.length, 0, 'invalid inputs must never call PUT /prefs');
+
+    // 4. Valid 4-field allowlist update (including trimmed 40-char siteName, explicit false, and "" relay clear) succeeds and returns redacted preferences
+    const okRes = await oauthStaging.callTool({
+      name: 'update_gate_preferences',
+      arguments: {
+        expectedRevision: rev1,
+        tracker: { enabled: true, tracker1: false },
+        features: { floors: true, elevators: false },
+        gateConfig: { siteName: `  ${'S'.repeat(40)}  `, areaCodes: '255 Area Codes' },
+        relayLabels: { '0': 'North Gate', '1': '' },
+      },
+    });
+    assert.notStrictEqual(okRes.isError, true);
+    assert.strictEqual(receivedPuts.length, 1);
+    assert.deepStrictEqual(receivedPuts[0], {
+      expectedRevision: rev1,
+      tracker: { enabled: true, tracker1: false },
+      features: { floors: true, elevators: false },
+      gateConfig: { siteName: 'S'.repeat(40), areaCodes: '255 Area Codes' },
+      relayLabels: { '0': 'North Gate', '1': '' },
+    });
+    const okText = getToolText(okRes);
+    assert.ok(!okText.includes('5550199999'), 'PUT response must omit adminPhone');
+    assert.ok(!okText.includes('ops@example.com'), 'PUT response must omit alert recipient emails');
+    const okJson = JSON.parse(okText) as {
+      revision: string;
+      updatedFields: string[];
+      alerts: { extraRecipientCount: number };
+    };
+    assert.strictEqual(okJson.revision, rev2);
+    assert.deepStrictEqual(okJson.updatedFields, [
+      'tracker',
+      'features',
+      'gateConfig',
+      'relayLabels',
+    ]);
+    assert.strictEqual(okJson.alerts.extraRecipientCount, 2);
+
+    // 5. 409 SETTINGS_CHANGED maps to reload guidance
+    putStatus = 409;
+    putErrorBody = {
+      error: 'These settings changed since you loaded them.',
+      code: 'SETTINGS_CHANGED',
+    };
+    const staleRes = await oauthStaging.callTool({
+      name: 'update_gate_preferences',
+      arguments: { expectedRevision: rev1, features: { floors: false } },
+    });
+    assert.strictEqual(staleRes.isError, true);
+    assert.match(getToolText(staleRes), /get_gate_preferences/);
+
+    // 6. Series 1812 409 on relayLabels surfaces upstream conflict
+    putStatus = 409;
+    putErrorBody = {
+      error:
+        'Relay names for this gate are stored on the board. Update them via PUT /settings instead.',
+    };
+    const relayConflict = await oauthStaging.callTool({
+      name: 'update_gate_preferences',
+      arguments: { expectedRevision: rev2, relayLabels: { '0': 'Main' } },
+    });
+    assert.strictEqual(relayConflict.isError, true);
+    assert.match(getToolText(relayConflict), /409.*stored on the board/i);
+  } finally {
+    await oauthReadOnly.close();
+    await oauthStaging.close();
+    await dkgReadOnly.close();
+    await dkgStaging.close();
+    srv.closeAllConnections();
+    const closed = Promise.withResolvers<void>();
+    srv.close(() => closed.resolve());
+    await closed.promise;
+  }
+});
+
+test('Stage 3 3D.4: mcp/src/ has zero runtime imports from @rouing/doorking-protocol (devDependency type-only invariant)', () => {
+  const mcpRoot = path.resolve(import.meta.dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(mcpRoot, 'package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  assert.strictEqual(
+    pkg.dependencies?.['@rouing/doorking-protocol'],
+    undefined,
+    '@rouing/doorking-protocol must not be in runtime dependencies',
+  );
+  assert.ok(
+    typeof pkg.devDependencies?.['@rouing/doorking-protocol'] === 'string',
+    '@rouing/doorking-protocol must remain a devDependency',
+  );
+
+  const srcDir = path.join(mcpRoot, 'src');
+  const isProtocolSpecifier = (spec: string): boolean =>
+    spec === '@rouing/doorking-protocol' || spec.startsWith('@rouing/doorking-protocol/');
+
+  const tsFiles: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+        tsFiles.push(fullPath);
+      }
+    }
+  };
+  walk(srcDir);
+  assert.ok(tsFiles.length > 0, 'expected TypeScript source files under mcp/src/');
+
+  const violations: string[] = [];
+  for (const filePath of tsFiles) {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const sourceFile = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+    const relPath = path.relative(mcpRoot, filePath);
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isImportDeclaration(node) &&
+        ts.isStringLiteral(node.moduleSpecifier) &&
+        isProtocolSpecifier(node.moduleSpecifier.text) &&
+        node.importClause?.isTypeOnly !== true
+      ) {
+        violations.push(`${relPath}: non-type-only import from ${node.moduleSpecifier.text}`);
+      } else if (
+        ts.isExportDeclaration(node) &&
+        node.moduleSpecifier &&
+        ts.isStringLiteral(node.moduleSpecifier) &&
+        isProtocolSpecifier(node.moduleSpecifier.text) &&
+        !node.isTypeOnly
+      ) {
+        violations.push(`${relPath}: non-type-only export from ${node.moduleSpecifier.text}`);
+      } else if (
+        ts.isImportEqualsDeclaration(node) &&
+        ts.isExternalModuleReference(node.moduleReference) &&
+        ts.isStringLiteral(node.moduleReference.expression) &&
+        isProtocolSpecifier(node.moduleReference.expression.text)
+      ) {
+        violations.push(`${relPath}: import-equals from ${node.moduleReference.expression.text}`);
+      } else if (ts.isCallExpression(node)) {
+        const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+        const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+        const firstArg = node.arguments[0];
+        if (
+          (isDynamicImport || isRequire) &&
+          firstArg &&
+          ts.isStringLiteralLike(firstArg) &&
+          isProtocolSpecifier(firstArg.text)
+        ) {
+          violations.push(
+            `${relPath}: runtime ${isRequire ? 'require' : 'import'}(${firstArg.text})`,
+          );
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+  }
+  assert.deepStrictEqual(
+    violations,
+    [],
+    `Found runtime imports from @rouing/doorking-protocol in mcp/src/: ${violations.join('; ')}`,
+  );
 });

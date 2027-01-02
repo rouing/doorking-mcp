@@ -25,12 +25,14 @@ import type {
   SendDiffField,
   SystemFamily,
 } from '@rouing/doorking-protocol';
+import type { DormantNote, SettingDormancy } from '@rouing/doorking-protocol/contracts';
 
 export type {
   BoardInfo,
   CloudConflictItem,
   CloudRecoveryAction,
   ConnType,
+  DormantNote,
   GateCapabilities,
   GateInfo,
   Job,
@@ -358,6 +360,7 @@ export interface GateSettingRow {
   minFwRev?: number;
   maxFwRev?: number;
   help?: string;
+  dormant?: SettingDormancy;
 }
 
 export interface SettingsReply {
@@ -367,6 +370,81 @@ export interface SettingsReply {
   saved?: string;
   revision?: string;
   cache?: { exists?: boolean; edited?: boolean };
+  notes?: DormantNote[];
+}
+
+export interface GateConfigPrefs {
+  siteName?: string;
+  memorySize?: '1000' | '2000' | '3000';
+  areaCodes?: '10 Area Codes' | '255 Area Codes';
+  antiPassBack?: 'Y' | 'N';
+  interface1816?: 'Y' | 'N';
+}
+
+export interface GateFeaturesPrefs {
+  floors?: boolean;
+  elevators?: boolean;
+}
+
+export interface GateTrackerPrefs {
+  enabled?: boolean;
+  tracker1?: boolean;
+  tracker2?: boolean;
+}
+
+export interface GateDeviceAssociation {
+  name?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface GateResidentPortalPrefs {
+  enabled?: boolean;
+  buzzEnabled?: boolean;
+  buzzRelays?: number[];
+  pulseSeconds?: number;
+  maxRerollsPerDay?: number;
+  autoSendReroll?: boolean;
+  autoSendVisibility?: boolean;
+  showSnapshots?: boolean;
+  allowRequests?: boolean;
+  requirePasskeyForBuzz?: boolean;
+  allowSocialLogin?: boolean;
+}
+
+export interface GateAlertSettingsPrefs {
+  extraRecipients?: Array<{
+    email?: string;
+    label?: string;
+    categories?: string[];
+  }>;
+  repeatedDenied?: {
+    enabled?: boolean;
+    threshold?: number;
+    windowMinutes?: number;
+  };
+}
+
+export interface GatePrefsResponse {
+  revision?: string;
+  tracker?: GateTrackerPrefs;
+  features?: GateFeaturesPrefs;
+  gateConfig?: GateConfigPrefs;
+  relayLabels?: Record<string, string>;
+  deviceAssociation?: GateDeviceAssociation[];
+  residentPortal?: GateResidentPortalPrefs;
+  alerts?: GateAlertSettingsPrefs;
+  adminPhone?: string;
+  requireStrongAdmin?: boolean;
+  notes?: DormantNote[];
+}
+
+export interface GatePrefsPatch {
+  expectedRevision: string;
+  tracker?: GateTrackerPrefs;
+  features?: GateFeaturesPrefs;
+  gateConfig?: GateConfigPrefs;
+  relayLabels?: Record<string, string>;
 }
 
 export interface BridgeDeviceInfo {
@@ -471,6 +549,7 @@ export interface HistoryEvent {
   }>;
   revertible?: boolean;
   revertedBy?: Record<string, unknown> | null;
+  notes?: DormantNote[];
 }
 
 export interface SendPreview {
@@ -484,6 +563,7 @@ export interface SendPreview {
   clockWarning?: true;
   checkGateFirst?: boolean;
   accountFenceUntil?: string;
+  notes?: DormantNote[];
 }
 
 export class DoorkingApiError extends Error {
@@ -647,6 +727,14 @@ export class DoorkingApiClient {
 
   getBridgeStatus(phone: string): Promise<BridgesGateReply> {
     return this.request<BridgesGateReply>('GET', this.gatePath(phone, '/bridges'));
+  }
+
+  getPrefs(phone: string): Promise<GatePrefsResponse> {
+    return this.request<GatePrefsResponse>('GET', this.gatePath(phone, '/prefs'));
+  }
+
+  updatePrefs(phone: string, patch: GatePrefsPatch): Promise<GatePrefsResponse> {
+    return this.request<GatePrefsResponse>('PUT', this.gatePath(phone, '/prefs'), patch);
   }
 
   getData(phone: string, params: DataQueryParams = {}): Promise<DataReply> {

@@ -43,7 +43,7 @@ The full tool catalog, resource URIs, prompt definitions, OAuth 2.1 flow, enviro
 - **1812 & Series 30/4E parity:** Supports `dev-51`–`dev-100`, 5–8 digit codes, and directory/transaction tools.
 - **Revision & send guards:** `expectedRevision` (409 `SETTINGS_CHANGED`) and `sendBlockers` on send previews.
 - **Dynamic `HostRegistry`:** Polls verified custom domains from `doorking-api` alongside `MCP_ALLOWED_HOSTS`.
-- **Resources & prompts:** `doorking://gates/{phone}/settings` plus 4 guided operational prompts.
+- **Resources & prompts:** `doorking://gates/{phone}/settings`, `doorking://gates/{phone}/prefs`, and 4 guided operational prompts.
 
 ## Requirements
 
@@ -126,4 +126,4 @@ This is an independent open-source project and is not affiliated with, endorsed 
 
 Licensed under the [MIT License](LICENSE).
 
-_Last reviewed: 2026-12-31_
+_Last reviewed: 2027-01-01_
